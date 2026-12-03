@@ -25,8 +25,8 @@ so they can fill them in.
   spelling: the crates `softshelldb` and `softshell-*`.
 - **Names to spell exactly:** rustup, Clippy, rustfmt, Miri, Apple Silicon, CodeQL, and Dependabot.
 - **Specialty:** storage engines and databases: log-structured merge trees (LSM trees), write-ahead
-  logging, transactions and isolation, crash consistency, binary file formats, search indexes
-  (full-text and vector), and wire protocols.
+  logging, transactions and isolation, crash consistency, binary file formats, secondary indexes,
+  and graph storage and traversal.
 - **Code block tags:** `bash`, `rust`, `toml`, `jsonc`, `markdown`, and `text`.
 - **Sources of truth:** the code and the real output of a command run in this session; and, once
   they are written, `docs/roadmap.md` for what is built, `docs/decisions.md` for why, and the specs

@@ -22,9 +22,10 @@ yet. Work out that value from the repository itself, and tell the user which val
 so they can fill them in. Until **Allowed publishers** is filled in, treat every package as third
 party, and until **Approved exceptions** is filled in, treat it as "none".
 
-- **Allowed publishers:** none. Only this workspace's own crates are first party: "Design
-  principles" in `README.md` allows no third-party crates unless one is impossible to avoid and the
-  maintainer approves it.
+- **Allowed publishers:** `jabbott-iii`: the crates.io user `jabbott-iii` and the GitHub account
+  `jabbott-iii` (github.com/jabbott-iii), besides this workspace's own crates. The user chose this
+  on 2026-12-02 (ADR-0002, first-party dependencies only). The workspace uses none of their
+  published crates today; the register in `docs/02-dependency-policy.md` says why.
 - **Platform:** Rust's toolchain from rustup (`rustc`, Cargo, the standard library, and the
   `rustfmt` and `clippy` components); the operating system's own libraries and system calls on
   Linux, macOS, and Windows, with the MSVC build tools and the Windows SDK on Windows and the Xcode

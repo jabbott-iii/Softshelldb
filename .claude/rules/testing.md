@@ -32,12 +32,12 @@ branches".
 - **Coverage exclusions:** none.
 - **Mutation command:** none. Tools such as `cargo mutants` are third party (`dependencies.md`).
 - **Performance budgets:** "Performance budgets" in `docs/00-overview.md`, measured by the workloads
-  in `bench/` through `cargo xtask bench <filter>`. None of these is written yet, and no reference
-  machine is named.
+  in `bench/` through `cargo xtask bench <filter>`, on the reference machine named there (the
+  user's choice on 2026-12-02). The workloads and `cargo xtask bench` come with roadmap task M4.5.
 - **Security checks:** `cargo xtask fuzz-smoke --target <t> --secs 60` over every decoder, with
   seeds in `fuzz/corpus/<target>/`; `cargo xtask crash --exhaustive` for a change to `storage`,
-  `txn`, or `platform`; and CodeQL on `main`. Only CodeQL runs today; the others come with their
-  roadmap tasks.
+  `txn`, or `platform`; and CodeQL on `main`. Only CodeQL runs today; `cargo xtask fuzz-smoke`
+  comes with roadmap task M0.7 and `cargo xtask crash` with M3.8.
 - **CI:** today only `.github/workflows/codeql.yml` runs. Roadmap task M0.8 adds a CI workflow that
   runs `cargo xtask ci` on Linux (x86_64 and aarch64), macOS (aarch64), and Windows (x86_64), and
   from then on it must pass on every runner (`CONTRIBUTING.md`). Which checks a merge requires is a

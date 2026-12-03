@@ -11,8 +11,9 @@ each value by its bold name. If a value still reads `[FILL IN: …]`, the rule i
 yet. Work out that value from the repository itself, and tell the user which values are missing
 so they can fill them in. Until **Git access** is filled in, treat it as "read-only".
 
-- **Git access:** "stage on request". "Commit messages" in `CONTRIBUTING.md` says coding agents
-  never commit; they leave changes for a person to review and commit.
+- **Git access:** "commit on request", the user's choice on 2026-12-02. A coding agent stages and
+  commits only when the user asks for it in the conversation, and pushes only when asked for that
+  too ("Commit messages" in `CONTRIBUTING.md`).
 - **Done checks:** the "Before finishing" steps of every rule that applies to the files changed,
   such as `writing.md` for prose and `rust.md` for Rust; a roadmap task's `Verify` commands; and the
   commands in "Checks" in `CONTRIBUTING.md` that apply to the change. The `cargo xtask` commands

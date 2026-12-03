@@ -26,13 +26,13 @@ each value by its bold name. If a value still reads `[FILL IN: …]`, the rule i
 yet. Work out that value from the repository itself, and tell the user which values are missing
 so they can fill them in.
 
-- **Docs folder:** `docs/`, which isn't written yet.
+- **Docs folder:** `docs/`.
 - **Core documents:** the full set: `00-overview.md` (with the performance budgets),
   `01-architecture.md` (with the dependency matrix), `02-dependency-policy.md`, `03-platforms.md`,
   `04-quality.md`, and `05-release.md`.
 - **Specs:** `docs/subsystems/<name>.md`, one for each subsystem: a crate or a group of crates. The
   "Read before working" table in `AGENTS.md` maps each crate to its spec.
-- **Task IDs:** `M<milestone>.<task>`, such as `M0.8`, for milestones M0–M12. Task titles name the
+- **Task IDs:** `M<milestone>.<task>`, such as `M0.8`, for milestones M0–M8. Task titles name the
   crate's directory (`core`, `storage`, `xtask`), or several joined with `+` (`core + xtask`).
 - **Environments:** Linux, then macOS, then Windows, within every milestone ("Platforms" in
   `README.md`). Sessions usually run Linux only. A criterion that needs an OS the session lacks
@@ -41,11 +41,13 @@ so they can fill them in.
 - **Definition of done:** "Roadmap tasks" in `CONTRIBUTING.md`; `cargo xtask ci` runs every check
   once `xtask` is built.
 - **Decision log:** `docs/decisions.md`, with `ADR-NNNN`.
-- **Feature list:** `docs/features.jsonc`. No check keeps it in step with the roadmap yet.
+- **Feature list:** `docs/features.jsonc`. No check keeps it in step with the roadmap yet; roadmap
+  task M0.6 adds `cargo xtask features`.
 - **Status locations:** the roadmap's ticks, the "Status" section of `README.md`, and the feature
   list.
-- **Checked documents:** none yet.
-- **Agent guide:** the "Read before working" table in `AGENTS.md`, which isn't written yet.
+- **Checked documents:** none yet. `docs/features.jsonc` becomes one when roadmap task M0.6 adds
+  `cargo xtask features`.
+- **Agent guide:** the "Read before working" table in `AGENTS.md`.
 - **Update map:** step 4 of "Roadmap tasks" in `CONTRIBUTING.md`.
 - **Diagrams:** none.
 - **Gate evidence:** none. Each milestone ends with free-form "Exit criteria", which a human checks.

@@ -29,35 +29,41 @@ so they can fill them in.
 - **Crates:** none yet. Once the workspace exists, the workspace map in `AGENTS.md` lists the
   crates, and the dependency matrix in `docs/01-architecture.md` says which crate may depend on
   which (`CONTRIBUTING.md`).
-- **Toolchain:** [FILL IN: the edition, the pinned toolchain, and the minimum supported Rust
-  version (MSRV), for example edition 2024, 1.99.0 in `rust-toolchain.toml`, and
-  `rust-version = "1.96"`]
+- **Toolchain:** edition 2024; 1.99.1 pinned in `rust-toolchain.toml` with the `rustfmt` and
+  `clippy` components; and `rust-version = "1.99.1"` in `[workspace.package]`, from roadmap task
+  M0.1.
 - **Check commands:** `cargo xtask ci` for every change, as "Checks" in `CONTRIBUTING.md` says, plus
   `cargo xtask fuzz-smoke` for a change to a decoder and `cargo xtask crash --exhaustive` for a
   change to `storage`, `txn`, or `platform`. Until `xtask` is built, run `cargo fmt --all --check`,
   `cargo clippy --workspace --all-targets --offline --locked -- -D warnings`, and
   `cargo test --workspace --offline --locked`.
-- **Lint configuration:** [FILL IN: where lints are set, for example `[workspace.lints]` in the
-  root `Cargo.toml`, plus `clippy.toml`]
+- **Lint configuration:** `[workspace.lints]` in the root `Cargo.toml`, with
+  `unsafe_code = "forbid"`, plus `clippy.toml`, from roadmap task M0.1. Every crate sets
+  `[lints] workspace = true`.
 - **Dependency policy:** `dependencies.md` in this folder.
-- **Unsafe policy:** only in `softshell-sys` and `softshell-platform`, which also hold all platform
-  `cfg`, with a `// SAFETY:` comment on every `unsafe` block ("Ground rules" in `CONTRIBUTING.md`).
-- **Untrusted input:** every decoder, for files on disk, the wire protocol, and documents and
-  queries from users, and every request the network server receives. Each one checks bounds and
-  sizes and has a fuzz target ("Design principles" in `README.md`). No module defines the limits
-  yet.
-- **Errors:** [FILL IN: the error-handling pattern, for example one error enum per library crate
-  implementing `Display` and `std::error::Error`, mapped to exit codes in the CLI]
-- **Logging:** [FILL IN: how code reports diagnostics, for example the `tracing` crate or the
-  project's own log macros, and which crates may print to stdout or stderr]
+- **Unsafe policy:** none. No crate contains `unsafe` code: `unsafe_code = "forbid"` in
+  `[workspace.lints]` and `#![forbid(unsafe_code)]` in every crate root, which `cargo xtask unsafe`
+  checks from roadmap task M0.6 (ADR-0003, no `unsafe` code). Platform `cfg` lives in
+  `softshell-platform` only. An exception needs a new ADR with benchmark evidence.
+- **Untrusted input:** every decoder, for files on disk and for the documents, queries, and import
+  files that callers pass in. Each one checks bounds and sizes and has a fuzz target ("Design
+  principles" in `README.md`). `softshell_core::limits::Limits`, from roadmap task M0.2, holds the
+  limits (ADR-0017, limits on every input).
+- **Errors:** one error enum per library crate, implementing `Display` and `std::error::Error`,
+  that keeps corruption, I/O, limit, and usage errors apart. `softshelldb::Error` wraps the lower
+  crates' errors, and `softshell-cli` maps them to exit codes ("Errors" in
+  `docs/01-architecture.md`).
+- **Logging:** `softshell_core::log`, from roadmap task M0.4. Only `softshell-cli`, `xtask`, and
+  `bench` print to stdout or stderr; Clippy's `print_stdout` and `print_stderr` lints deny it
+  everywhere else.
 - **Languages:** English only.
-- **Concurrency:** [FILL IN: the threading and async model, for example `std::thread::scope`
-  only, or `tokio` with the multi-threaded runtime, or "none"]
-- **Public API:** `softshelldb`, the facade, and the network client from milestone M11. No tool
+- **Concurrency:** standard-library threads and `std::sync` only, with no async runtime
+  (ADR-0019). "Threading" in `docs/01-architecture.md` lists each thread.
+- **Public API:** `softshelldb`, the facade. No tool
   catches breaks, so review does. A break needs the issue's agreement and an ADR in
   `docs/decisions.md` (`CONTRIBUTING.md`).
 - **Published crates:** none yet.
-- **Design docs:** `docs/subsystems/<name>.md`, one spec per subsystem, once they are written. The
+- **Design docs:** `docs/subsystems/<name>.md`, one spec per subsystem. The
   "Read before working" table in `AGENTS.md` maps each crate to its spec.
 - **Test layout:** unit tests in `#[cfg(test)] mod tests` beside the code; integration and model
   tests in each crate's `tests/`; property tests through `softshell_core::testing::check`; format
