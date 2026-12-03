@@ -35,7 +35,7 @@ No profile turns on the `dev` or `fault-injection` features, and overflow checks
 - Every published crate shares one version, set in `[workspace.package]`.
 - Versions follow Semantic Versioning. Before 1.0, a minor version (`0.x`) may break the Rust API
   and a patch version (`0.x.y`) may not.
-- The minimum supported Rust version is the pinned toolchain, 1.99.1. Raising it is a
+- The minimum supported Rust version is the pinned toolchain, 1.100.1. Raising it is a
   minor-version change and a commit of its own.
 - A break in the public API of `softshelldb` or in an on-disk format needs an ADR in
   `docs/decisions.md` and a `BREAKING CHANGE:` trailer in its commit.

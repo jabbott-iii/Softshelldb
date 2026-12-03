@@ -22,9 +22,9 @@ bugs more slowly than libFuzzer (ADR-0018 says when to revisit that).
 
 Built in M0.1, as "Workspace layout" in `docs/01-architecture.md` shows:
 
-- `rust-toolchain.toml` pins 1.99.1 with the `rustfmt` and `clippy` components.
+- `rust-toolchain.toml` pins 1.100.1 with the `rustfmt` and `clippy` components.
 - The root `Cargo.toml` lists every crate of the dependency matrix as a member, sets
-  `edition = "2024"`, `rust-version = "1.99.1"`, `license = "Apache-2.0"`, and the version in
+  `edition = "2024"`, `rust-version = "1.100.1"`, `license = "Apache-2.0"`, and the version in
   `[workspace.package]`, and holds `[workspace.lints]` with `unsafe_code = "forbid"`.
 - `.cargo/config.toml` holds only the `xtask` alias. `clippy.toml` allows `unwrap` and `expect`
   in tests.

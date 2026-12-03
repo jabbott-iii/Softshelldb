@@ -36,10 +36,13 @@ code), ADR-0004 (license headers), ADR-0005 (layered crates), ADR-0006 (targets)
 (limits on every input), and ADR-0018 (our own test tools).
 
 - [x] **M0.1 — workspace: skeleton, toolchain, and lints**
-  - Note: 2026-12-02: built and verified on Linux x86_64 with rustc 1.99.1 (58cf8f9c3 2026-10-13)
-    and Cargo 1.99.1. The workspace version is 0.1.0, with `resolver = "3"`, and `Cargo.lock` is
-    lock-file format 4. Each crate root puts `#![forbid(unsafe_code)]` right after the license
-    header, before the crate docs.
+  - Note: 2026-12-02: the user chose Rust 1.100.1 in place of the 1.99.1 that `Do` names, before
+    this task was committed, so `rust-toolchain.toml` pins 1.100.1 and `rust-version` is
+    `"1.100.1"` (the user's choice).
+  - Note: 2026-12-02: built and verified on Linux x86_64 with rustc 1.100.1 (20ddd0171
+    2026-11-25), Cargo 1.100.1, and Clippy 0.1.100. The workspace version is 0.1.0, with
+    `resolver = "3"`, and `Cargo.lock` is lock-file format 4. Each crate root puts
+    `#![forbid(unsafe_code)]` right after the license header, before the crate docs.
   - Note: 2026-12-02: the 13 crates are stubs with no dependency edges, so the root `Cargo.toml`
     has no `[workspace.dependencies]` table yet. It also sets `[profile.release]` and
     `[profile.xtask]` as `05-release.md` describes.
@@ -230,9 +233,9 @@ durable), and ADR-0018 (our own test tools).
     - Make `OsVfs` and `OsEntropy` build and pass on macOS, following the macOS contract in
       [`03-platforms.md`](03-platforms.md).
   - Accept:
-    - The note names the file and lines, for toolchain 1.99.1.
+    - The note names the file and lines, for toolchain 1.100.1.
     - The macOS CI job passes the conformance suite and `lock_across_processes`.
-  - Verify: `gh api 'repos/rust-lang/rust/contents/library/std/src/sys/fs/unix.rs?ref=1.99.1' --jq .content | base64 -d | grep -n F_FULLFSYNC`
+  - Verify: `gh api 'repos/rust-lang/rust/contents/library/std/src/sys/fs/unix.rs?ref=1.100.1' --jq .content | base64 -d | grep -n F_FULLFSYNC`
     (expect matches in the Apple branches of the sync functions); `gh run list --workflow ci.yml --limit 1`
     (expect the macOS job `success`)
 
@@ -247,7 +250,7 @@ durable), and ADR-0018 (our own test tools).
   - Do:
     - Build the Windows half of `OsVfs` and `OsEntropy`, as "`OsVfs`: the real filesystem" and
       "OS-seeded randomness" in [`subsystems/platform.md`](subsystems/platform.md) describe.
-    - Record in dated notes which Windows call `std::fs::rename` makes in toolchain 1.99.1, and
+    - Record in dated notes which Windows call `std::fs::rename` makes in toolchain 1.100.1, and
       the result of renaming `CURRENT`, flushing the directory, and cutting the virtual machine's
       power.
   - Accept:

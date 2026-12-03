@@ -88,7 +88,7 @@ body:
     attributes:
       label: "Environment"
       description: "The OS version, CPU, filesystem (ext4, XFS, Btrfs, APFS, NTFS), storage device, and `rustc -V`."
-      placeholder: "Ubuntu 24.04, x86_64, ext4 on NVMe, rustc 1.99.1"
+      placeholder: "Ubuntu 24.04, x86_64, ext4 on NVMe, rustc 1.100.1"
   - type: textarea
     id: logs
     attributes:

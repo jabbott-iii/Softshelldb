@@ -72,7 +72,7 @@ M2.1 (SDOC binary documents):
 ```text
 .
 ├── Cargo.toml              # [workspace], [workspace.package], [workspace.lints], profiles
-├── rust-toolchain.toml     # 1.99.1, with rustfmt and clippy
+├── rust-toolchain.toml     # 1.100.1, with rustfmt and clippy
 ├── clippy.toml             # allow-unwrap-in-tests, allow-expect-in-tests
 ├── .cargo/config.toml      # the `xtask` alias
 ├── crates/

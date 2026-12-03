@@ -29,8 +29,8 @@ so they can fill them in.
 - **Crates:** none yet. Once the workspace exists, the workspace map in `AGENTS.md` lists the
   crates, and the dependency matrix in `docs/01-architecture.md` says which crate may depend on
   which (`CONTRIBUTING.md`).
-- **Toolchain:** edition 2024; 1.99.1 pinned in `rust-toolchain.toml` with the `rustfmt` and
-  `clippy` components; and `rust-version = "1.99.1"` in `[workspace.package]`, from roadmap task
+- **Toolchain:** edition 2024; 1.100.1 pinned in `rust-toolchain.toml` with the `rustfmt` and
+  `clippy` components; and `rust-version = "1.100.1"` in `[workspace.package]`, from roadmap task
   M0.1.
 - **Check commands:** `cargo xtask ci` for every change, as "Checks" in `CONTRIBUTING.md` says, plus
   `cargo xtask fuzz-smoke` for a change to a decoder and `cargo xtask crash --exhaustive` for a

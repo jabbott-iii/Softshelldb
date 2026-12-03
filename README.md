@@ -16,8 +16,8 @@ Rust's standard library.
 **Milestone M0, foundation and guardrails.** The design and the plan were
 written again on December 2, 2026, after the earlier code was removed.
 Roadmap task M0.1 is ticked: the workspace's 13 crates build, pinned to
-Rust 1.99.1, with no third-party crates and no `unsafe` code, but they are
-stubs that hold no engine code yet. The next task is M0.2, which ports the
+Rust 1.100.1, with no third-party crates and no `unsafe` code, but they
+are stubs that hold no engine code yet. The next task is M0.2, which ports the
 foundation crate's byte readers, varints, errors, and limits. The design,
 the decisions behind it, and the task-by-task plan are in [`docs/`](docs):
 
