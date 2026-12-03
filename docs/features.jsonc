@@ -1,0 +1,170 @@
+// softshellDB's features, in the terms a user of the engine would recognize.
+//
+// Each feature names the roadmap tasks that build it (`docs/roadmap.md`). A
+// feature is shipped when all of its tasks are ticked, in progress when some
+// are, and planned when none are. Every task belongs to at least one feature.
+// `cargo xtask features` (roadmap task M0.6) will fail when a ticked task
+// belongs to no feature, or when a feature's `ticked` list disagrees with the
+// roadmap.
+//
+// - `name`: a few words.
+// - `area`: Foundation, Storage, Transactions, Key-value, Documents, Graph,
+//   Tools, Quality, or Release.
+// - `summary`: what the feature does, for a reader who hasn't seen the code,
+//   in one to three sentences. What the ticked tasks built is in the present
+//   tense, and what is still to come in the future tense. Ticking a task
+//   rewrites its feature's summary in the same change.
+// - `tasks`: the roadmap task IDs.
+// - `ticked`: the tasks in `tasks` that were ticked when `summary` was
+//   written.
+{
+  "features": [
+    {
+      "name": "No third-party crates and no unsafe code",
+      "area": "Quality",
+      "summary": "softshellDB will build from this workspace's crates and the Rust standard library alone, with no `unsafe` code in any crate. `cargo xtask deps` will fail when a crate from outside the workspace appears, and `cargo xtask unsafe` will fail when a crate stops forbidding `unsafe` code.",
+      "tasks": ["M0.1", "M0.6"],
+      "ticked": []
+    },
+    {
+      "name": "Guardrails on every push",
+      "area": "Quality",
+      "summary": "`cargo xtask ci` will format, lint, test, and document the workspace, and check its dependencies, layering, license headers, `unsafe` policy, and this feature list. CI will run it on Linux, macOS, and Windows for every push and pull request.",
+      "tasks": ["M0.6", "M0.8"],
+      "ticked": []
+    },
+    {
+      "name": "Foundation library",
+      "area": "Foundation",
+      "summary": "`softshell-core` will provide what every other crate builds on: bounds-checked byte readers, varints, CRC-32C, hashes, seeded random numbers, time-ordered IDs, a clock, logging, metrics, a command-line parser, and a property-test harness.",
+      "tasks": ["M0.2", "M0.3", "M0.4"],
+      "ticked": []
+    },
+    {
+      "name": "JSON and the value model",
+      "area": "Foundation",
+      "summary": "Documents and graph properties will be `Value`s: JSON-like data that also holds bytes, timestamps, and IDs. The engine will read and write JSON and JSONC under size limits, and convert Rust structs to and from `Value` without serde.",
+      "tasks": ["M0.5", "M2.5"],
+      "ticked": []
+    },
+    {
+      "name": "Binary formats",
+      "area": "Foundation",
+      "summary": "Stored data will use formats this project defines and versions: SDOC for documents, keycode for keys that sort in value order, SLZ for block compression, and checksummed record framing for logs.",
+      "tasks": ["M2.1", "M2.2", "M2.3", "M2.4"],
+      "ticked": []
+    },
+    {
+      "name": "Fuzzed decoders",
+      "area": "Quality",
+      "summary": "Every decoder of bytes from disk or from callers will have a fuzz target that feeds it mutated input, so a crafted file or document returns an error instead of crashing or hanging the engine.",
+      "tasks": ["M0.7", "M8.1"],
+      "ticked": []
+    },
+    {
+      "name": "Durable files on three OSes",
+      "area": "Storage",
+      "summary": "All file access will go through one interface whose sync, rename, and lock operations mean the same thing on Linux, macOS, and Windows, verified on each OS and built on the standard library alone.",
+      "tasks": ["M1.1", "M1.2", "M1.3", "M1.4"],
+      "ticked": []
+    },
+    {
+      "name": "Crash testing",
+      "area": "Quality",
+      "summary": "A fault-injecting filesystem will simulate a crash at every sync point, and real child processes will be killed at random moments, to show that no acknowledged commit is ever lost.",
+      "tasks": ["M1.5", "M3.7", "M3.8"],
+      "ticked": []
+    },
+    {
+      "name": "Write-ahead log and memtable",
+      "area": "Storage",
+      "summary": "Writes will be appended to a checksummed write-ahead log, synced with group commit, and kept in a copy-on-write B-tree in memory, so readers get a stable snapshot without blocking the writer.",
+      "tasks": ["M3.1", "M3.2", "M3.3"],
+      "ticked": []
+    },
+    {
+      "name": "Sorted tables and recovery",
+      "area": "Storage",
+      "summary": "Full memtables will be written to immutable, checksummed sorted files with bloom filters, installed through a manifest, and recovered on open after a crash. Range scans will merge every source in key order.",
+      "tasks": ["M3.4", "M3.5", "M3.6"],
+      "ticked": []
+    },
+    {
+      "name": "Compaction and caches",
+      "area": "Storage",
+      "summary": "Background compaction will merge sorted files level by level, slow writers down before the engine falls behind, and serve hot blocks from a block cache of configured size.",
+      "tasks": ["M4.1", "M4.2", "M4.3"],
+      "ticked": []
+    },
+    {
+      "name": "Checkpoints and integrity checks",
+      "area": "Storage",
+      "summary": "A running database will be able to write a consistent copy of itself to another directory, check every checksum and ordering rule in its files, and report statistics.",
+      "tasks": ["M4.4", "M5.5"],
+      "ticked": []
+    },
+    {
+      "name": "Benchmarks",
+      "area": "Quality",
+      "summary": "Benchmark workloads will measure every performance budget on the reference machine and fail when one is missed, and operation-count tests will catch slower algorithms in CI.",
+      "tasks": ["M4.5", "M5.3"],
+      "ticked": []
+    },
+    {
+      "name": "Serializable transactions",
+      "area": "Transactions",
+      "summary": "One write transaction at a time and any number of snapshot readers will give serializable isolation, with commit pipelining so the next writer runs while the previous commit syncs.",
+      "tasks": ["M5.1", "M5.2", "M5.3"],
+      "ticked": []
+    },
+    {
+      "name": "Key-value API",
+      "area": "Key-value",
+      "summary": "An application will open a database with `Database::open` and read and write named keyspaces with get, put, delete, and range and prefix scans inside transactions.",
+      "tasks": ["M5.4"],
+      "ticked": []
+    },
+    {
+      "name": "Documents and queries",
+      "area": "Documents",
+      "summary": "Collections will store JSON-like documents by `_id`, find them with query documents, project, sort, and limit the results, and change them with update operators.",
+      "tasks": ["M6.1", "M6.2", "M6.3", "M6.4", "M6.6"],
+      "ticked": []
+    },
+    {
+      "name": "Secondary indexes",
+      "area": "Documents",
+      "summary": "Indexes on one or more document fields, unique or not, will stay in step with every write in the same transaction, and a rule-based planner will use them for equality and range queries, with `explain` showing its choice.",
+      "tasks": ["M6.5", "M6.6"],
+      "ticked": []
+    },
+    {
+      "name": "Property graphs",
+      "area": "Graph",
+      "summary": "Graphs will store nodes and labeled, directed edges with properties, answer neighbor queries in either direction, and run bounded traversals and shortest-path searches.",
+      "tasks": ["M7.1", "M7.2", "M7.3", "M7.4"],
+      "ticked": []
+    },
+    {
+      "name": "Cross-model transactions",
+      "area": "Transactions",
+      "summary": "One transaction will be able to change keys, documents with their index entries, and graph edges, and commit or roll back all of them together.",
+      "tasks": ["M7.4"],
+      "ticked": []
+    },
+    {
+      "name": "The softshell command-line tool",
+      "area": "Tools",
+      "summary": "`softshell` will check, dump, and report statistics on a database, run an interactive shell for documents and graphs, and import and export collections as JSON Lines.",
+      "tasks": ["M4.6", "M6.7", "M7.5"],
+      "ticked": []
+    },
+    {
+      "name": "Hardening and the first release",
+      "area": "Release",
+      "summary": "Before the first release, every decoder will get long fuzz runs, a soak test will look for leaks and slowdowns, a security sweep and a per-OS checklist will run, and a release pipeline will build and check the artifacts for the maintainer to publish.",
+      "tasks": ["M8.2", "M8.3", "M8.4", "M8.5"],
+      "ticked": []
+    }
+  ]
+}

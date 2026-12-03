@@ -1,30 +1,34 @@
 # softshellDB
 
-softshellDB is an all-in-one NoSQL database written in Rust: one embedded
-engine for **key-value, documents, graph, time-series, full-text search and
-vector search**, over a single crash-safe storage engine. One transaction
-can insert a document, update its text and vector indexes, add a graph edge
-and record a time-series point, atomically.
+softshellDB is an embedded NoSQL database engine written in Rust. It
+stores **key-value pairs, JSON-like documents, and property graphs** in one
+crash-safe storage engine, and one transaction can insert a document with
+its index entries, add a graph edge, and update a key, atomically. A
+command-line tool, `softshell`, inspects and maintains a database.
 
-It is built from the ground up, with no third-party crates: its storage
-engine, codecs, compression, indexes, server and test harnesses are all in
-this repository. Beyond Rust's standard library, it calls only the
-operating system.
+It is built from the ground up, with no third-party crates and no `unsafe`
+code: its storage engine, codecs, compression, indexes, and test tools are
+all in this repository, and it reaches the operating system only through
+Rust's standard library.
 
 ## Status
 
-**Early implementation.** The design is reviewed and the foundation crate is
-under way; most crates are still empty. The design, the decisions behind it
-and the task-by-task plan are in [`docs/`](docs):
+**Planning.** The design and the plan were written again on December 2,
+2026, after the earlier code was removed. No crate exists yet, and no
+roadmap task is ticked; the first task is M0.1, the workspace skeleton. The
+design, the decisions behind it, and the task-by-task plan are in
+[`docs/`](docs):
 
 - [`docs/00-overview.md`](docs/00-overview.md): goals, non-goals,
-  performance budgets, risks
+  performance budgets, and risks
 - [`docs/01-architecture.md`](docs/01-architecture.md): crates, layers,
-  write and read paths, threading, the API sketch
-- [`docs/roadmap.md`](docs/roadmap.md): milestones M0–M12, each task with
-  what to do, how to accept it and how to verify it
+  the write and read paths, threading, and the API sketch
+- [`docs/roadmap.md`](docs/roadmap.md): milestones M0–M8, each task with
+  what to do, how to accept it, and how to verify it
 - [`docs/decisions.md`](docs/decisions.md): architecture decision records
 - [`docs/subsystems/`](docs/subsystems): one spec per subsystem
+- [`docs/features.jsonc`](docs/features.jsonc): the features, and which
+  tasks build each one
 
 Progress is ticked task by task in [`docs/roadmap.md`](docs/roadmap.md).
 
@@ -61,14 +65,14 @@ This is a sketch from the design; the API will change as it is built.
 
 | Milestone | Delivers |
 | :- | :- |
-| M0 | Workspace, foundation crate, JSON, guardrail checks, fuzzer, CI |
-| M1 | Durable file I/O on Linux, macOS and Windows; a fault-injecting filesystem |
-| M2 | Binary formats: SDOC documents, order-preserving keys, compression, log framing |
-| M3–M4 | The LSM storage engine, crash tests, compaction, caches, benchmarks |
-| M5 | Serializable transactions and the embedded `Database` API |
-| M6–M10 | Documents, graph, time-series, full-text search, vector search |
-| M11 | Network server, protocol and client (loopback-only until TLS is decided) |
-| M12 | Hardening and the first release |
+| M0 | Workspace, foundation crate, JSON, guardrail checks, fuzzer, and CI |
+| M1 | Durable file I/O on Linux, macOS, and Windows; a fault-injecting filesystem |
+| M2 | Binary formats: SDOC documents, order-preserving keys, compression, and log framing |
+| M3–M4 | The LSM storage engine, crash tests, compaction, caches, and benchmarks |
+| M5 | Serializable transactions and the key-value API |
+| M6 | Documents: collections, queries, updates, and secondary indexes |
+| M7 | Graphs, and one transaction across all three models |
+| M8 | Hardening and the first release |
 
 ## Design principles
 
@@ -76,16 +80,19 @@ This is a sketch from the design; the API will change as it is built.
   checksummed; a commit is acknowledged as durable only after its log
   record is synced; crash tests simulate power loss at every sync point.
 - **Hostile input never crashes it.** Every decoder is bounded and fuzzed.
-- **One engine, many models.** Each data model is a library over the same
+- **One engine, three models.** Each data model is a library over the same
   transactions; the facade glues them together.
+- **No `unsafe` code.** Every crate forbids it, and the engine reaches the
+  OS only through Rust's standard library.
 - **Build first.** No third-party crates unless one is impossible to avoid
   (a cryptography library, for example) and the maintainer approves it
   ([dependency policy](docs/02-dependency-policy.md)).
 
 ## Platforms
 
-Linux (x86_64, aarch64), macOS 13+ and Windows 10+ (x86_64), on local
-filesystems ([details](docs/03-platforms.md)).
+Linux (x86_64 and aarch64), macOS 13 or later on Apple Silicon, and
+Windows 10 or later (x86_64), on local filesystems
+([details](docs/03-platforms.md)).
 
 ## Contributing
 

@@ -1,0 +1,186 @@
+# Subsystem: `softshell-platform`
+
+`softshell-platform` is the only crate that touches files and the OS. It defines the `Vfs` trait
+(a virtual filesystem: the small set of file operations the storage engine needs) and three
+implementations of it: `OsVfs` over the real filesystem, `MemVfs` in memory, and `FaultVfs`, which
+simulates crashes and I/O errors. It also supplies OS-seeded randomness for IDs. It guarantees
+that each operation means the same thing on Linux, macOS, and Windows, as `docs/03-platforms.md`
+specifies, and it does all of this through the Rust standard library with no `unsafe` code.
+ADR-0003 (no `unsafe` code; OS access through the standard library only) shapes the whole
+crate, ADR-0006 (64-bit Linux, macOS, and Windows on local filesystems) sets its targets,
+ADR-0011 (a commit is visible only after it is durable; a failed sync halts writes) sets what a
+sync error means, and ADR-0018 (a fault-injecting filesystem, process kills, and our own fuzzer)
+calls for `FaultVfs`. M1.1–M1.5 build it.
+
+## Why a `Vfs` trait over the standard library
+
+The storage engine's promise, that an acknowledged commit survives a crash, rests on a handful of
+operations: append, sync, positional read, durable rename, directory sync, and an exclusive lock.
+Putting them behind one trait does three things:
+
+- All platform `cfg` and every OS-specific standard-library call live in one crate, so the
+  storage engine has one meaning per operation to reason about.
+- `FaultVfs` can stand in for the disk and simulate a crash at every sync point, which no test
+  over a real disk can do.
+- `MemVfs` runs the engine and the model tests in memory, fast and without temporary files.
+
+Before the reset, a `softshell-sys` crate declared Windows functions the standard library lacked,
+which needed `unsafe`. ADR-0003 removes it. A probe on December 2, 2026 (Rust 1.99, Linux, under
+`#![forbid(unsafe_code)]`) showed `File::try_lock`, `write_at`, `read_exact_at`, `sync_data`, and
+`sync_all` on a directory all work from safe code. What this gives up: memory-mapped files,
+`io_uring`, direct I/O, and any OS call the standard library doesn't wrap. M1.3 and M1.4 verify
+what the standard library does on macOS and Windows before the engine relies on it.
+
+## The `Vfs` trait
+
+M1.1 builds this.
+
+```rust
+pub trait Vfs: Send + Sync + 'static {
+    fn create_new(&self, path: &Path) -> Result<Box<dyn WritableFile>, VfsError>; // fails if it exists
+    fn open_append(&self, path: &Path) -> Result<Box<dyn WritableFile>, VfsError>;
+    fn open_read(&self, path: &Path) -> Result<Arc<dyn RandomAccessFile>, VfsError>;
+    fn remove(&self, path: &Path) -> Result<(), VfsError>;
+    fn rename_durable(&self, from: &Path, to: &Path) -> Result<(), VfsError>;
+    fn sync_dir(&self, dir: &Path) -> Result<(), VfsError>;
+    fn create_dir_all(&self, dir: &Path) -> Result<(), VfsError>;
+    fn list_dir(&self, dir: &Path) -> Result<Vec<OsString>, VfsError>; // sorted
+    fn file_size(&self, path: &Path) -> Result<u64, VfsError>;
+    fn lock_exclusive(&self, path: &Path) -> Result<FileLock, VfsError>; // fails at once if held
+}
+
+pub trait WritableFile: Send {
+    fn append(&mut self, bytes: &[u8]) -> Result<(), VfsError>;
+    fn sync_data(&mut self) -> Result<(), VfsError>;
+    fn len(&self) -> u64;
+}
+
+pub trait RandomAccessFile: Send + Sync {
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), VfsError>;
+    fn len(&self) -> u64;
+}
+```
+
+- Writable files are append-only: the engine never overwrites a byte it wrote (ADR-0007, an LSM
+  tree whose files never change once written).
+- `read_exact_at` has no shared file position, so many threads may call it on one file at once.
+- Nothing is durable until `sync_data`. A created, renamed, or removed file is durable only
+  after `sync_dir` on its directory. On NTFS the metadata journal may make it durable sooner;
+  `FaultVfs`'s `Ntfs` profile models that, and the engine never relies on it.
+- `VfsError` keeps the operation, the path, and the OS error's `io::ErrorKind`. A lock already
+  held is its own kind, `Locked`, which the facade reports as the Locked error.
+- `FileLock` releases the lock when dropped.
+
+## `OsVfs`: the real filesystem
+
+M1.2 builds `OsVfs` on Linux, M1.3 on macOS, and M1.4 on Windows. `docs/03-platforms.md` holds
+the durability contract per OS; this table names the standard-library call behind each operation.
+
+| Operation | Linux and macOS | Windows |
+| :- | :- | :- |
+| `append` | `File::write_all` on a file opened for append | The same |
+| `sync_data` | `File::sync_data` | `File::sync_data` |
+| `read_exact_at` | `std::os::unix::fs::FileExt::read_exact_at` | A loop over `std::os::windows::fs::FileExt::seek_read` |
+| `sync_dir` | `File::open(dir)`, then `sync_all` | Open the directory with `OpenOptionsExt::custom_flags(FILE_FLAG_BACKUP_SEMANTICS)`, then `sync_all` |
+| `rename_durable` | `std::fs::rename`, then `sync_dir` of the parent | `std::fs::rename`, then `sync_dir` of the parent |
+| `lock_exclusive` | `File::try_lock` on `LOCK` | `File::try_lock` on `LOCK` |
+
+- **Linux (M1.2):** `sync_data` is `fdatasync(2)` and a directory's `sync_all` is `fsync(2)` on
+  the directory, the behavior the probe on December 2, 2026 exercised.
+- **macOS (M1.3):** plain `fsync(2)` on macOS doesn't flush the drive's cache, so durability needs
+  `fcntl(F_FULLFSYNC)`. The plan relies on the standard library's `sync_all` and `sync_data`
+  issuing `F_FULLFSYNC` on Apple targets. M1.3 verifies this in the pinned toolchain's standard
+  library source and records the file and line in a task note, and checks that `sync_all` on a
+  directory succeeds on APFS.
+- **Windows (M1.4):** `sync_data` and `sync_all` are expected to call `FlushFileBuffers`. Opening
+  a directory needs `FILE_FLAG_BACKUP_SEMANTICS` (`0x0200_0000`), which `custom_flags` passes
+  without `unsafe`. M1.4 verifies three things: that `FlushFileBuffers` on that directory handle
+  succeeds, which Windows call `std::fs::rename` makes in the pinned toolchain, and that a renamed
+  `CURRENT` file survives a power cut in a virtual machine. Every file is opened with
+  `OpenOptionsExt::share_mode` allowing read, write, and delete sharing, so an SST file can be
+  removed while a reader still holds it, as on Unix. `seek_read` moves the handle's file pointer
+  as a side effect; the engine never uses the file pointer, so this is harmless.
+
+## `MemVfs` and `FaultVfs`
+
+M1.1 builds `MemVfs`, and M1.5 builds `FaultVfs`.
+
+- `MemVfs` keeps files in memory with the same semantics as `OsVfs` and no durability model:
+  everything is durable at once. `TxnDb::open_in_memory()` and `Database::open_in_memory()` use
+  it, and so do most unit tests.
+- `FaultVfs` wraps another `Vfs` and keeps, for each file, a durable image and the writes made
+  since the last sync. It is compiled for tests, and outside them only with the
+  `fault-injection` feature, for `cargo xtask crash` and the fuzz targets.
+
+```rust
+pub struct FaultVfs { /* inner Vfs, durable images, pending writes, a schedule */ }
+
+impl FaultVfs {
+    pub fn new(inner: impl Vfs, profile: DirProfile) -> Self;
+    pub fn crash(&self, tear: Tear);                       // drop or tear unsynced writes
+    pub fn fail_at(&self, op: OpKind, nth: u64, kind: io::ErrorKind);
+    pub fn op_count(&self) -> u64;                         // operations so far, for crash points
+}
+
+pub enum DirProfile { Unix, Ntfs }
+pub enum Tear { DropAll, KeepAlignedPrefix { align: u32 } }
+```
+
+- `crash` throws away every write that wasn't synced. With `Tear::KeepAlignedPrefix`, the last
+  unsynced write of each file keeps a prefix aligned to `align` bytes (512 by default), the way a
+  torn sector write looks.
+- The `Unix` profile keeps a create, rename, or remove pending until `sync_dir`. The `Ntfs`
+  profile makes them durable at once, matching NTFS's metadata journal. Crash tests run both.
+- `fail_at` makes the `nth` call of one kind of operation fail with the given error, so tests
+  can check ADR-0011's rule that a failed sync halts writes.
+- `op_count` lets `cargo xtask crash --exhaustive` crash once at each operation in turn.
+
+## OS-seeded randomness
+
+M1.2 builds this on Linux and macOS, and M1.4 on Windows.
+
+```rust
+pub struct OsEntropy { /* per-OS source */ }
+impl softshell_core::id::Entropy for OsEntropy { /* fill(&mut self, buf) */ }
+```
+
+- **Linux and macOS:** read bytes from `/dev/urandom` with `std::fs::File`.
+- **Windows:** no device file exists, and the standard library has no stable public API for OS
+  randomness. `OsEntropy` draws on `std::collections::hash_map::RandomState`, whose SipHash keys
+  the standard library seeds from the OS, and hashes a counter and the time with them.
+- `OsEntropy` supplies the random part of `Id`s and the database's `IDENTITY`, which need to be
+  unpredictable enough not to collide, not secret. Its documentation says it must never generate
+  a key, token, or other secret.
+
+## Invariants
+
+1. Every `Vfs` implementation passes the same conformance suite: create, append, read at offsets
+   from many threads, rename over an existing file, remove a file another handle has open, sorted
+   listing, and a second `lock_exclusive` failing with `Locked`.
+2. After `FaultVfs::crash`, every byte synced before the crash reads back, and no byte written
+   after the last sync does, except a torn prefix when `Tear` asks for one.
+3. Under the `Unix` profile, a create, rename, or remove made since the last `sync_dir` is undone
+   by a crash; under `Ntfs` it survives.
+4. An operation that `fail_at` schedules returns that error, and the operations before it
+   succeed.
+5. A second process can't lock a database's `LOCK` file while the first holds it, on every
+   supported OS.
+6. `OsEntropy` returns different bytes on two calls, on every supported OS.
+7. The crate contains no `unsafe` code.
+
+## Tests
+
+| Invariant | Test | Task |
+| :- | :- | :- |
+| 1 | `crates/platform/tests/conformance.rs`, run over `MemVfs` (M1.1), `OsVfs` in a temporary directory under `target/` (M1.2–M1.4), and `FaultVfs` without crashes (M1.5) | M1.1–M1.5 |
+| 2 | `fault::tests::crash_drops_exactly_the_unsynced_writes`, `crash_keeps_an_aligned_torn_prefix` | M1.5 |
+| 3 | `fault::tests::directory_operations_follow_the_profile` | M1.5 |
+| 4 | `fault::tests::scheduled_failures_fire_on_the_nth_call` | M1.5 |
+| 5 | `crates/platform/tests/lock_across_processes.rs`, which starts a child process with `std::process::Command` | M1.2–M1.4 |
+| 6 | `entropy::tests::two_draws_differ`, a quick check rather than a randomness test | M1.2, M1.4 |
+| 7 | `cargo xtask unsafe`, and the `forbid` lint at compile time | M0.6 |
+
+- CI (M0.8) runs the conformance suite on every runner, so each OS's `OsVfs` is tested on that OS.
+- What a test can't observe, such as whether a sync reached the drive's stable storage, M1.3 and
+  M1.4 check by reading the standard library's source for the pinned toolchain and by
+  power-cutting a virtual machine; each task records how in its notes.

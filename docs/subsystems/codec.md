@@ -1,0 +1,246 @@
+# Subsystem: `softshell-codec`
+
+`softshell-codec` holds every byte format the engine reads or writes, apart from the storage
+engine's own file layouts: the value model (`Value`), JSON and JSONC text, SDOC (the binary
+encoding of stored documents), keycode (the order-preserving encoding of keys), SLZ block
+compression, record framing for the write-ahead log (WAL) and the manifest, and the typed
+conversions between Rust types and `Value`. It does no I/O: every function works on byte slices
+and strings. It guarantees that each value has exactly one encoding in each binary format, that
+every decoder rejects malformed or oversized input with an error before allocating, and that
+keycode's byte order equals value order. ADR-0013 (the value model, SDOC, and keycode, with one
+canonical NaN) defines its formats, ADR-0016 (CRC-32C on every record and block; every format
+versioned) versions them, and ADR-0017 (limits on every input) bounds every decoder. M0.5 ports
+`Value` and JSON from commit `0460966`; M2.1–M2.5 build the rest.
+
+## Why one codec crate, with formats of our own
+
+Every layer above needs the same value model: documents, graph properties, query documents, and
+the CLI's import and export all use `Value`. Keeping every format in one crate with no I/O means
+each decoder can be fuzzed and tested in isolation, and the storage engine depends on byte-level
+promises (one encoding per value, prefix-free keys) that live in one place.
+
+The formats are the project's own because ADR-0002 (first-party dependencies only) rules out
+serde, Protocol Buffers, and compression crates, and because a stored format must never change
+when someone else's crate changes. `nadir-codec`'s KLZ compression was rejected for that reason
+(ADR-0002). The cost is three binary formats to specify, version, keep fixtures for, and fuzz.
+
+## The value model
+
+M0.5 builds this, ported from commit `0460966` without the `F32Vec` variant, which existed for
+vector search (ADR-0001 moves vector search to the backlog).
+
+```rust
+pub enum Value {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    String(String),
+    Bytes(Vec<u8>),
+    Timestamp(Timestamp),   // i64 nanoseconds since the Unix epoch, UTC
+    Id(Id),                 // 128-bit, from softshell-core
+    Array(Vec<Value>),
+    Object(Object),         // insertion-ordered; no repeated key
+}
+```
+
+- **Order:** `Null < Bool < numbers < String < Bytes < Id < Timestamp < Array < Object`.
+  - `Int` and `Float` compare by exact mathematical value, so `5` equals `5.0`, and
+    `i64::MAX` compares correctly with the nearest `f64`.
+  - NaN (not a number) equals NaN and sorts after every other number; `-0.0` equals `0.0`.
+  - Strings and bytes compare byte by byte; arrays and objects compare element by element, with
+    a shorter prefix first.
+  - `PartialEq`, `Eq`, `Ord`, and `Hash` all follow this order. `Value::identical` compares
+    variants and bits instead, for round-trip tests.
+- **One canonical NaN:** every NaN is one value, whatever its sign and payload bits, and is
+  stored as `0x7ff8000000000000` (ADR-0013).
+- **Field names** in stored documents are 1–1,024 bytes of UTF-8, contain no `.` (the path
+  separator), and don't start with `$`, which marks operators and extended JSON.
+- `Object` keeps insertion order and never holds two equal keys: `insert` replaces a value in
+  place, and building one from a list rejects a repeated key.
+- `value!` builds a `Value` with JSON-like syntax; `From` converts the common Rust types, but not
+  `Vec<u8>`, so a vector of integers never becomes `Bytes` by inference.
+
+## JSON and JSONC
+
+M0.5 builds this, ported from commit `0460966`.
+
+```rust
+// softshell_codec::json
+pub fn parse(text: &str, limits: Limits) -> Result<Value, JsonError>;
+pub fn to_string_compact(value: &Value) -> String;
+pub fn to_string_pretty(value: &Value) -> String;
+
+// softshell_codec::jsonc
+pub fn parse(text: &str, limits: Limits) -> Result<Value, JsonError>;
+```
+
+- `json::parse` accepts RFC 8259 JSON. `jsonc::parse` also accepts `//` and `/* */` comments
+  and a trailing comma after the last element, for configuration files written by people.
+- A number with no fraction or exponent that fits an `i64` becomes `Int`; any other becomes a
+  correctly rounded `Float`. Duplicate object keys, lone surrogates, unescaped control
+  characters, a leading byte-order mark, and trailing text are errors.
+- **Extended JSON** writes the types JSON lacks as one-key objects, in both directions:
+
+  | Value | JSON form |
+  | :- | :- |
+  | `Id` | `{"$id": "01JBX…"}`, 26 Crockford base32 characters |
+  | `Timestamp` | `{"$ts": "2026-12-02T12:00:00.000000001Z"}`, RFC 3339 |
+  | `Bytes` | `{"$bytes": "…"}`, padded base64 (RFC 4648) with one accepted text per byte string |
+  | Non-finite `Float` | `{"$float": "NaN" \| "Infinity" \| "-Infinity"}` |
+
+  These four keys are reserved: an object whose first key is one of them must have no other, and
+  one of them anywhere else is an error. The pre-reset `$f32vec` form isn't ported.
+- **Limits:** the text against `max_document_bytes`, each unescaped string against
+  `max_string_bytes`, each container against `max_entries`, and nesting against `max_depth`.
+- **Writers** give one text per value: floats in the shortest form that reads back to the same
+  bits, always with a `.` or an exponent, so they read back as `Float`.
+- `JsonError` carries the kind, byte offset, line, and column. Its `Display` shows at most one
+  escaped character of the input and never a key, so it is safe to log.
+
+## SDOC: binary documents (format version 1)
+
+M2.1 builds this. A stored document is one version byte, `0x01`, followed by one value: a tag
+byte and a payload.
+
+| Tag | Type | Payload |
+| :- | :- | :- |
+| `0x00` | Null | none |
+| `0x01`, `0x02` | false, true | none |
+| `0x03` | Int | Zigzag varint |
+| `0x04` | Float | 8 bytes, little-endian IEEE 754 bits; NaN only as `0x7ff8000000000000` |
+| `0x05` | String | Varint length, then UTF-8 bytes, validated on decode |
+| `0x06` | Bytes | Varint length, then the bytes |
+| `0x07` | Timestamp | Zigzag varint nanoseconds |
+| `0x08` | Id | 16 bytes, big-endian |
+| `0x09` | Array | Varint byte length of the rest, varint count, then the values |
+| `0x0A` | Object | Varint byte length of the rest, varint count, then per field a varint key length, the key, and the value |
+
+```rust
+// softshell_codec::sdoc
+pub fn encode(value: &Value) -> Vec<u8>;
+pub fn decode(bytes: &[u8], limits: Limits) -> Result<Value, SdocError>;
+pub fn field<'a>(bytes: &'a [u8], name: &str, limits: Limits)
+    -> Result<Option<&'a [u8]>, SdocError>;
+```
+
+- Containers carry their byte length, so `sdoc::field` can skip to one top-level field without
+  decoding the others; projections and index maintenance use it.
+- Each value has one encoding: minimal varints, no unused tags (`0x0B` and above are errors, so
+  the pre-reset `F32Vec` tag can't be read), and one NaN.
+- The decoder checks depth, total size, and every declared length against `Limits` and the
+  remaining input before allocating.
+
+## Keycode: order-preserving keys
+
+M2.2 builds this. `keycode::encode(&[KeyPart]) -> Vec<u8>` encodes a tuple of values, each
+ascending or descending, so that comparing two encodings byte by byte gives the same answer as
+comparing the tuples. Document IDs, index entries, and graph keys all use it.
+
+| Element | Encoding |
+| :- | :- |
+| Null | `0x10` |
+| false, true | `0x20`, `0x21` |
+| Number | `0x30`, the 8-byte order key of the nearest `f64` (`-0.0` as `0.0`), then a 2-byte correction holding the exact difference for large `Int`s |
+| NaN | `0x31` |
+| String | `0x40`, the bytes with `0x00` escaped as `0x00 0xFF`, then `0x00 0x01` |
+| Bytes | `0x50`, escaped and terminated like String |
+| Id | `0x60`, 16 bytes, big-endian |
+| Timestamp | `0x70`, the `i64` with its sign bit flipped, big-endian |
+| Array | `0x80`, each element, then `0x00` |
+| Object | `0x90`, each key as a String element and then its value, then `0x00` |
+
+- Equal numbers encode to the same bytes whatever their type, so `5` and `5.0` are one key.
+- Every element encoding is prefix-free, meaning no encoding is the start of another. A
+  descending element inverts every byte of its encoding, which reverses its order.
+- Decoding returns `Int` for an integral number that fits an `i64` and `Float` otherwise:
+  keycode keeps value order, not the numeric type. A caller that needs the original type reads
+  the record.
+- An encoding longer than `max_key_bytes` is an error.
+
+## SLZ: block compression (format version 1)
+
+M2.3 builds this. SLZ is an LZ77 format (one that replaces repeated byte runs with a back
+reference to an earlier copy) for SST blocks, designed for fast decoding.
+
+- A stream is a varint decompressed length, then sequences until that many bytes are produced.
+- A sequence is a token byte (literal length in the high four bits, match length minus four in
+  the low four, and 15 meaning more length follows as a varint), the literal bytes, a 2-byte
+  little-endian offset from 1 to 65,535, and the match. The last sequence holds literals only.
+- The encoder is greedy, with a reused 4,096-entry hash table of 4-byte prefixes, so it is
+  deterministic and allocates nothing per call beyond its output.
+- The decoder checks the declared length against `max_decompressed_bytes`, every offset against
+  the bytes already produced, and every length against the output that remains.
+- A caller stores SLZ only when it saves at least 12.5%; the storage engine records which form a
+  block uses.
+
+## Record framing (format version 1)
+
+M2.4 builds this. The WAL and the manifest are sequences of records written in 32 KiB blocks,
+following the design of LevelDB's log format, so a torn write (a write cut short by a crash)
+damages at most the records it touched.
+
+- Each fragment is a masked CRC-32C of its type and payload (4 bytes, little-endian), the payload
+  length (2 bytes, little-endian), a type byte (`FULL`, `FIRST`, `MIDDLE`, or `LAST`), and the
+  payload.
+- A record that doesn't fit in the rest of a block continues in the next as more fragments. A
+  block's last 1–6 bytes, too short for a header, are zeros.
+- The reader reports a bad checksum or a cut-off fragment in the last block of the last file as
+  `TornTail { offset }`, and anywhere else as `Corruption { offset }`. The storage engine decides
+  what each means (`docs/subsystems/storage-engine.md`).
+- A record is at most 64 MiB; the transaction layer bounds write batches below that.
+
+## Typed conversions
+
+M2.5 builds this. `ToValue` and `FromValue` convert Rust types to and from `Value`, and the
+`record!` macro implements both for a plain struct, with no procedural macros and no serde
+(ADR-0013).
+
+```rust
+pub trait ToValue { fn to_value(&self) -> Value; }
+pub trait FromValue: Sized { fn from_value(value: &Value) -> Result<Self, ConvertError>; }
+
+record! {
+    pub struct Note { title: String, tags: Vec<String>, created: Timestamp }
+}
+```
+
+`FromValue` reports a missing field, a field of the wrong type, and an unknown field as
+`ConvertError` variants that name the field's path.
+
+## Invariants
+
+1. `Value`'s order is total, and `Eq`, `Ord`, and `Hash` agree with it.
+2. For every value, `json::parse(&to_string_compact(&v))` is `identical` to `v`, given limits
+   large enough; the same holds for `to_string_pretty`.
+3. For every value, `sdoc::decode(&sdoc::encode(&v))` is `identical` to `v`, and for every input
+   that decodes, encoding the result returns the same bytes.
+4. For all tuples `a` and `b`, comparing `keycode::encode(a)` and `keycode::encode(b)` as bytes
+   gives the same result as comparing `a` and `b`, ascending and descending.
+5. For every input, `slz::decompress(&slz::compress(x))` returns `x`.
+6. Framed records read back in order; a corrupted or cut-off fragment is `TornTail` only in the
+   last block of the last file, and `Corruption` everywhere else.
+7. No decoder panics, hangs, or allocates past `Limits` on any input.
+8. Every NaN encodes to the canonical NaN, and a decoder rejects any other NaN.
+9. Every version of each binary format stays readable: the fixtures of each version decode to the
+   values stored beside them.
+
+## Tests
+
+| Invariant | Test | Task |
+| :- | :- | :- |
+| 1 | `value::tests::the_order_is_total`, `numbers_compare_like_exact_rationals`, ported | M0.5 |
+| 2 | `json::tests::writers_have_one_text_per_value`, plus the property test `json_round_trips` | M0.5 |
+| 3 | The property tests `sdoc_round_trips` and `sdoc_reencodes_identically` | M2.1 |
+| 4 | The property test `keycode_order_matches_value_order`, with integers and floats near ±2^53 and ±2^63 | M2.2 |
+| 5 | The property test `slz_round_trips`, over random and highly repetitive inputs | M2.3 |
+| 6 | `framing::tests::torn_tail_only_at_the_end_of_the_last_file`, and a test that flips every byte of a framed file | M2.4 |
+| 7 | The fuzz targets `json`, `jsonc`, `sdoc`, `keycode`, `slz`, and `framing` in `fuzz/`, with seeds in `fuzz/corpus/<target>/` | M0.7, M2.1–M2.4 |
+| 8 | `sdoc::tests::only_the_canonical_nan_decodes`, and the keycode NaN case | M2.1, M2.2 |
+| 9 | Fixture tests reading `tests/fixtures/sdoc/v1/`, `tests/fixtures/keycode/v1/`, `tests/fixtures/slz/v1/`, and `tests/fixtures/framing/v1/` | M2.1–M2.4 |
+
+- Each fuzz target also asserts the round trip: whatever decodes must re-encode to the same bytes.
+- The ported JSON tests include the RFC 8259 examples and the base64 vectors of RFC 4648;
+  `base64` is fuzzed through the `json` target's `$bytes` form.
+- `crates/codec/tests/downstream.rs`, ported in M0.5, uses the crate only through its public API,
+  as a crate above would.

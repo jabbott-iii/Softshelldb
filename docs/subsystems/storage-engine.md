@@ -1,0 +1,438 @@
+# Subsystem: `softshell-storage`
+
+`softshell-storage` will be the storage engine: a log-structured merge tree (LSM tree) that keeps
+ordered byte keys and byte values on disk, with atomic write batches, snapshots, and durable
+commits. It guarantees that a commit acknowledged under the `Always` sync policy survives a
+process crash or a power loss, that corrupted bytes are reported as corruption and never served as
+data, and that no file it reads can make it panic or allocate past `Limits`. It knows nothing of
+keyspaces, transactions, or data models; `softshell-txn` builds those on top. The records that
+shaped it are ADR-0007 (an LSM tree with leveled compaction), ADR-0008 (positional reads through
+the engine's own block cache, no `mmap`), ADR-0009 (a persistent copy-on-write B-tree memtable),
+ADR-0011 (a commit is visible only after it is durable, and a failed sync halts writes), ADR-0016
+(CRC-32C on every record and block, and versioned formats), ADR-0017 (limits on every input), and
+ADR-0018 (fault injection and crash tests). Like every crate, it contains no `unsafe` code
+(ADR-0003), and it reaches files only through the `Vfs` trait in `softshell-platform`, so
+`FaultVfs` can fail or crash any file operation.
+
+## Why an LSM tree
+
+The three data models all reduce to an ordered key-value store, and their writes are mostly small
+and scattered: a document plus its index entries, or an edge plus two adjacency keys. An LSM tree
+turns those scattered writes into sequential appends. Each write goes first to the write-ahead log
+(WAL), a file that records every change before it is applied, and then to the memtable, a sorted
+table in memory. When the memtable fills, the engine writes it out as a sorted string table (SST),
+a sorted file that never changes once written. Background compaction merges SST files, keeping
+newer versions of each key and dropping older ones.
+
+Files that never change make crash recovery and checksumming straightforward: a file is either
+fully installed by the manifest (the log that lists the live files) or ignored. The design gives
+up some read speed, because a point read may look in several files, and it rewrites data during
+compaction. Bloom filters keep the extra reads to about one disk read per lookup, and the
+benchmarks in M4.5 measure the rewrite cost (write amplification: bytes written to disk per byte
+a caller wrote) against the budgets in [`docs/00-overview.md`](../00-overview.md#budgets).
+
+The alternatives, a B+tree that updates pages in place and a lock-free skip list for the memtable,
+both lean on `unsafe` code or memory-mapped files in practice, which ADR-0003 rules out.
+
+## Modules
+
+| Module | Will provide | Task |
+| :- | :- | :- |
+| `batch` | `WriteBatch`: an ordered list of puts and deletes, applied atomically | M3.1 |
+| `wal` | WAL segment writer and reader over the record framing from M2.4, and WAL replay | M3.1 |
+| `memtable` | The persistent copy-on-write B-tree and its iterators | M3.2 |
+| `commit` | Sequence numbers, the commit queue, group commit, and the visible sequence number | M3.3 |
+| `sst` | The SST writer and reader: data, index, filter, and properties blocks, and the footer | M3.4 |
+| `bloom` | Building and probing bloom filters | M3.4 |
+| `manifest` | Version edits, the manifest log, `CURRENT`, and `IDENTITY` | M3.5 |
+| `version` | `Version`, the files of each level, shared through `Arc`, and `VersionSet` | M3.5 |
+| `iter` | Merging, level, and bounded iterators, forward and reverse | M3.6 |
+| `compaction` | Picking, merging, compaction filters, output splitting, and the background threads | M4.1 |
+| `cache` | The sharded block cache and the table cache of open readers | M4.3 |
+| `db` | `Storage`: open, write, read, iterate, flush, compact, checkpoint, check, stats, and close | M3.3–M4.4 |
+
+## The public interface
+
+M3.3 builds the write half and M3.6 the read half; M4.4 adds the maintenance calls.
+
+```rust
+pub struct Storage { /* … */ }
+
+impl Storage {
+    pub fn open(vfs: Arc<dyn Vfs>, dir: &Path, options: StorageOptions) -> Result<Storage, StorageError>;
+
+    /// Assigns sequence numbers, appends to the WAL, and applies to the memtable. Returns
+    /// before the commit is durable; the caller waits on the ticket.
+    pub fn append(&self, batch: WriteBatch, sync: SyncPolicy) -> Result<CommitTicket, StorageError>;
+    /// `append` followed by `CommitTicket::wait`.
+    pub fn write(&self, batch: WriteBatch, sync: SyncPolicy) -> Result<Sequence, StorageError>;
+
+    /// The visible state: every commit that has reached its durability point.
+    pub fn snapshot(&self) -> Snapshot;
+    /// The last appended state, which may not be durable yet. Only the single writer uses it.
+    pub fn writer_view(&self) -> Snapshot;
+
+    pub fn get(&self, key: &[u8], at: &Snapshot) -> Result<Option<Vec<u8>>, StorageError>;
+    pub fn iter(&self, range: KeyRange, at: &Snapshot, dir: Direction) -> Result<StorageIter<'_>, StorageError>;
+
+    pub fn flush(&self) -> Result<(), StorageError>;
+    pub fn compact_range(&self, range: KeyRange) -> Result<(), StorageError>;
+    pub fn checkpoint(&self, dest: &Path) -> Result<(), StorageError>;
+    pub fn check(&self) -> CheckReport;
+    pub fn stats(&self) -> StorageStats;
+    pub fn close(self) -> Result<(), StorageError>;
+}
+
+impl CommitTicket {
+    /// Blocks until this commit and every earlier one reach their durability points.
+    pub fn wait(self) -> Result<Sequence, StorageError>;
+}
+```
+
+`StorageError` keeps the kinds that "Errors" in [`docs/01-architecture.md`](../01-architecture.md)
+lists apart: `Corruption { file, offset, detail }`, `Io`, `Limit`, `InvalidInput`, `Halted`, and
+`Locked`, plus `Stalled` (a commit waited longer than `stall_timeout`) and `Closed`.
+
+## Internal keys and sequence numbers
+
+M3.1 builds this. Every version of every key is stored as an internal key:
+
+```text
+internal_key = user_key ++ trailer
+trailer      = 8 bytes, big-endian, bitwise NOT of ((sequence << 8) | kind)
+kind         = 0x01 put, 0x00 delete
+```
+
+- A sequence number is a 56-bit counter that the commit step assigns, one per operation, in
+  commit order. Inverting the trailer makes newer versions of one user key sort first.
+- A delete writes a tombstone: a version that says "this key is gone as of this sequence number".
+  Older versions stay on disk until compaction drops them.
+- A snapshot is a sequence number. Reading at a snapshot returns, for each user key, the newest
+  version whose sequence number is at or below it, and treats a tombstone as "not found".
+- Within one batch, a later operation on the same key wins, because it gets the higher sequence
+  number.
+
+## Sync policies and the meaning of durable
+
+M3.3 builds this. Every commit has a durability point. The commit becomes visible to new readers,
+and `CommitTicket::wait` returns, only when that commit and every earlier commit have reached
+theirs, so visibility always advances in commit order.
+
+| Policy | Durability point | Survives a process crash | Survives a power loss |
+| :- | :- | :- | :- |
+| `Always` (the default) | A WAL sync that covers the commit's record returns success | Yes | Yes |
+| `Interval(d)` | The commit's record is written to the WAL file; a syncer thread syncs at least every `d` | Yes | Commits from the last `d` may be lost |
+| `Never` | The commit's record is written to the WAL file; syncs happen only at segment switches, flushes, and close | Yes | Any commit since the last sync may be lost |
+
+- "Written to the WAL file" means the `write` call has returned, so the bytes are in the OS. The
+  engine keeps no WAL bytes in its own buffers past a commit's append.
+- A WAL sync uses `sync_data`. On macOS and Windows the standard library turns it into a full
+  flush (`docs/03-platforms.md`); M1.3 and M1.4 verify this.
+- Under every policy, recovery restores a prefix of the commit order: if commit `n` survives, every
+  commit before it survives too, because the WAL is replayed in order and stops at the first torn
+  record.
+- `Interval` and `Never` trade the power-loss guarantee for throughput. The caller chooses them;
+  the crash tests check each policy against its row of this table.
+
+## Write batches and the WAL
+
+M3.1 builds this. A `WriteBatch` holds puts and deletes in order. Its encoded size is bounded by
+`max_batch_bytes`, which `softshell-txn` sets from its transaction size limit.
+
+The WAL is a sequence of numbered segment files, `NNNNNN.wal`, written with the record framing from
+M2.4: 32 KiB blocks of fragments, each with a masked CRC-32C, so a torn write damages only the
+records it touched. Masking scrambles a stored CRC so that a CRC computed over bytes that contain
+CRCs stays strong.
+
+```text
+segment     := header_record batch_record*
+header      := magic "SWAL" (4 bytes), format version u32 LE (1),
+               database ID (16 bytes, from IDENTITY), segment number u64 LE
+batch       := first sequence u64 LE, operation count u32 LE, operation*
+operation   := kind u8, key length varint, key, [value length varint, value]   ; value for puts only
+```
+
+- The reader checks the header's magic, version, and database ID, so a segment copied from another
+  database is rejected instead of replayed.
+- The operation count must fit in the bytes that remain, at two bytes per operation at least, and
+  every length is checked against `Limits::max_key_bytes`, `Limits::max_document_bytes`, and the
+  bytes that remain before anything is allocated (ADR-0017).
+
+## The memtable
+
+M3.2 builds this. The memtable is a persistent B-tree of internal keys (ADR-0009). An insert
+copies the nodes on the path from the root to the changed leaf and shares every other node through
+`Arc`, so a snapshot of the memtable is one `Arc` clone of its root, and a reader keeps a stable
+view while the writer goes on.
+
+- Each node holds up to 32 entries. An insert allocates at most one node per level of the tree,
+  plus one more when a node splits.
+- The memtable counts the bytes of its keys and values. When the count passes `memtable_bytes`, it
+  becomes immutable: a new memtable and a new WAL segment start, and the flush thread is signaled.
+  The old segment is synced before the first commit in the new segment can become visible.
+
+## The write path
+
+M3.3 builds this; [`docs/01-architecture.md`](../01-architecture.md#the-write-path) draws it.
+
+1. Under the commit queue mutex, `append` assigns sequence numbers, encodes the batch, writes it to
+   the active WAL segment, inserts it into the active memtable, and publishes the new memtable root
+   to the writer view. It then releases the mutex and returns a `CommitTicket`.
+2. Under `Always`, the first waiting ticket whose commit isn't synced yet becomes the group-commit
+   leader: it records the last appended sequence number, calls `sync_data` once, and on success
+   marks every commit up to that number as synced and wakes the other waiters. This is group
+   commit: one sync for every commit waiting on it.
+3. The visible sequence number advances, in commit order, past each commit that reached its
+   durability point.
+
+## Halting on a failed write or sync
+
+M3.3 builds this for the WAL, M3.5 for the manifest and flushes, and M4.1 for compaction.
+
+When a write or sync of the WAL or the manifest fails, the engine never retries it: on Linux a
+failed sync can leave pages marked clean, so a retry may report success for data that never
+reached the disk (ADR-0011). The commit that hit the failure returns `Io`. From then on:
+
+- every later write, including commits already waiting, returns `Halted`;
+- flushes and compactions stop;
+- reads keep working;
+- reopening the database recovers from the WAL.
+
+A failed write or sync of an SST during a flush or a compaction halts writes the same way. The
+half-written file is in `tmp/`, nothing references it, and the next open removes it.
+
+## SST files
+
+M3.4 builds this format, version 1. Files are written to `tmp/NNNNNN.sst`, synced, renamed into
+the database directory, and the directory is synced; only then may a version edit name them.
+
+```text
+[data block 0] … [data block n]
+[filter block]        bloom filter over the file's user keys
+[properties block]    entry count, smallest and largest key, sequence range, raw and stored sizes
+[metaindex block]     "filter" → handle, "properties" → handle
+[index block]         the last internal key of each data block → its handle
+[footer, 52 bytes]    metaindex handle and index handle (each padded to 20 bytes),
+                      format version u32 LE (1), masked CRC-32C of the 44 bytes before it,
+                      magic "SSST"
+```
+
+- A data block holds about `block_bytes` (4 KiB by default) of internal keys and values before
+  compression. Each entry is `shared prefix length varint, unshared length varint, value length
+  varint, unshared key bytes, value`. Every 16th entry is a restart point, with a shared length of
+  0, so a reader can binary-search the block. The block ends with the restart offsets (`u32` LE
+  each) and their count.
+- Every block ends with a 5-byte trailer: the compression type (0 none, 1 SLZ from M2.3) and the
+  masked CRC-32C of the block and the type. A block is stored compressed only when SLZ saves at
+  least 12.5%.
+- A block handle is a varint offset and a varint size. A reader checks that each handle lies
+  inside the file and that its size is at most `Limits::max_decompressed_bytes` before reading it.
+- A bloom filter is a bit array that answers "definitely not in this file" or "maybe in this
+  file". It uses 10 bits per key and 7 probes: with `h = mix64(fnv1a64(user_key))`, where `mix64`
+  is SplitMix64's finalizer, probe `i` is `(low32(h) + i × high32(h)) mod m`. The hash is part of
+  the format, and changing it is a format change.
+
+## The manifest, `CURRENT`, and `IDENTITY`
+
+M3.5 builds these formats, version 1. A version is the set of live SST files at each level. The
+manifest is a log of version edits, framed like the WAL, whose first record is a header with the
+magic `SMAN`, the format version, and the database ID.
+
+| Field of a version edit | Meaning |
+| :- | :- |
+| `log_number` | WAL segments numbered below it are no longer needed |
+| `next_file_number` | The next number for any new file |
+| `last_sequence` | The highest sequence number in any SST |
+| `add_file` | Level, file number, size, smallest and largest internal key, and sequence range |
+| `delete_file` | Level and file number |
+| `formats` | The format version of every file type this database writes, keycode's included |
+
+- `CURRENT` names the live manifest. It holds three lines of ASCII: `softshell CURRENT 1`, the
+  manifest's file name, and `crc32c=` followed by eight hex digits over the first two lines. It is
+  replaced by writing a new file in `tmp/`, syncing it, renaming it over `CURRENT`, and syncing the
+  directory.
+- `IDENTITY` holds the magic `SIDN`, the format version, the 128-bit database ID, and a masked
+  CRC-32C. It is written once, when the database is created.
+- `LOCK` holds no data and is never read, so it has no format; the engine locks it with
+  `File::try_lock` for as long as the database is open.
+- When the manifest passes 64 MiB, the engine writes a new one that starts with a full snapshot of
+  the current version, syncs it, and switches `CURRENT` to it.
+
+## Recovery
+
+M3.5 builds this.
+
+1. Lock `LOCK`; if another process holds it, fail with `Locked`. Read `IDENTITY`, or create it on
+   the first open.
+2. Read `CURRENT`, then replay the manifest it names into a `VersionSet`. A manifest record that
+   fails its checksum is corruption and fails the open, except a torn last record, which was never
+   synced and is dropped.
+3. Replay every WAL segment numbered at or above the manifest's `log_number`, in order, into a
+   fresh memtable. A torn tail in the last block of the last segment ends the replay: it is logged
+   at `warn` with its offset and size, and a new segment starts. A bad record anywhere else fails
+   the open with `Corruption`, naming the segment and the offset. There is no mode that skips
+   corrupted records.
+4. Flush the recovered memtable to level 0, write and sync a version edit, delete the replayed WAL
+   segments, and remove `tmp/` and every SST file the manifest doesn't list, logging each name.
+
+## Reads and iterators
+
+M3.6 builds this.
+
+- `get` looks in the active memtable, the immutable memtables from newest to oldest, the level-0
+  files from newest to oldest, and then at most one file per deeper level, found by binary search
+  on key ranges. It probes each file's bloom filter before reading any of its data blocks.
+- `iter` merges the same sources into one ordered stream, skips versions newer than the snapshot,
+  older versions of the same key, and tombstones, and works forward or in reverse. A range or prefix
+  bound is pushed down, so files outside it are never opened.
+- A read pins the `Version` and the memtables it uses. No file is deleted while a pinned version
+  lists it.
+
+## Compaction
+
+M4.1 builds this.
+
+- **Levels:** level 0 holds flushed memtables, whose key ranges may overlap. Levels 1–6 each hold
+  files whose key ranges don't overlap. Level 1 targets 256 MiB, and each deeper level 10 times the
+  level above.
+- **Score:** level 0 scores its file count over `l0_compaction_trigger`; every other level scores
+  its bytes over its target. The highest score above 1 is compacted first.
+- **Picking:** a level-0 compaction takes every overlapping level-0 file and the overlapping
+  level-1 files. A deeper compaction takes the next file after the level's round-robin cursor and
+  the overlapping files one level down.
+- **Merging:** inputs are merged in internal-key order. Outputs split at `target_file_bytes`, and
+  only between two different user keys, so one user key's versions never span two files of a
+  level.
+- **Dropping versions:** a version is dropped when a newer version of the same user key exists and
+  no live snapshot lies between the two. A tombstone is dropped when no deeper level can hold an
+  older version of its key and no snapshot needs it.
+- **Compaction filters:** a filter registered for a key prefix may drop versions older than every
+  live snapshot. `softshell-txn` registers one per dropped keyspace (ADR-0012, keyspaces are
+  prefixes). A file whose whole key range lies under such a prefix is removed by a version edit
+  without being read.
+- **Installing:** outputs are synced and renamed into place, then one version edit adds the outputs
+  and deletes the inputs. Input files are deleted from disk once no live `Version` lists them.
+- **Threads:** one flush thread and `compaction_threads` compaction threads. Two compactions never
+  share a file. With `BackgroundMode::Inline`, flushes and compactions run on the committing
+  thread right after its commit instead, which makes runs repeatable for the operation-count
+  tests and suits single-threaded embedders.
+
+## Backpressure
+
+M4.2 builds this. Backpressure slows or stops commits when background work falls behind, so that
+level 0 and the memtables can't grow without bound.
+
+| Condition | Effect on commits |
+| :- | :- |
+| Level-0 files ≥ `l0_slowdown` | Each commit is delayed by 1 ms |
+| Level-0 files ≥ `l0_stop` | Commits wait until compaction brings the count below `l0_stop` |
+| Immutable memtables ≥ `max_immutable_memtables` | Commits wait for a flush |
+
+Each stall's start, end, and cause are logged at `info` and counted in the stats. A stall never
+fails a commit by itself. A commit that waits longer than `stall_timeout`, which is off by
+default, returns `Stalled`, and a waiting commit returns `Halted` if writes halt meanwhile.
+
+## Caches
+
+M4.3 builds this.
+
+- **Block cache:** data blocks, after their checksum is verified and they are decompressed, keyed
+  by file number and offset. It has 16 shards, each a least-recently-used (LRU) list that evicts
+  the block unused for longest, and it charges each block by its size against `block_cache_bytes`.
+- **Table cache:** open SST readers with their index and filter blocks, at most `max_open_files`.
+  Evicting a reader closes its file handle.
+
+## Checkpoints, checks, and stats
+
+M4.4 builds this.
+
+- `checkpoint(dest)` pauses file deletions, flushes, copies every live SST through the `Vfs`,
+  writes a new manifest holding a snapshot of the current version, a fresh `CURRENT`, and the same
+  `IDENTITY` into `dest`, syncs them and the directory, and resumes deletions. The result opens as
+  a database.
+- `check()` reads and verifies every block of every live file, the manifest's level invariants,
+  and every WAL record. It returns a `CheckReport` listing every problem with its file and offset,
+  instead of stopping at the first one.
+- `stats()` reports, per level, files, bytes, compactions, and bytes read and written; and in
+  total, write and space amplification, stall count and time, block cache hits and misses, WAL
+  syncs with a histogram of commits per sync, flush and compaction times, data blocks read from
+  disk, and bloom filter probes and false positives.
+
+## Options
+
+| Option | Default |
+| :- | :- |
+| `sync` | `SyncPolicy::Always` |
+| `memtable_bytes` | 64 MiB |
+| `max_immutable_memtables` | 2 |
+| `max_batch_bytes` | 64 MiB |
+| `block_bytes` | 4 KiB |
+| `block_cache_bytes` | 64 MiB |
+| `target_file_bytes` | 64 MiB |
+| `l1_target_bytes` | 256 MiB |
+| `l0_compaction_trigger`, `l0_slowdown`, `l0_stop` | 4, 8, 12 |
+| `compaction_threads` | `clamp(cores / 2, 1, 4)` |
+| `background` | `BackgroundMode::Threads` |
+| `max_open_files` | 1,000 |
+| `compression` | SLZ |
+| `stall_timeout` | None |
+| `limits` | `Limits::default()` |
+
+## Invariants
+
+1. A commit acknowledged under `Always` is present after any crash at any sync point.
+2. After recovery, the database holds a prefix of the commit order, under every sync policy.
+3. No reader sees a commit before it reaches its durability point, and visibility follows commit
+   order.
+4. After a failed WAL, manifest, or SST write or sync, no later write succeeds until reopen.
+5. A byte changed in any WAL, manifest, SST, `CURRENT`, or `IDENTITY` file produces `Corruption`
+   or a torn-tail recovery, never a wrong value and never a panic.
+6. Files in levels 1–6 don't overlap within their level, and no user key's versions span two
+   files of one level.
+7. Every sequence number in an SST is at or below the manifest's `last_sequence`, and WAL replay
+   never produces a sequence number at or below it.
+8. A read at a snapshot returns the same results before and after any flush or compaction.
+9. No file is deleted while a live `Version` lists it.
+10. Memory held by the block cache never exceeds `block_cache_bytes` plus one block per shard.
+11. A point lookup of a present key, in a tree compacted into one level, reads at most one data
+    block from disk; a lookup of an absent key usually reads none.
+
+## Tests
+
+Integration tests live in `crates/storage/tests/`, and property tests use
+`softshell_core::testing::check`. Fixtures live in
+`tests/fixtures/{wal,sst,manifest,current,identity}/v1/`, and fuzz targets in `fuzz/` take their
+seeds from `fuzz/corpus/<target>/`.
+
+| Invariant | Test | Task |
+| :- | :- | :- |
+| 1, 2 | `crash_points`: runs a workload on `FaultVfs` and crashes at every sync point, under each sync policy; `cargo xtask crash --exhaustive` drives it | M3.7 |
+| 1, 2 | Process kills of a real child process, through `cargo xtask crash` | M3.8 |
+| 3 | `visibility_after_sync`: a `FaultVfs` holds a sync open, and a reader on another thread must not see the commit until it returns | M3.3 |
+| 3 | `group_commit_shares_syncs`: 16 threads commit while the first sync is held; exactly 2 syncs serve the 16 commits | M3.3 |
+| 4 | `halt_on_sync_error` and `halt_on_flush_error`: `FaultVfs` fails one sync or write; every later write returns `Halted`, reads still work, and reopen recovers | M3.3, M3.5 |
+| 5 | `corruption`: flips each byte of each file type in turn, then opens and reads | M3.7 |
+| 5 | Fuzz targets `wal_segment`, `wal_batch`, `sst_block`, `sst_footer`, `sst_file`, `manifest`, `current_file`, and `identity_file` | M3.1, M3.4, M3.5 |
+| 5 | `fixtures_v1`: reads every committed fixture of every version and checks its contents | M3.1, M3.4, M3.5 |
+| 6, 7, 9 | `check()` after every install under the `dev` feature, and `compaction_invariants` over random workloads | M4.1, M4.4 |
+| 8 | `model_random_ops`: random puts, deletes, snapshots, flushes, compactions, and reopens against a `BTreeMap` model | M3.7, extended in M4.1 |
+| 8 | `iter_model`: forward and reverse ranges and prefixes at random snapshots against the model | M3.6 |
+| 8 | `memtable_model`: memtable inserts and snapshots against the model | M3.2 |
+| 10 | `block_cache_bound`: fills the cache past its size and checks the charge | M4.3 |
+| 11 | `op_counts`: see below | M4.3 |
+
+The timing budgets are enforced only on the reference machine, by `cargo xtask bench` from M4.5.
+CI instead runs these operation-count checks, which give the same result on every runner because
+they use `BackgroundMode::Inline`, a `MemVfs` that counts calls, and fixed seeds:
+
+- `op_counts::point_lookup_present`: after `compact_range` over 100,000 keys, each lookup reads at
+  most one data block from the `Vfs`.
+- `op_counts::point_lookup_absent`: over 10,000 absent keys from a fixed seed, at most 1.2% read a
+  data block (the bloom filter's expected false-positive rate is about 0.8%).
+- `op_counts::range_scan`: a scan of `k` keys reads at most `ceil(k × entry size / block_bytes)`
+  data blocks plus one per level.
+- `op_counts::write_amplification`: a fixed workload's bytes written by flushes and compactions,
+  divided by the bytes callers wrote, stays within the write-amplification budget.
+- `op_counts::memtable_insert_allocations`: under the `dev` feature, the memtable counts the nodes
+  each insert creates (a plain counter, not an allocator hook, which would need `unsafe`), and an
+  insert creates at most one node per tree level plus one.

@@ -1,7 +1,8 @@
 # Contributing to softshellDB
 
-Thanks for your interest in softshellDB, an all-in-one NoSQL database
-engine and library written in Rust with no third-party crates. This guide
+Thanks for your interest in softshellDB, an embedded NoSQL database
+engine for key-value, document, and graph data, written in Rust with no
+third-party crates and no `unsafe` code. This guide
 covers how to propose a change, set up a machine, check your work and open
 a pull request.
 
@@ -44,8 +45,11 @@ them is still `Proposed`. A task is done when:
 3. its checkbox is ticked, and only then;
 4. the docs are up to date: the subsystem spec where behavior or design
    changed, an ADR in [`docs/decisions.md`](docs/decisions.md) where a
-   decision changed, and the task's feature in
-   [`docs/features.jsonc`](docs/features.jsonc).
+   decision changed, the task's feature in
+   [`docs/features.jsonc`](docs/features.jsonc), the "Status" section of
+   [`README.md`](README.md) so it agrees with the roadmap's ticks, and the
+   "Read before working" table and workspace map in
+   [`AGENTS.md`](AGENTS.md) for a new crate, command, or document.
 
 A criterion that needs an OS you do not have stays unticked, with a
 `⏳ needs <OS>: <the remaining check>` line under the task.
@@ -64,16 +68,15 @@ up on:
   the dependency matrix in
   [`docs/01-architecture.md`](docs/01-architecture.md) lists. Data-model
   crates never depend on each other.
-- **`unsafe` and platform `cfg` live in `softshell-sys` and
-  `softshell-platform` only,** with a `// SAFETY:` comment on every
-  `unsafe` block.
+- **No `unsafe` code anywhere.** Every crate forbids it (ADR-0003, no
+  `unsafe` code), and platform `cfg` lives in `softshell-platform` only.
 - **Never lose an acknowledged commit.** Changes to `storage`, `txn` or
   `platform` keep the crash tests passing and answer the storage review
   checklist in [`docs/04-quality.md`](docs/04-quality.md).
 - **Hostile input never panics.** Every decoder checks bounds and sizes
   and has a fuzz target.
-- **Format changes are versioned.** A change to what is written to disk or
-  the wire bumps the format's version, keeps old data readable or clearly
+- **Format changes are versioned.** A change to what is written to disk
+  bumps the format's version, keeps old data readable or clearly
   rejected, and adds fixtures.
 - **Smallest complete change.** No unrelated refactors, renames or
   reformatting. Keep public APIs unless the issue agreed to break one.
@@ -100,7 +103,7 @@ up on:
 - **Unit tests** go in a `#[cfg(test)] mod tests` beside the code, and
   **integration and model tests** in the crate's `tests/` folder.
 - **Property tests,** which check a property against many generated
-  inputs, use `softshell_core::testing::check`.
+  inputs, use `softshell_core::testing::check`, from roadmap task M0.4.
 - **Format fixtures** go in `tests/fixtures/<format>/v<N>/`, **fuzz seeds**
   in `fuzz/corpus/<target>/`, and **benchmarks** in `bench/`.
 
@@ -110,8 +113,11 @@ says how strict each one must be.
 
 ## Checks
 
-Run these before every pull request. `cargo xtask ci` exists; the others
-come with their roadmap tasks (`cargo xtask help` lists what there is):
+Run these before every pull request. None of them exists yet:
+`cargo xtask ci` comes with roadmap task M0.6, `fuzz-smoke` with M0.7,
+`crash` with M3.8, and `bench` with M4.5, and `cargo xtask help` will list
+what there is. Until M0.6, run the commands in "Check commands" in
+[`.claude/rules/rust.md`](.claude/rules/rust.md).
 
 | Command | When |
 | :- | :- |
@@ -120,8 +126,8 @@ come with their roadmap tasks (`cargo xtask help` lists what there is):
 | `cargo xtask crash --exhaustive` | A change to `storage`, `txn` or `platform` |
 | `cargo xtask bench <filter>` | Performance work (paste before and after) |
 
-`cargo xtask ci` prints each check's result, and a passing run ends with
-a line like this one. The count grows as roadmap tasks add checks.
+From M0.6, `cargo xtask ci` prints each check's result, and a passing run
+ends with this line:
 
 ```text
 == ci: all 9 checks passed
@@ -150,8 +156,8 @@ rules. The text of messages, docs, and comments follows
 - **Body:** what changed and why, not how, and the roadmap task or issue
   it belongs to, wrapped at 72 characters. End with `Closes #12` or
   `Refs #12`, and add `BREAKING CHANGE: …` when the commit breaks a public
-  API, an on-disk format, or the wire protocol (a break also needs an ADR
-  in [`docs/decisions.md`](docs/decisions.md)).
+  API or an on-disk format (a break also needs an ADR in
+  [`docs/decisions.md`](docs/decisions.md)).
 
 Each commit holds one logical change. A task's code, its tests, and the
 docs and roadmap tick it needs go in the same commit; unrelated work goes
@@ -164,8 +170,9 @@ A crash right after the rename could lose the directory entry, so
 the manifest would reference a file that is gone.
 ```
 
-Coding agents never commit; they leave changes for a person to review and
-commit.
+Coding agents commit only when the maintainer asks for it in the
+conversation, and push only when asked for that too
+([`.claude/rules/commits.md`](.claude/rules/commits.md)).
 
 ## Reporting a problem
 
@@ -189,7 +196,7 @@ softshellDB is licensed under the Apache License, Version 2.0
 you submit is under the same license, with no further terms: there is no
 sign-off and no contributor license agreement. Every new source file starts
 with the license header that ADR-0004 (an Apache-2.0 header on every source
-file) specifies, and `cargo xtask headers` checks it.
+file) specifies, which `cargo xtask headers` checks from roadmap task M0.6.
 
 ## Code of conduct
 

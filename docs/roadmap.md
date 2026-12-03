@@ -1,0 +1,954 @@
+# Roadmap
+
+This file lists every planned task of softshellDB, in the order to do them, with how each one is
+accepted and verified. The user approved this plan, and accepted ADR-0001 through ADR-0020, on
+December 2, 2026.
+
+## How to use this file
+
+- Work from the top down. A task is unblocked when every task in its `Depends` line is ticked and
+  every decision its milestone lists is `Accepted` in [`decisions.md`](decisions.md).
+- Tick a task only after its `Accept` results hold and its `Verify` commands ran and passed, as
+  "Roadmap tasks" in [`CONTRIBUTING.md`](../CONTRIBUTING.md) says. In the same change, update the
+  task's feature in [`features.jsonc`](features.jsonc) and the "Status" section of
+  [`README.md`](../README.md).
+- A milestone's exit criteria are checked by a person, not by an agent.
+- Within each milestone, work moves through Linux, then macOS, then Windows. A check that needs an
+  OS the session lacks stays open, with a `⏳ needs <OS>: <the remaining check>` line under the
+  task, and the task stays unticked until someone runs it.
+- Task IDs never change and are never reused. A new task takes the next free number in its
+  milestone. A finished task's text never changes; a dated `Note:` records anything learned
+  later.
+- Until M0.6 builds `xtask`, the full check is the three commands in "Check commands" in
+  [`.claude/rules/rust.md`](../.claude/rules/rust.md). From M0.6 on, it is `cargo xtask ci`, which
+  ends with `== ci: all 9 checks passed`.
+
+---
+
+## M0 — Foundation and guardrails
+
+**Goal:** a workspace that builds on every target, with the foundation crate and JSON ported from
+before the reset, every guardrail check in `cargo xtask ci`, a fuzz harness, and CI on four
+runners.
+
+**Decisions:** ADR-0001 (scope), ADR-0002 (first-party dependencies only), ADR-0003 (no `unsafe`
+code), ADR-0004 (license headers), ADR-0005 (layered crates), ADR-0006 (targets), ADR-0017
+(limits on every input), and ADR-0018 (our own test tools).
+
+- [ ] **M0.1 — workspace: skeleton, toolchain, and lints**
+  - Depends: none
+  - Do:
+    - Create the root `Cargo.toml`, `rust-toolchain.toml` (1.99.1, with `rustfmt` and `clippy`),
+      `clippy.toml`, and `.cargo/config.toml`, as "Workspace layout" in
+      [`01-architecture.md`](01-architecture.md) shows, with `rust-version = "1.99.1"` and
+      `unsafe_code = "forbid"`.
+    - Create every package in the dependency matrix as a stub that builds: a crate root with the
+      Apache-2.0 header (ADR-0004), `#![forbid(unsafe_code)]`, and a doc comment naming its spec;
+      a manifest with `[lints] workspace = true` and only the edges its matrix row allows.
+    - Give each library crate copies of `LICENSE` and `NOTICE`, and set `publish = false` on
+      `xtask`, `softshell-bench`, and `softshell-fuzz` ([`05-release.md`](05-release.md)).
+  - Accept:
+    - `Cargo.lock` lists the 13 workspace packages and nothing else.
+    - Every crate root starts with the header and `#![forbid(unsafe_code)]`.
+  - Verify: `cargo build --workspace --all-targets --offline --locked` (expect success);
+    `cargo fmt --all --check` (expect no output);
+    `cargo clippy --workspace --all-targets --offline --locked -- -D warnings` (expect no
+    warnings); `cargo test --workspace --offline --locked` (expect every result `ok`);
+    `cargo tree --workspace --edges normal,build,dev --target all --prefix none` (expect only
+    workspace packages)
+
+- [ ] **M0.2 — core: bytes, varints, errors, and limits**
+  - Note: 2026-12-02: the user chose to port this code from commit `0460966` (ADR-0002).
+  - Depends: M0.1
+  - Do:
+    - Port `error`, `bytes`, `varint`, and `limits` with their tests from commit `0460966`, as
+      "Modules", "Errors", "Byte readers and varints", and "Limits" in
+      [`subsystems/core.md`](subsystems/core.md) describe.
+    - Drop `max_vector_dims`, add `max_traversal_depth`, `max_visited_nodes`, and `max_results`,
+      and raise `max_decompressed_bytes` to 32 MiB, as the "Limits" table gives.
+    - Review the ported code against `.claude/rules/rust.md` and `.claude/rules/testing.md`.
+  - Accept:
+    - Every ported test passes under its pre-reset name.
+    - `limits::tests::default_limits_let_a_maximum_document_decompress` and
+      `limits::tests::defaults_match_the_spec` pass.
+  - Verify: `cargo test -p softshell-core --offline --locked` (expect every result `ok`);
+    `cargo clippy -p softshell-core --all-targets --offline --locked -- -D warnings` (expect no
+    warnings)
+
+- [ ] **M0.3 — core: CRC-32C, hashes, and PCG32**
+  - Note: 2026-12-02: SHA-256 isn't ported; no API tokens remain in scope (ADR-0001).
+  - Depends: M0.2
+  - Do:
+    - Port `crc32c`, `hash`, and `rng` with their tests from commit `0460966`, as "Checksums,
+      hashes, and random numbers" in [`subsystems/core.md`](subsystems/core.md) describes.
+  - Accept:
+    - `crc32c::tests::check_value` shows `crc32c(b"123456789") == 0xE306_9283`.
+    - `hash::tests::fnv1a64_known_values` and `rng::tests::matches_the_reference_output` pass.
+  - Verify: `cargo test -p softshell-core --offline --locked` (expect every result `ok`)
+
+- [ ] **M0.4 — core: ids, clock, civil time, logging, metrics, CLI parser, and test harness**
+  - Depends: M0.3
+  - Do:
+    - Port `id`, `clock`, `civil`, `log`, `metrics`, `cli`, and `testing`, and the integration
+      tests in `crates/core/tests/` except `sha256_cavp.rs` and `vectors/`, from commit
+      `0460966`, as "IDs and time", "Logging, metrics, and the CLI parser", and "The test harness"
+      in [`subsystems/core.md`](subsystems/core.md) describe.
+  - Accept:
+    - `crates/core/tests/check_replay.rs` shows one seed replaying the same cases.
+    - `id::tests::monotonic_when_the_clock_steps_back` passes.
+  - Verify: `cargo test -p softshell-core --offline --locked` (expect every result `ok`);
+    `SOFTSHELL_SEED=42 cargo test -p softshell-core --offline --locked` (expect every result
+    `ok`)
+
+- [ ] **M0.5 — codec: `Value`, JSON, and JSONC**
+  - Note: 2026-12-02: `Value::F32Vec` and the `$f32vec` JSON form aren't ported (ADR-0013).
+  - Depends: M0.4
+  - Do:
+    - Port `value`, `json`, `jsonc`, `macros`, `base64`, `test_values`, and
+      `tests/downstream.rs` from commit `0460966`, as "The value model" and "JSON and JSONC" in
+      [`subsystems/codec.md`](subsystems/codec.md) describe.
+    - Add the property test `json_round_trips`.
+  - Accept:
+    - `Value` has the ten variants of ADR-0013.
+    - `value::tests::the_order_is_total` and `json_round_trips` pass.
+  - Verify: `cargo test -p softshell-codec --offline --locked` (expect every result `ok`)
+
+- [ ] **M0.6 — xtask: guardrail checks and `cargo xtask ci`**
+  - Depends: M0.5
+  - Do:
+    - Port `xtask` from commit `0460966` and build the nine checks of "Guardrail checks" in
+      [`04-quality.md`](04-quality.md), as [`subsystems/cli-and-tools.md`](subsystems/cli-and-tools.md)
+      describes. Replace the pre-reset `unsafe-audit` with `cargo xtask unsafe` for ADR-0003.
+    - `layers` reads the dependency matrix in `01-architecture.md`; `features` reads
+      `docs/features.jsonc` with the codec's JSONC parser and the roadmap's ticks.
+  - Accept:
+    - `cargo xtask ci` runs nine checks and ends with `== ci: all 9 checks passed`.
+    - A test for each check shows it fails on a planted violation and names the file: a crate
+      root without `#![forbid(unsafe_code)]`, a forbidden matrix edge, a registry dependency, a
+      missing header, and a ticked task outside every feature.
+  - Verify: `cargo xtask ci` (expect `== ci: all 9 checks passed`);
+    `cargo test -p xtask --offline --locked` (expect every result `ok`)
+
+- [ ] **M0.7 — fuzz + xtask: the fuzz smoke harness**
+  - Depends: M0.6
+  - Do:
+    - Build the fuzz driver and its target table in `softshell-fuzz`, and
+      `cargo xtask fuzz-smoke --target <t> --secs <n>`, as "The fuzzer" in
+      [`subsystems/cli-and-tools.md`](subsystems/cli-and-tools.md) describes.
+    - Add the `json` and `jsonc` targets, with seeds in `fuzz/corpus/json/` and
+      `fuzz/corpus/jsonc/`.
+  - Accept:
+    - A test target that panics on one input has that input found, saved under `fuzz/crashes/`,
+      and named in the output.
+    - The `json` and `jsonc` targets run 60 seconds each with no finding.
+  - Verify: `cargo xtask fuzz-smoke --target json --secs 60` (expect no findings);
+    `cargo xtask fuzz-smoke --target jsonc --secs 60` (expect no findings); `cargo xtask ci`
+    (expect `== ci: all 9 checks passed`)
+
+- [ ] **M0.8 — ci: the CI workflow on four runners**
+  - Depends: M0.7
+  - Do:
+    - Add `.github/workflows/ci.yml` as "CI" in [`04-quality.md`](04-quality.md) and
+      [`subsystems/cli-and-tools.md`](subsystems/cli-and-tools.md) describe: `cargo xtask ci` on
+      Linux x86_64 and aarch64, macOS aarch64, and Windows x86_64, plus fuzz smoke on Linux
+      x86_64.
+    - Pin every action by full commit SHA with a version comment, and give the token read-only
+      access.
+  - Accept:
+    - A pull request's CI run passes on all four runners.
+    - Every `uses:` line in the workflow names an `actions/` action by a 40-character SHA.
+  - Verify: `gh run list --workflow ci.yml --limit 1` (expect `completed` and `success`);
+    `grep -n 'uses:' .github/workflows/ci.yml` (expect only `actions/` actions pinned by full
+    SHA)
+
+**Exit criteria (M0):** `cargo xtask ci` passes on all four CI runners; `Cargo.lock` lists only
+workspace packages; no crate contains `unsafe` code; the ported core and codec tests pass under
+their pre-reset names.
+
+---
+
+## M1 — Durable files on three OSes
+
+**Goal:** one file interface, `Vfs`, whose sync, rename, and lock operations mean the same thing
+on Linux, macOS, and Windows, built on the standard library alone, plus an in-memory and a
+fault-injecting implementation for tests.
+
+**Decisions:** ADR-0003 (no `unsafe` code), ADR-0006 (targets), ADR-0011 (visible only when
+durable), and ADR-0018 (our own test tools).
+
+- [ ] **M1.1 — platform: the `Vfs` trait, `MemVfs`, and the conformance suite**
+  - Depends: M0.6
+  - Do:
+    - Build the `Vfs`, `WritableFile`, and `RandomAccessFile` traits, `VfsError`, `FileLock`, and
+      `MemVfs`, as "The `Vfs` trait" and "`MemVfs` and `FaultVfs`" in
+      [`subsystems/platform.md`](subsystems/platform.md) describe.
+    - Write `crates/platform/tests/conformance.rs` as a suite any `Vfs` can run.
+  - Accept:
+    - The conformance suite passes over `MemVfs`, including reads from many threads at once and a
+      second `lock_exclusive` failing with `Locked`.
+  - Verify: `cargo test -p softshell-platform --offline --locked` (expect every result `ok`);
+    `cargo xtask ci` (expect `== ci: all 9 checks passed`)
+
+- [ ] **M1.2 — platform: `OsVfs` on Linux, and OS-seeded randomness**
+  - Depends: M1.1
+  - Do:
+    - Build `OsVfs` for Linux with the standard-library calls in "`OsVfs`: the real filesystem"
+      in [`subsystems/platform.md`](subsystems/platform.md), following the Linux contract in
+      [`03-platforms.md`](03-platforms.md).
+    - Build `OsEntropy` from `/dev/urandom`, as "OS-seeded randomness" describes.
+    - Add `crates/platform/tests/lock_across_processes.rs`.
+  - Accept:
+    - The conformance suite passes over `OsVfs` in a temporary directory.
+    - A child process can't lock a `LOCK` file the parent holds.
+    - `entropy::tests::two_draws_differ` passes.
+  - Verify: `cargo test -p softshell-platform --offline --locked` (expect every result `ok`);
+    `cargo xtask ci` (expect `== ci: all 9 checks passed`)
+
+- [ ] **M1.3 — platform: `OsVfs` on macOS, with full-flush syncs verified**
+  - ⏳ needs macOS: the conformance suite and `lock_across_processes` on the macOS CI runner
+  - Depends: M1.2, M0.8
+  - Decide first: if the pinned standard library doesn't issue `F_FULLFSYNC`, or `sync_all` on a
+    directory fails on APFS, how does the engine reach durability on macOS without `unsafe`? Stop
+    and ask the user (ADR-0003).
+  - Do:
+    - Read the pinned toolchain's standard library source and record, in a dated `Note:`, the file
+      and lines where `sync_all` and `sync_data` call `F_FULLFSYNC` on Apple targets.
+    - Make `OsVfs` and `OsEntropy` build and pass on macOS, following the macOS contract in
+      [`03-platforms.md`](03-platforms.md).
+  - Accept:
+    - The note names the file and lines, for toolchain 1.99.1.
+    - The macOS CI job passes the conformance suite and `lock_across_processes`.
+  - Verify: `gh api 'repos/rust-lang/rust/contents/library/std/src/sys/fs/unix.rs?ref=1.99.1' --jq .content | base64 -d | grep -n F_FULLFSYNC`
+    (expect matches in the Apple branches of the sync functions); `gh run list --workflow ci.yml --limit 1`
+    (expect the macOS job `success`)
+
+- [ ] **M1.4 — platform: `OsVfs` on Windows, with directory flushes and renames verified**
+  - ⏳ needs Windows: the conformance suite and `lock_across_processes` on the Windows CI runner,
+    and a power-cut test in a virtual machine
+  - Depends: M1.2, M0.8
+  - Decide first: if `FlushFileBuffers` on a directory opened with `FILE_FLAG_BACKUP_SEMANTICS`
+    fails or doesn't make a rename durable, should `sync_dir` rely on NTFS's journal, or should
+    the engine pick the newest valid manifest without a durable rename? Is entropy drawn from
+    `RandomState` acceptable for `Id`s and `IDENTITY`? Both are the user's calls.
+  - Do:
+    - Build the Windows half of `OsVfs` and `OsEntropy`, as "`OsVfs`: the real filesystem" and
+      "OS-seeded randomness" in [`subsystems/platform.md`](subsystems/platform.md) describe.
+    - Record in dated notes which Windows call `std::fs::rename` makes in toolchain 1.99.1, and
+      the result of renaming `CURRENT`, flushing the directory, and cutting the virtual machine's
+      power.
+  - Accept:
+    - The Windows CI job passes the conformance suite and `lock_across_processes`.
+    - An SST-like file opened by a reader can be removed, and the reader keeps reading it.
+    - The notes record the rename call and the power-cut result.
+  - Verify: `gh run list --workflow ci.yml --limit 1` (expect the Windows job `success`); the
+    power-cut test: the renamed `CURRENT` names the new manifest after the virtual machine
+    restarts
+
+- [ ] **M1.5 — platform: `FaultVfs`**
+  - Depends: M1.1
+  - Do:
+    - Build `FaultVfs`, `DirProfile`, and `Tear` behind the `fault-injection` feature, as
+      "`MemVfs` and `FaultVfs`" in [`subsystems/platform.md`](subsystems/platform.md) describes.
+    - Run the conformance suite over `FaultVfs` without crashes.
+  - Accept:
+    - `crash_drops_exactly_the_unsynced_writes`, `crash_keeps_an_aligned_torn_prefix`,
+      `directory_operations_follow_the_profile`, and `scheduled_failures_fire_on_the_nth_call`
+      pass.
+    - A normal build of `softshelldb` doesn't include the `fault-injection` feature.
+  - Verify: `cargo test -p softshell-platform --features fault-injection --offline --locked`
+    (expect every result `ok`);
+    `cargo tree -p softshelldb -e features --offline --locked | grep fault-injection` (expect no
+    output)
+
+**Exit criteria (M1):** the conformance suite passes over `MemVfs`, `FaultVfs`, and `OsVfs` on
+all four CI runners, and the notes on M1.3 and M1.4 record how each OS's durability was
+verified.
+
+---
+
+## M2 — Binary formats
+
+**Goal:** the formats the engine stores, each specified, versioned, round-trip tested, kept as
+fixtures, and fuzzed: SDOC documents, keycode keys, SLZ compression, and record framing, plus
+conversions between Rust types and `Value`.
+
+**Decisions:** ADR-0013 (the value model and its encodings), ADR-0016 (checksums and versioned
+formats), and ADR-0017 (limits on every input).
+
+- [ ] **M2.1 — codec: SDOC binary documents**
+  - Depends: M0.7
+  - Do:
+    - Build `sdoc::encode`, `sdoc::decode`, and `sdoc::field`, as "SDOC: binary documents
+      (format version 1)" in [`subsystems/codec.md`](subsystems/codec.md) describes.
+    - Add fixtures in `tests/fixtures/sdoc/v1/`, and the `sdoc` fuzz target with seeds.
+  - Accept:
+    - `sdoc_round_trips`, `sdoc_reencodes_identically`, and
+      `sdoc::tests::only_the_canonical_nan_decodes` pass.
+    - A tag of `0x0B` or above is rejected with the exact error the spec names.
+  - Verify: `cargo test -p softshell-codec --offline --locked` (expect every result `ok`);
+    `cargo xtask fuzz-smoke --target sdoc --secs 60` (expect no findings)
+
+- [ ] **M2.2 — codec: keycode, the order-preserving key encoding**
+  - Depends: M0.7
+  - Do:
+    - Build `keycode::encode` and `keycode::decode`, ascending and descending, as "Keycode:
+      order-preserving keys" in [`subsystems/codec.md`](subsystems/codec.md) describes.
+    - Add fixtures in `tests/fixtures/keycode/v1/`, and the `keycode` fuzz target with seeds.
+  - Accept:
+    - `keycode_order_matches_value_order` passes, with integers and floats near ±2^53 and ±2^63
+      and the canonical NaN.
+    - An encoding longer than `max_key_bytes` is an error.
+  - Verify: `cargo test -p softshell-codec --offline --locked` (expect every result `ok`);
+    `cargo xtask fuzz-smoke --target keycode --secs 60` (expect no findings)
+
+- [ ] **M2.3 — codec: SLZ block compression**
+  - Depends: M0.7
+  - Do:
+    - Build `slz::compress` and `slz::decompress`, as "SLZ: block compression (format version
+      1)" in [`subsystems/codec.md`](subsystems/codec.md) describes.
+    - Add fixtures in `tests/fixtures/slz/v1/`, and the `slz` fuzz target with seeds.
+  - Accept:
+    - `slz_round_trips` passes over random and highly repetitive inputs.
+    - A declared length above `max_decompressed_bytes`, and an offset before the start of the
+      output, are each rejected with the exact error the spec names.
+  - Verify: `cargo test -p softshell-codec --offline --locked` (expect every result `ok`);
+    `cargo xtask fuzz-smoke --target slz --secs 60` (expect no findings)
+
+- [ ] **M2.4 — codec: record framing**
+  - Depends: M0.7
+  - Do:
+    - Build the framing writer and reader, as "Record framing (format version 1)" in
+      [`subsystems/codec.md`](subsystems/codec.md) describes.
+    - Add fixtures in `tests/fixtures/framing/v1/`, and the `framing` fuzz target with seeds.
+  - Accept:
+    - `framing::tests::torn_tail_only_at_the_end_of_the_last_file` passes.
+    - Flipping each byte of a framed file in turn yields `Corruption` or `TornTail` with the right
+      offset, never a wrong record.
+  - Verify: `cargo test -p softshell-codec --offline --locked` (expect every result `ok`);
+    `cargo xtask fuzz-smoke --target framing --secs 60` (expect no findings)
+
+- [ ] **M2.5 — codec: `ToValue`, `FromValue`, and `record!`**
+  - Depends: M0.6
+  - Do:
+    - Build `ToValue`, `FromValue`, `ConvertError`, and the `record!` macro, as "Typed
+      conversions" in [`subsystems/codec.md`](subsystems/codec.md) describes.
+  - Accept:
+    - A struct declared with `record!` converts to a `Value` and back unchanged, and a missing or
+      mistyped field gives a `ConvertError` naming the field.
+  - Verify: `cargo test -p softshell-codec --offline --locked` (expect every result `ok`);
+    `cargo xtask ci` (expect `== ci: all 9 checks passed`)
+
+**Exit criteria (M2):** each format has its layout in `codec.md`, version-1 fixtures, a property
+test, and a fuzz target that ran 60 seconds with no finding.
+
+---
+
+## M3 — Storage engine I: durable writes and reads
+
+**Goal:** an LSM storage engine that accepts writes, syncs them with group commit, flushes them to
+sorted files, recovers after a crash, and serves point reads and range scans at a snapshot, with
+crash tests at every sync point.
+
+**Decisions:** ADR-0007 (an LSM tree), ADR-0008 (our own block cache, no `mmap`), ADR-0009 (a
+copy-on-write memtable), ADR-0010 (one writer, snapshot readers), ADR-0011 (visible only when
+durable), ADR-0016 (checksums and versioned formats), and ADR-0018 (our own test tools).
+
+- [ ] **M3.1 — storage: write batches and the WAL**
+  - Depends: M1.5, M2.4
+  - Do:
+    - Build `WriteBatch`, WAL segments, and WAL replay, as "Internal keys and sequence numbers"
+      and "Write batches and the WAL" in
+      [`subsystems/storage-engine.md`](subsystems/storage-engine.md) describe.
+    - Add fixtures in `tests/fixtures/wal/v1/`, and the `wal_segment` and `wal_batch` fuzz
+      targets with seeds.
+  - Accept:
+    - A segment from another database, or with a wrong magic or version, is rejected with the
+      exact error the spec names.
+    - `fixtures_v1` reads the WAL fixtures.
+  - Verify: `cargo test -p softshell-storage --offline --locked` (expect every result `ok`);
+    `cargo xtask fuzz-smoke --target wal_segment --secs 60` and
+    `cargo xtask fuzz-smoke --target wal_batch --secs 60` (expect no findings)
+
+- [ ] **M3.2 — storage: the memtable**
+  - Depends: M0.6
+  - Do:
+    - Build the persistent copy-on-write B-tree memtable, as "The memtable" in
+      [`subsystems/storage-engine.md`](subsystems/storage-engine.md) describes.
+  - Accept:
+    - `memtable_model` passes: inserts and snapshots match a `BTreeMap` model, and an old
+      snapshot never changes.
+  - Verify: `cargo test -p softshell-storage --offline --locked` (expect every result `ok`)
+
+- [ ] **M3.3 — storage: the write path, group commit, and snapshots**
+  - Depends: M3.1, M3.2
+  - Decide first: should `SyncPolicy::Interval` have a default interval, or must every caller
+    pass one?
+  - Do:
+    - Build `Storage::open`, `append`, `write`, `CommitTicket`, `snapshot`, `SyncPolicy`, and
+      halting on a failed sync, as "The public interface", "Sync policies and the meaning of
+      durable", "The write path", and "Halting on a failed write or sync" in
+      [`subsystems/storage-engine.md`](subsystems/storage-engine.md) describe.
+  - Accept:
+    - `visibility_after_sync`, `group_commit_shares_syncs` (16 commits served by exactly 2
+      syncs), and `halt_on_sync_error` pass.
+  - Verify: `cargo test -p softshell-storage --offline --locked` (expect every result `ok`)
+
+- [ ] **M3.4 — storage: SST files and bloom filters**
+  - Depends: M1.1, M2.3
+  - Do:
+    - Build the SST writer and reader, the block format, and the bloom filter, as "SST files" in
+      [`subsystems/storage-engine.md`](subsystems/storage-engine.md) describes.
+    - Add fixtures in `tests/fixtures/sst/v1/`, and the `sst_block`, `sst_footer`, and `sst_file`
+      fuzz targets with seeds.
+  - Accept:
+    - A block handle outside the file, or larger than `max_decompressed_bytes`, is rejected
+      before any read or allocation.
+    - `fixtures_v1` reads the SST fixtures.
+  - Verify: `cargo test -p softshell-storage --offline --locked` (expect every result `ok`);
+    `cargo xtask fuzz-smoke --target sst_file --secs 60` (expect no findings)
+
+- [ ] **M3.5 — storage: the manifest, flush, and recovery**
+  - Depends: M3.3, M3.4
+  - Do:
+    - Build the manifest, `CURRENT`, `IDENTITY`, `LOCK`, flushing, and recovery on open, as
+      "The manifest, `CURRENT`, and `IDENTITY`" and "Recovery" in
+      [`subsystems/storage-engine.md`](subsystems/storage-engine.md) describe.
+    - Add fixtures in `tests/fixtures/{manifest,current,identity}/v1/`, and the `manifest`,
+      `current_file`, and `identity_file` fuzz targets with seeds.
+  - Accept:
+    - A database reopens with every synced commit, after a clean close and after a simulated
+      crash.
+    - `halt_on_flush_error` passes, and a second open of the same directory fails with `Locked`.
+  - Verify: `cargo test -p softshell-storage --offline --locked` (expect every result `ok`);
+    `cargo xtask fuzz-smoke --target manifest --secs 60` (expect no findings)
+
+- [ ] **M3.6 — storage: iterators and range scans**
+  - Depends: M3.5
+  - Do:
+    - Build `Storage::get` and `Storage::iter` over a merging iterator, forward and reverse, as
+      "Reads and iterators" in [`subsystems/storage-engine.md`](subsystems/storage-engine.md)
+      describes.
+  - Accept:
+    - `iter_model` passes: ranges and prefixes at random snapshots match the model, in both
+      directions.
+  - Verify: `cargo test -p softshell-storage --offline --locked` (expect every result `ok`)
+
+- [ ] **M3.7 — storage: crash-point, model, and corruption tests**
+  - Depends: M3.6
+  - Do:
+    - Add `crash_points` (in `crates/storage/tests/crash_points.rs`), `corruption`, and
+      `model_random_ops`, as the "Tests" section of
+      [`subsystems/storage-engine.md`](subsystems/storage-engine.md) describes. `crash_points`
+      crashes a seeded sample of 64 sync points by default, and every one when
+      `SOFTSHELL_CRASH_POINTS=all`.
+  - Accept:
+    - Under each sync policy, no acknowledged commit is lost and recovery restores a prefix of the
+      commit order, at every sync point, with both `FaultVfs` directory profiles.
+    - Flipping any byte of any file type gives `Corruption` or a torn-tail recovery, never a
+      wrong value and never a panic.
+  - Verify: `cargo test -p softshell-storage --offline --locked` (expect every result `ok`);
+    `SOFTSHELL_CRASH_POINTS=all cargo test -p softshell-storage --test crash_points --offline --locked`
+    (expect every result `ok`)
+
+- [ ] **M3.8 — xtask: process-kill crash runs**
+  - Depends: M3.7, M1.2
+  - Do:
+    - Build the `crash-workload` binary in `bench/` and `cargo xtask crash`, which runs it in
+      child processes over `OsVfs`, kills each at a random moment, reopens, and checks the
+      history; and `cargo xtask crash --exhaustive`, which runs the crash-point tests at every
+      sync point, as "Crash runs" in
+      [`subsystems/cli-and-tools.md`](subsystems/cli-and-tools.md) describes.
+  - Accept:
+    - A run reports how many kills it made and finds every acknowledged commit after each one.
+    - `crash-workload --ack-early`, which acknowledges commits before they are synced, makes the
+      run fail and saves the directory under `target/crash-findings/`.
+  - Verify: `cargo xtask crash --minutes 5` (expect zero lost commits);
+    `cargo xtask crash --exhaustive` (expect every crash point to pass); `cargo xtask ci` (expect
+    `== ci: all 9 checks passed`)
+
+**Exit criteria (M3):** crash tests at every sync point and five minutes of process kills lose no
+acknowledged commit, and every corruption the corruption test plants is reported, not served.
+
+---
+
+## M4 — Storage engine II: compaction, caches, and benchmarks
+
+**Goal:** a storage engine that keeps its files in order in the background, bounds its memory,
+slows writers before it falls behind, checks its own files, and meets its budgets on the
+reference machine.
+
+**Decisions:** ADR-0003 (no `unsafe` code), ADR-0007 (an LSM tree), ADR-0008 (our own block
+cache), and ADR-0016 (checksums and versioned formats).
+
+- [ ] **M4.1 — storage: leveled compaction**
+  - Depends: M3.7
+  - Do:
+    - Build leveled compaction and compaction filters, as "Compaction" in
+      [`subsystems/storage-engine.md`](subsystems/storage-engine.md) describes, with
+      `BackgroundMode::Threads` and `BackgroundMode::Inline`.
+    - Extend `model_random_ops` with compactions.
+  - Accept:
+    - `compaction_invariants` passes: no overlap within levels 1–6, and no file deleted while a
+      live version lists it.
+    - A snapshot reads the same results before and after a compaction.
+  - Verify: `cargo test -p softshell-storage --offline --locked` (expect every result `ok`);
+    `SOFTSHELL_CRASH_POINTS=all cargo test -p softshell-storage --test crash_points --offline --locked`
+    (expect every result `ok`)
+
+- [ ] **M4.2 — storage: write backpressure**
+  - Depends: M4.1
+  - Do:
+    - Build the slowdown and stall rules, as "Backpressure" in
+      [`subsystems/storage-engine.md`](subsystems/storage-engine.md) describes, with a log line
+      and a stats counter for each stall.
+  - Accept:
+    - A test that holds compaction back sees writers slow down at the first level-0 threshold and
+      stop at the last, then resume once compaction catches up.
+  - Verify: `cargo test -p softshell-storage --offline --locked` (expect every result `ok`)
+
+- [ ] **M4.3 — storage: the block cache and table cache**
+  - Depends: M3.6
+  - Do:
+    - Build the sharded block cache and the table cache, as "Caches" in
+      [`subsystems/storage-engine.md`](subsystems/storage-engine.md) describes.
+    - Add the `op_counts` tests listed in the spec's "Tests" section.
+  - Accept:
+    - `block_cache_bound` passes.
+    - `op_counts::point_lookup_present`, `point_lookup_absent`, `range_scan`,
+      `write_amplification`, and `memtable_insert_allocations` pass.
+  - Verify: `cargo test -p softshell-storage --offline --locked` (expect every result `ok`);
+    `cargo test -p softshell-storage --features dev --offline --locked op_counts` (expect every
+    result `ok`)
+
+- [ ] **M4.4 — storage: checkpoints, integrity checks, and stats**
+  - Depends: M4.1
+  - Do:
+    - Build `Storage::checkpoint`, `Storage::check`, `CheckReport`, and `StorageStats`, as
+      "Checkpoints, checks, and stats" in
+      [`subsystems/storage-engine.md`](subsystems/storage-engine.md) describes.
+  - Accept:
+    - A checkpoint taken during writes opens as a database holding exactly the commits visible
+      when it began.
+    - `check` reports every corruption the `corruption` test plants, naming the file and offset.
+  - Verify: `cargo test -p softshell-storage --offline --locked` (expect every result `ok`)
+
+- [ ] **M4.5 — bench + xtask: the benchmark harness and storage budgets**
+  - Depends: M4.2, M4.3
+  - Do:
+    - Build `softshell-bench` and `cargo xtask bench <filter>` with `--check`, as
+      [`subsystems/cli-and-tools.md`](subsystems/cli-and-tools.md) describes.
+    - Add the storage workloads for every budget in [`00-overview.md`](00-overview.md) marked
+      "M4.5", including software CRC-32C, and report the share of write-path CPU time spent on
+      checksums and on memtable inserts (the triggers of ADR-0003, ADR-0009, and ADR-0016).
+    - Record the reference machine's run settings and the first results in a dated `Note:`.
+  - Accept:
+    - `cargo xtask bench --check` passes every M4.5 budget on the reference machine, and
+      `budgets_match_overview` shows `bench/src/budgets.rs` agreeing with the overview.
+    - A planted slowdown, such as a sleep in the read path, makes `--check` fail.
+  - Verify: `cargo xtask bench --check` on the reference machine (expect every budget `pass`);
+    `cargo xtask ci` (expect `== ci: all 9 checks passed`)
+
+- [ ] **M4.6 — cli: `softshell check`, `dump`, and `stats`**
+  - Depends: M4.4
+  - Do:
+    - Build `softshelldb::admin` (`check_dir`, `dump_file`, and `stats_dir`), as "Tools for the
+      CLI" in [`subsystems/facade.md`](subsystems/facade.md) describes, because the CLI may not
+      depend on `softshell-storage`.
+    - Build the `softshell` binary's `check`, `dump`, `stats`, and `help` commands, `--version`,
+      and the exit codes, as "The `softshell` command" in
+      [`subsystems/cli-and-tools.md`](subsystems/cli-and-tools.md) describes.
+    - Add end-to-end tests in `crates/cli/tests/` that run the built binary.
+  - Accept:
+    - `softshell check` exits 0 on a sound database, and 4 on each corrupted fixture, naming the
+      file and offset.
+    - `softshell` with an unknown command prints usage and exits 2.
+  - Verify: `cargo test -p softshell-cli --offline --locked` (expect every result `ok`)
+
+**Exit criteria (M4):** every M4.5 budget passes on the reference machine, the operation-count
+tests pass on every CI runner, and `softshell check` finds every corruption the corruption test
+plants.
+
+---
+
+## M5 — Transactions and the key-value API
+
+**Goal:** an application opens a database with `Database::open` and reads and writes named
+keyspaces in serializable transactions, and durable commits meet their budget.
+
+**Decisions:** ADR-0010 (one writer, snapshot readers), ADR-0011 (visible only when durable),
+ADR-0012 (one ordered key space and the catalog), and ADR-0019 (standard-library threads only).
+
+- [ ] **M5.1 — txn: keyspaces and read transactions**
+  - Depends: M3.6
+  - Do:
+    - Build `TxnDb::open`, `open_in_memory`, `KeyspaceId`, `Keyspace`, `begin_read`, and
+      `ReadTxn`, as "Opening", "Keyspaces", and "Read transactions" in
+      [`subsystems/transactions.md`](subsystems/transactions.md) describe.
+  - Accept:
+    - `keyspace_isolation` and `reader_never_takes_writer_lock` pass.
+    - Keyspace 1 returns `ReservedKeyspace`.
+  - Verify: `cargo test -p softshell-txn --offline --locked` (expect every result `ok`)
+
+- [ ] **M5.2 — txn: write transactions**
+  - Depends: M5.1
+  - Do:
+    - Build `begin_write`, `try_begin_write`, `begin_write_timeout`, `WriteTxn`, `commit`,
+      `commit_with`, and rollback on drop, as "Write transactions", "Committing", and "Isolation
+      guarantees" in [`subsystems/transactions.md`](subsystems/transactions.md) describe.
+  - Accept:
+    - `history`, `read_your_writes_model`, `crash_atomic_across_keyspaces`, `rollback_on_drop`,
+      `panic_releases_writer_lock`, `too_large_rolls_back`, and
+      `reserved_and_dropped_keyspaces` pass.
+  - Verify: `cargo test -p softshell-txn --offline --locked` (expect every result `ok`)
+
+- [ ] **M5.3 — txn + bench: commit pipelining and the durable-commit budget**
+  - Depends: M5.2, M4.5
+  - Do:
+    - Release the writer lock before the sync, as "Commit pipelining and the durable-commit
+      budget" in [`subsystems/transactions.md`](subsystems/transactions.md) describes.
+    - Add the `durable_commits` workload to `softshell-bench`, reporting writer-lock wait as a
+      share of commit latency and commits per sync.
+  - Accept:
+    - `pipelining_order` passes.
+    - The durable-commit budget in [`00-overview.md`](00-overview.md) passes on the reference
+      machine, and a dated `Note:` records the writer-lock wait share (ADR-0010's trigger is
+      20%).
+  - Verify: `cargo test -p softshell-txn --offline --locked` (expect every result `ok`);
+    `cargo xtask bench --check durable_commits` on the reference machine (expect `pass`)
+
+- [ ] **M5.4 — softshelldb: `Database`, the catalog, and the key-value API**
+  - Depends: M5.2, M2.2, M2.5
+  - Do:
+    - Build `Database`, `Options`, `SyncPolicy`, the catalog in keyspace 0, `Error` and
+      `ErrorKind`, the prelude, and the key-value API, as "Lifecycle", "Options",
+      "Transactions", "Key-value keyspaces", "The catalog", and "Errors" in
+      [`subsystems/facade.md`](subsystems/facade.md) describe.
+    - Add the `catalog_entry` fuzz target with seeds.
+    - Add an example in `crates/softshelldb/examples/` that uses keyspaces.
+  - Accept:
+    - `catalog_model`, `rolled_back_catalog_change_leaves_no_trace`,
+      `panicking_write_closure_rolls_back`, `error_kind_survives_wrapping`,
+      `second_open_returns_locked`, and `nested_write_on_same_thread_is_an_error` pass.
+    - A dropped keyspace's name can be reused, and its ID never is.
+  - Verify: `cargo test -p softshelldb --offline --locked` (expect every result `ok`);
+    `cargo run -p softshelldb --example keyspaces --offline --locked` (expect it to exit 0);
+    `cargo xtask fuzz-smoke --target catalog_entry --secs 60` (expect no findings)
+
+- [ ] **M5.5 — softshelldb: the maintenance thread, checkpoints, and stats**
+  - Depends: M5.4, M4.4
+  - Do:
+    - Build the maintenance thread with the dropped-keyspace sweep and the stats refresh,
+      `Database::checkpoint`, `Database::check`, and `Database::stats`, as "The maintenance
+      thread" and "Checkpoints, checks, and stats" in
+      [`subsystems/facade.md`](subsystems/facade.md) describe.
+    - Add `softshell checkpoint`, as [`subsystems/cli-and-tools.md`](subsystems/cli-and-tools.md)
+      describes.
+  - Accept:
+    - `dropped_keyspace_is_unreadable_then_swept` and `checkpoint_opens_as_database` pass.
+    - `softshell checkpoint` writes a copy that opens and passes `softshell check`.
+  - Verify: `cargo test -p softshelldb --offline --locked` (expect every result `ok`);
+    `cargo test -p softshell-cli --offline --locked` (expect every result `ok`)
+
+**Exit criteria (M5):** an example application stores and reads keys across a crash and a
+reopen, and the durable-commit budget passes on the reference machine.
+
+---
+
+## M6 — Documents
+
+**Goal:** collections of JSON-like documents that an application inserts, finds with query
+documents, changes with update operators, and indexes on one or more fields, inside the same
+transactions as its keys.
+
+**Decisions:** ADR-0013 (the value model and its encodings), ADR-0014 (queries are documents with
+a rule-based planner), and ADR-0017 (limits on every input).
+
+- [ ] **M6.1 — expr: paths, filters, the query-document parser, and the evaluator**
+  - Depends: M0.7
+  - Do:
+    - Build `Path`, `Filter::parse`, `Filter::matches`, `Projection`, and `SortSpec`, as "Paths",
+      "Filters", and "Projections and sorts" in
+      [`subsystems/expressions.md`](subsystems/expressions.md) describe, with exactly the
+      operators of ADR-0014.
+    - Add the `query_doc` fuzz target with seeds.
+  - Accept:
+    - `parse_accepts_every_operator`, `parse_rejects_each_invalid_form`, `evaluate_table`,
+      `projection_table`, and `deep_nesting_returns_limit_error` pass.
+    - The properties `cmp_never_crosses_type_classes` and `not_is_the_complement` pass.
+  - Verify: `cargo test -p softshell-expr --offline --locked` (expect every result `ok`);
+    `cargo xtask fuzz-smoke --target query_doc --secs 60` (expect no findings)
+
+- [ ] **M6.2 — documents: collections and point operations**
+  - Depends: M5.4, M2.1, M2.2
+  - Do:
+    - Build `Collection` with `insert`, `get`, `replace`, and `delete_by_id`, the `_id` rules, and
+      the key layout, as "Collections and IDs", "Key layout", and "Operations" in
+      [`subsystems/documents.md`](subsystems/documents.md) describe.
+  - Accept:
+    - `failed_insert_changes_nothing`, `replace_cannot_change_id`, and
+      `get_returns_inserted_document` pass.
+    - An `_id` that isn't an integer, string, bytes, or `Id` is rejected with the exact error the
+      spec names.
+  - Verify: `cargo test -p softshell-documents --offline --locked` (expect every result `ok`)
+
+- [ ] **M6.3 — documents: `find` by scan, with projection, sort, and limit**
+  - Depends: M6.1, M6.2
+  - Do:
+    - Build `find` with `project`, `sort`, `skip`, `limit`, and `collect_values`, plus `count` and
+      `delete`, as "Operations" in [`subsystems/documents.md`](subsystems/documents.md)
+      describes.
+  - Accept:
+    - The model test `collection_matches_model` passes, before and after a reopen.
+    - `sort_without_index_respects_max_results` passes: a sort with no index and no limit over
+      more than `max_results` documents returns the limit error.
+  - Verify: `cargo test -p softshell-documents --offline --locked` (expect every result `ok`)
+
+- [ ] **M6.4 — expr + documents: update operators**
+  - Depends: M6.3
+  - Decide first: should `$push` accept `$each` to append several values? ADR-0014's list
+    doesn't include it, and the spec leaves it out.
+  - Do:
+    - Build `Update::parse`, `Update::apply`, and `Update::paths` with `$set`, `$unset`, `$inc`,
+      `$push`, and `$pull`, as "Updates" in
+      [`subsystems/expressions.md`](subsystems/expressions.md) describes, and the collection's
+      update operations in [`subsystems/documents.md`](subsystems/documents.md).
+    - Add the `update_doc` fuzz target with seeds.
+  - Accept:
+    - `update_table`, `inc_overflow_is_an_error`, and the property
+      `failed_update_leaves_document_unchanged` pass.
+    - `update_cannot_change_id` and `failed_update_changes_nothing` pass.
+  - Verify: `cargo test -p softshell-expr -p softshell-documents --offline --locked` (expect every
+    result `ok`); `cargo xtask fuzz-smoke --target update_doc --secs 60` (expect no findings)
+
+- [ ] **M6.5 — expr + documents: secondary indexes and the planner**
+  - Depends: M6.3, M4.5
+  - Do:
+    - Build `Filter::index_bounds` in `softshell-expr`, as "Index bounds" in
+      [`subsystems/expressions.md`](subsystems/expressions.md) describes.
+    - Build `IndexSpec` (compound, unique, sparse, and multikey), index maintenance on every
+      write, resumable index builds, `hint`, `explain`, `check_collection`, and the planner, as
+      "Indexes" and "The planner" in [`subsystems/documents.md`](subsystems/documents.md)
+      describe.
+    - Add the `indexed_find_1m` workload to `softshell-bench`.
+  - Accept:
+    - `planner_picks_expected_index`, `unique_index_rejects_int_and_float_equal`,
+      `unique_index_missing_fields_collide_unless_sparse`,
+      `multikey_unique_dedups_within_a_document`, `parallel_arrays_rejected`,
+      `key_too_long_rejected`, `index_build_resumes_after_crash`, the property
+      `index_bounds_are_sound`, and `op_counts::indexed_find_reads_only_matching_entries` pass.
+    - The indexed-equality budget in [`00-overview.md`](00-overview.md) passes on the reference
+      machine.
+  - Verify: `cargo test -p softshell-expr -p softshell-documents --offline --locked` (expect
+    every result `ok`); `cargo xtask bench --check indexed_find_1m` on the reference machine
+    (expect `pass`)
+
+- [ ] **M6.6 — softshelldb: collections and indexes**
+  - Depends: M6.4, M6.5
+  - Do:
+    - Build `create_collection`, `drop_collection`, `collection`, `create_index`, and
+      `drop_index` in the facade, index builds on the maintenance thread, and the collection
+      checks in `db.check()` and `softshell check`, as "Collections and indexes", "The
+      maintenance thread", and "Checkpoints, checks, and stats" in
+      [`subsystems/facade.md`](subsystems/facade.md) describe.
+    - Add an example in `crates/softshelldb/examples/` that uses a collection and an index.
+  - Accept:
+    - `index_build_resumes_after_crash` and `ready_index_matches_full_scan` pass, and
+      `catalog_model` covers collections and indexes.
+    - The planner never uses an index in the `building` state.
+  - Verify: `cargo test -p softshelldb --offline --locked` (expect every result `ok`);
+    `cargo run -p softshelldb --example notes --offline --locked` (expect it to exit 0)
+
+- [ ] **M6.7 — cli: the REPL, import, and export**
+  - Depends: M6.6, M4.6
+  - Do:
+    - Build `softshell repl` with the key-value, collection, and index commands, and
+      `softshell import` and `softshell export`, as "The REPL" and "Import and export" in
+      [`subsystems/cli-and-tools.md`](subsystems/cli-and-tools.md) describe.
+    - Add the `repl_line` fuzz target with seeds, and end-to-end tests that run the built binary.
+  - Accept:
+    - Exporting a collection and importing it into an empty database gives identical documents,
+      bytes, timestamps, and IDs included.
+    - An import with a bad line stops there, prints `line <n>: <error>`, keeps the batches
+      committed before it, and exits with that error's code.
+  - Verify: `cargo test -p softshell-cli --offline --locked` (expect every result `ok`);
+    `cargo xtask fuzz-smoke --target repl_line --secs 60` (expect no findings)
+
+**Exit criteria (M6):** an example application stores, indexes, finds, and updates documents in
+transactions with keys; the indexed-equality budget passes on the reference machine; every new
+parser ran 60 seconds of fuzzing with no finding.
+
+---
+
+## M7 — Graph
+
+**Goal:** property graphs with labeled, directed edges, neighbor queries, bounded traversals, and
+shortest paths, and one transaction that changes keys, documents, and edges together.
+
+**Decisions:** ADR-0012 (one ordered key space), ADR-0015 (one key per edge direction), and
+ADR-0017 (limits on every input).
+
+- [ ] **M7.1 — graph: nodes, edges, and adjacency keys**
+  - Depends: M5.4, M2.1, M2.2
+  - Do:
+    - Build `Graph` with `add_node`, `new_node`, `node`, `update_node`, `remove_node`,
+      `add_edge`, `edge`, `update_edge`, and `remove_edge`, the key layout, and `check_graph`, as
+      "The model", "Key layout", and "Operations" in [`subsystems/graph.md`](subsystems/graph.md)
+      describe.
+  - Accept:
+    - The model test `graph_matches_model` passes, with `check_graph` after every step.
+    - `remove_node_with_10000_edges_leaves_no_keys` and
+      `remove_node_over_entry_limit_changes_nothing` pass.
+  - Verify: `cargo test -p softshell-graph --offline --locked` (expect every result `ok`)
+
+- [ ] **M7.2 — graph: neighbor queries and bounded traversals**
+  - Depends: M7.1, M6.1, M4.5
+  - Do:
+    - Build `neighbors`, `nodes_with_label`, and `traverse` with the `Traversal` builder, as
+      "Traversals" in [`subsystems/graph.md`](subsystems/graph.md) describes.
+    - Add the `graph_two_hop` workload to `softshell-bench`.
+  - Accept:
+    - `traversal_stops_at_max_visited`, the property `bfs_yields_nodes_by_depth`, and
+      `op_counts::neighbors_read_only_adjacent_keys` pass, and the model test covers `neighbors`.
+    - A traversal asking for more than `Limits::max_traversal_depth` or
+      `Limits::max_visited_nodes` returns the limit error before it starts.
+    - The graph 2-hop budget in [`00-overview.md`](00-overview.md) passes on the reference
+      machine.
+  - Verify: `cargo test -p softshell-graph --offline --locked` (expect every result `ok`);
+    `cargo xtask bench --check graph_two_hop` on the reference machine (expect `pass`)
+
+- [ ] **M7.3 — graph: shortest paths**
+  - Depends: M7.2
+  - Do:
+    - Build `shortest_path` with `PathSpec`, unweighted and weighted, as "Shortest paths" in
+      [`subsystems/graph.md`](subsystems/graph.md) describes.
+  - Accept:
+    - The properties `shortest_path_matches_brute_force` and `queries_are_deterministic` pass.
+    - `invalid_weight_is_an_error` passes for a missing, negative, NaN, and infinite weight.
+  - Verify: `cargo test -p softshell-graph --offline --locked` (expect every result `ok`)
+
+- [ ] **M7.4 — softshelldb: graphs, and one transaction across three models**
+  - Depends: M7.3, M6.6
+  - Do:
+    - Build `create_graph`, `drop_graph`, and `graph` in the facade, and the graph checks in
+      `db.check()` and `softshell check`, as "Graphs, and one transaction across three models"
+      in [`subsystems/facade.md`](subsystems/facade.md) describes.
+    - Add `crates/softshelldb/tests/crash.rs`, and an example that uses all three models in one
+      transaction.
+  - Accept:
+    - After a crash at any sync point, every transaction that put a key, inserted a document with
+      an index entry, and added an edge is either fully present or fully absent.
+    - `catalog_model` covers graphs.
+  - Verify: `cargo test -p softshelldb --offline --locked` (expect every result `ok`);
+    `SOFTSHELL_CRASH_POINTS=all cargo test -p softshelldb --test crash --offline --locked` (expect
+    every result `ok`); `cargo run -p softshelldb --example three_models --offline --locked`
+    (expect it to exit 0)
+
+- [ ] **M7.5 — cli: graph commands**
+  - Depends: M7.4, M6.7
+  - Do:
+    - Add the graph commands to `softshell repl` and extend the `repl_line` fuzz target, as "The
+      REPL" in [`subsystems/cli-and-tools.md`](subsystems/cli-and-tools.md) describes.
+  - Accept:
+    - An end-to-end test creates a graph, adds nodes and edges, and runs a neighbor query, a
+      traversal, and a shortest path through the built binary, checking the exact output.
+  - Verify: `cargo test -p softshell-cli --offline --locked` (expect every result `ok`);
+    `cargo xtask fuzz-smoke --target repl_line --secs 60` (expect no findings)
+
+**Exit criteria (M7):** an example application changes keys, documents, and edges in one
+transaction that survives a crash at every sync point; the graph 2-hop budget passes on the
+reference machine.
+
+---
+
+## M8 — Hardening and the first release
+
+**Goal:** an engine that has been fuzzed for hours, soaked under a mixed workload, swept for
+security problems, checked on every OS, documented for users, and ready for the maintainer to
+release.
+
+**Decisions:** ADR-0016 (checksums and versioned formats), ADR-0017 (limits on every input), and
+ADR-0018 (our own test tools).
+
+- [ ] **M8.1 — fuzz: long runs over every decoder**
+  - Depends: M7.5
+  - Do:
+    - Run every target in "The fuzzer" in
+      [`subsystems/cli-and-tools.md`](subsystems/cli-and-tools.md) for at least one hour each,
+      fix every finding with a regression seed, and record each target's run time and findings in
+      a dated `Note:`.
+  - Accept:
+    - Every target ran an hour with no finding after its last fix.
+  - Verify: `cargo xtask fuzz-smoke --secs 3600` (expect no findings)
+
+- [ ] **M8.2 — xtask: the soak test**
+  - Depends: M7.4, M3.8
+  - Do:
+    - Build `cargo xtask soak --minutes <n>` and its workload, as "The soak test" in
+      [`subsystems/cli-and-tools.md`](subsystems/cli-and-tools.md) describes.
+  - Accept:
+    - A 24-hour run on the reference machine shows no memory, open-file, or compaction-debt growth
+      by the spec's rule, and a dated `Note:` records its samples.
+  - Verify: `cargo xtask soak --minutes 1440` on the reference machine (expect it to pass)
+
+- [ ] **M8.3 — workspace: the security sweep and the per-OS release checklist**
+  - ⏳ needs macOS and Windows: the per-OS checklist on each
+  - Depends: M8.1, M8.2
+  - Do:
+    - Run `/security-sweep` over the workspace and fix each finding, or record why it isn't one.
+    - Run the per-OS release checklist in [`03-platforms.md`](03-platforms.md) on Linux, macOS,
+      and Windows, and script the steps that can run unattended.
+  - Accept:
+    - The sweep's findings are fixed or answered in a dated `Note:`.
+    - The checklist passed on all three OSes for one commit, recorded in a dated `Note:`.
+  - Verify: the checklist's commands on each OS (expect every step to pass)
+
+- [ ] **M8.4 — softshelldb + cli: user documentation and examples**
+  - Depends: M7.5
+  - Do:
+    - Write the rustdoc for every public item of `softshelldb`, with examples that run as doc
+      tests, and `softshell help` text for every command, as "The prelude, macros, and examples"
+      in [`subsystems/facade.md`](subsystems/facade.md) describes.
+    - Update the usage section of `README.md` from the API that exists.
+  - Accept:
+    - `cargo doc` builds with no warnings, and every doc example runs.
+  - Verify: `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p softshelldb --offline --locked`
+    (expect no warnings); `cargo test --doc -p softshelldb --offline --locked` (expect every
+    result `ok`)
+
+- [ ] **M8.5 — ci: the release pipeline**
+  - Depends: M8.3, M8.4
+  - Do:
+    - Add `.github/workflows/release.yml` and `CHANGELOG.md`, as "Release process" in
+      [`05-release.md`](05-release.md) and "The release workflow" in
+      [`subsystems/cli-and-tools.md`](subsystems/cli-and-tools.md) describe, including the
+      binary-size budget and the check that release builds leave out the `dev` and
+      `fault-injection` features.
+    - Check that every crate name is free on crates.io, and report the result for the maintainer
+      to reserve. Publish nothing.
+  - Accept:
+    - A dry run of the workflow on a test tag builds every target's binary under 10 MB and
+      writes `SHA256SUMS`, without publishing.
+  - Verify: `gh run list --workflow release.yml --limit 1` (expect the dry run `success`)
+
+**Exit criteria (M8):** the maintainer has reviewed the fuzz, soak, and security results and the
+per-OS checklist, and decides whether to tag the first release.
+
+---
+
+## Backlog (each needs a trigger or a decision)
+
+| Item | Trigger / reason |
+| :- | :- |
+| A network server, wire protocol, and client, with TLS (ADR-0001, ADR-0019) | An issue shows an application that must reach a database from another process or host |
+| Time-series data model (ADR-0001) | An issue shows a time-series workload where documents with a timestamp index miss a budget |
+| Full-text search (ADR-0001) | An issue asks for text queries that equality, range, and `$prefix` can't answer |
+| Vector search (ADR-0001) | An issue asks for nearest-neighbor queries over stored vectors |
+| Aggregation pipeline for collections (ADR-0014) | An issue shows grouped counts or sums that application code can't compute within a budget |
+| Concurrent writers with optimistic concurrency (ADR-0010) | M5.3 shows writer-lock wait above 20% of commit latency at 16 committing threads |
+| Hardware CRC-32C, an `unsafe` exception (ADR-0003, ADR-0016) | M4.5 shows checksums above 10% of write-path CPU time |
+| Direct I/O with aligned buffers (ADR-0008) | M4.5 shows double caching keeping a read budget from passing |
+| Encryption at rest (ADR-0020) | A user must store data on a disk without OS encryption, or a contract requires it |
+| Replication (ADR-0001) | An issue asks for a standby copy that follows a primary |
+| Code coverage through rustup's `llvm-tools` component | The user adds `llvm-tools` to the Platform in `.claude/rules/dependencies.md` |
+| Mutation testing with a tool of our own | Coverage is measured and an issue shows tests passing a known-wrong change |
+| Intel Macs (ADR-0006) | An issue asks for macOS on x86_64 and a CI runner for it exists |

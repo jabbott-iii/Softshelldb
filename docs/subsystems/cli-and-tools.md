@@ -1,0 +1,297 @@
+# Subsystem: the CLI and tools (`softshell-cli`, `xtask`, `softshell-bench`, `softshell-fuzz`)
+
+This spec covers the programs around the engine: the `softshell` command that inspects and
+maintains a database, the workspace skeleton, the `xtask` build automation and its guardrail
+checks, the fuzzer, the crash runner, the benchmarks, and the CI and release workflows. Together
+they will guarantee that every pull request passes the same checks on every supported OS, that no
+third-party crate or `unsafe` code enters the workspace, and that every decoder, sync point, and
+budget is tested. ADR-0002 (first-party dependencies only), ADR-0003 (no `unsafe` code), ADR-0004
+(an Apache-2.0 header on every source file), ADR-0005 (layered crates), ADR-0017 (limits on every
+input), and ADR-0018 (our own fault-injecting file system, process kills, and fuzzer) shaped them.
+None of them is built yet; M0.1 creates the workspace.
+
+## Why build the tools here
+
+The usual tools, such as `cargo fuzz`, `criterion`, `cargo deny`, and `clap`, are third-party
+crates, which ADR-0002 rules out. Writing the checks in Rust, as a workspace member run with
+`cargo xtask`, also means they run the same way on Linux, macOS, and Windows, with no shell
+scripts. The cost is code to maintain, and a fuzzer without coverage guidance, which finds deep
+bugs more slowly than libFuzzer (ADR-0018 says when to revisit that).
+
+## The workspace skeleton
+
+M0.1 builds this, as "Workspace layout" in `docs/01-architecture.md` shows:
+
+- `rust-toolchain.toml` pins 1.99.1 with the `rustfmt` and `clippy` components.
+- The root `Cargo.toml` lists every crate of the dependency matrix as a member, sets
+  `edition = "2024"`, `rust-version = "1.99.1"`, `license = "Apache-2.0"`, and the version in
+  `[workspace.package]`, and holds `[workspace.lints]` with `unsafe_code = "forbid"`.
+- `.cargo/config.toml` holds only the `xtask` alias. `clippy.toml` allows `unwrap` and `expect`
+  in tests.
+- Each crate starts as a stub: a manifest with `[lints] workspace = true`, and a `lib.rs` or
+  `main.rs` that begins with the license header, `#![forbid(unsafe_code)]`, and a doc comment
+  naming its spec.
+
+## The `softshell` command
+
+`softshell-cli` builds the `softshell` binary. It parses its arguments with
+`softshell_core::cli` (M0.4) and reaches the database only through the `softshelldb` facade.
+Before the facade's `Database` exists (M5.4), `check`, `dump`, and `stats` call the
+`softshelldb::admin` functions that M4.6 adds over the storage engine
+(`docs/subsystems/facade.md`).
+
+| Command | What it will do | Task |
+| :- | :- | :- |
+| `softshell check <dir>` | Open the database read-only, run every integrity check, and print each problem with its file or keyspace | M4.6 |
+| `softshell dump <wal\|sst\|manifest> <file>` | Decode one file for debugging; keys print as escaped bytes, and as decoded keycode where they decode | M4.6 |
+| `softshell stats <dir> [--json]` | Open the database read-only and print its stats | M4.6 |
+| `softshell checkpoint <dir> <dest>` | Write a consistent copy of the database to the empty directory `dest` | M5.5 |
+| `softshell repl <dir>` | Read one command per line from standard input and print each result | M6.7 |
+| `softshell import <dir> <collection> <file.jsonl> [--batch <n>]` | Insert the documents of a JSON Lines file | M6.7 |
+| `softshell export <dir> <collection> [--out <file>]` | Write every document of a collection as JSON Lines | M6.7 |
+
+`softshell help [<command>]` and `softshell --version` work from M4.6. `check` and `stats` open
+databases with `Options::read_only(true)`, so they never change a file.
+
+### Exit codes
+
+Each failure maps to an exit code by its `ErrorKind` ("Errors" in `docs/01-architecture.md`), so
+a script can react to the kind without parsing messages:
+
+| Code | Meaning |
+| :- | :- |
+| 0 | Success; for `check`, no problem found |
+| 1 | Invalid input: a malformed document, query, file, or name |
+| 2 | The command line wasn't understood |
+| 3 | A `Limits` value was exceeded |
+| 4 | Corruption; for `check`, at least one problem found |
+| 5 | An I/O error |
+| 6 | Another process has the database open |
+| 7 | The database halted after a failed sync (ADR-0011) |
+| 101 | A panic, which Rust's runtime reports with this code; it is always a bug |
+
+### The REPL
+
+M6.7 builds the REPL with the key-value, collection, and index commands, and M7.5 adds the graph
+commands. It reads lines with `std::io::stdin().lines()`, with no line-editing library, and prints
+the prompt only when standard input is a terminal (`std::io::IsTerminal`). Each line is a JSONC
+document (JSON with comments and trailing commas) with a `cmd` field, parsed under `Limits`; each
+command runs in a transaction of its own. Values use the extended-JSON forms that
+`docs/subsystems/codec.md` defines, so bytes, timestamps, and IDs survive the round trip.
+
+```text
+softshell> {"cmd": "insert", "collection": "notes", "doc": {"title": "Tide tables", "tags": ["ocean"]}}
+{"_id": {"$id": "01JF8Z3K6Q2W5T7V9X1Y3Z5A7B"}}
+softshell> {"cmd": "find", "collection": "notes", "filter": {"tags": "ocean"}, "limit": 10}
+{"_id": {"$id": "01JF8Z3K6Q2W5T7V9X1Y3Z5A7B"}, "title": "Tide tables", "tags": ["ocean"]}
+```
+
+`{"cmd": "help"}` lists every command. A failed command prints `error: <message>` and the REPL
+goes on; at the end of input it exits with code 0.
+
+### Import and export
+
+- `import` reads extended-JSON documents, one per line, and inserts them in transactions of 1,000
+  documents (`--batch` changes the size). It stops at the first line that fails, prints
+  `line <n>: <error>` and how many documents it imported, and exits with that error's code.
+  Batches committed before the failing line stay committed.
+- `export` reads every document of the collection from one snapshot, in `_id` order. With
+  `--out`, it writes `<file>.tmp`, syncs it, and renames it to `<file>`, so a failed export leaves
+  no partial file behind.
+
+## `xtask`
+
+`xtask` is the build automation, run as `cargo xtask <command>`. It depends only on
+`softshell-core` and `softshell-codec` (ADR-0005), and runs everything else through `cargo`. It
+never reaches the network, publishes, or reads a secret: every `cargo` command it runs passes
+`--offline`, and every one that resolves dependencies also passes `--locked`. It lists files with
+`git ls-files`, so it runs in a Git checkout, and reads `cargo metadata` with the project's own
+JSON parser.
+
+| Command | Purpose | Task |
+| :- | :- | :- |
+| `ci` | Run all nine guardrail checks and print a summary | M0.6 |
+| `deps`, `layers`, `headers`, `unsafe`, `features` | Run one guardrail check | M0.6 |
+| `fuzz-smoke [--target <t>] [--secs <n>] [--seed <s>]` | Run fuzz targets under a time budget | M0.7 |
+| `crash [--minutes <n>] [--seed <s>] [--exhaustive]` | Run process-kill crash runs, or every crash point | M3.8 |
+| `bench [<filter>] [--check]` | Run benchmark workloads, and with `--check` enforce the budgets | M4.5 |
+| `soak --minutes <n>` | Run the long mixed workload | M8.2 |
+| `help` | List the commands and the exit codes | M0.6 |
+
+Exit codes: 0 when every check passed, 1 when a check found a problem or couldn't run, and 2 for
+a command line it doesn't understand. Cargo's own code 101 means `xtask` itself failed to build or
+panicked.
+
+### `cargo xtask ci`
+
+`ci` runs the nine checks below, the quick ones first, and keeps going after a failure so one run
+reports everything. Each check prints a line `== <check>` before its output. A passing run ends
+with `== ci: all 9 checks passed`; a failing one ends with `== ci: <k> of 9 checks failed:
+<names>`.
+
+| Check | Fails when |
+| :- | :- |
+| `deps` | `Cargo.lock` holds a package whose source isn't a workspace path (a registry or a Git URL); a manifest declares such a dependency; a `Cargo.toml` or `Cargo.lock` exists outside the root and the members; the root uses `[patch]` or `[replace]`; `.cargo/config.toml` holds anything but the `xtask` alias; or a Git submodule exists. A crate the user approves later goes in `xtask/deps-allowlist.txt` with its exact version and the ADR that approved it; the file starts empty (ADR-0002) |
+| `layers` | A crate depends, as a normal, dev, or build dependency on any target, on a workspace crate its row of the dependency matrix doesn't list, or a member has no row. `xtask` reads the matrix from the table in `docs/01-architecture.md`, so the document is its only copy |
+| `headers` | A tracked `.rs` file, script, or workflow doesn't start with the Apache-2.0 header (ADR-0004), or has it changed. Markdown, TOML, JSON and JSONC data, fixtures, and fuzz seeds are exempt |
+| `unsafe` | `[workspace.lints]` doesn't set `unsafe_code = "forbid"`; a member lacks `[lints] workspace = true`; a crate root lacks `#![forbid(unsafe_code)]`; or the `unsafe` keyword, `asm!`, `global_asm!`, or a `#[path]` or `include!` that leaves the crate appears anywhere in a tracked `.rs` file, doc examples included, which the compiler's lint doesn't see |
+| `features` | A ticked task in `docs/roadmap.md` belongs to no feature in `docs/features.jsonc`, a feature's `ticked` list disagrees with the roadmap, a feature names a task the roadmap lacks or misses a field, or a roadmap line looks like a task but doesn't parse |
+| `fmt` | `cargo fmt --all --check` finds unformatted code |
+| `clippy` | `cargo clippy --workspace --all-targets --offline --locked -- -D warnings` warns |
+| `doc` | `cargo doc --workspace --no-deps --offline --locked` warns, with `RUSTDOCFLAGS="-D warnings"` |
+| `test` | `cargo test --workspace --offline --locked` fails |
+
+`unsafe` uses a small Rust lexer of its own, so the word in a comment or a string doesn't count,
+and the word in a doc example does.
+
+## The fuzzer
+
+M0.7 builds the driver, the `json` and `jsonc` targets, and `cargo xtask fuzz-smoke`; each later decoder's task
+adds its target and seeds; M8.1 runs every target for hours. The `softshell-fuzz` crate in `fuzz/`
+holds a driver and a table of targets, each a function from bytes to `Result` that calls one
+decoder. `xtask` runs it as `cargo run --release --offline --locked -p softshell-fuzz -- <args>`.
+
+- Each target first runs every seed in `fuzz/corpus/<target>/` unchanged. Then each input is a
+  random seed with 1–16 random mutations: bit flips, inserted or deleted bytes, splices of two
+  seeds, changed length fields, and boundary integers such as 0, 255, 65,535, and `u64::MAX`.
+  Mutations come from a PCG32 seeded by `--seed`, so a run replays exactly.
+- Each input runs inside `std::panic::catch_unwind`. A watchdog thread ends the run if one input
+  takes over 2 seconds, which counts as a hang.
+- A failing input goes to `fuzz/crashes/<target>/<panic|hang|error>-<hash>.bin`, which Git
+  ignores. Copying a minimized version into `fuzz/corpus/<target>/` keeps it as a regression
+  seed. Before each input, the driver overwrites `fuzz/crashes/<target>/last-input.bin`, so an
+  abort, such as running out of memory, still leaves the input that caused it.
+- The fuzzer can't count allocations: a counting allocator needs `unsafe impl GlobalAlloc`, which
+  ADR-0003 forbids. `Limits` checks in every decoder (ADR-0017) bound allocations instead.
+- A target that can check its own answer does: a decoder re-encodes and compares, keycode checks
+  its order against the value comparison, and SLZ decompresses its own output.
+- `--secs` sets the time per target, 60 by default. Without `--target`, every target runs in
+  turn.
+
+| Target | Decoder | Task |
+| :- | :- | :- |
+| `json`, `jsonc` | JSON and JSONC parsing | M0.7 |
+| `sdoc` | SDOC decoding | M2.1 |
+| `keycode` | keycode decoding | M2.2 |
+| `slz` | SLZ decompression | M2.3 |
+| `framing` | Record framing in WAL and manifest files | M2.4 |
+| `wal_segment`, `wal_batch` | WAL segment headers and write-batch decoding | M3.1 |
+| `sst_block`, `sst_footer`, `sst_file` | SST block, footer, and whole-file readers | M3.4 |
+| `manifest`, `current_file`, `identity_file` | Manifest version edits, `CURRENT`, and `IDENTITY` | M3.5 |
+| `catalog_entry` | Catalog-entry decoding | M5.4 |
+| `query_doc` | The query-document parser | M6.1 |
+| `update_doc` | The update-document parser | M6.4 |
+| `repl_line` | A REPL line, from JSONC to a command | M6.7, extended by M7.5 |
+
+## Crash runs
+
+M3.8 builds this. `bench/` also holds a `crash-workload` binary, because only `softshell-bench`
+and `softshell-fuzz` may depend on every crate. With `SyncPolicy::Always`, it runs a deterministic
+workload from a seed and prints `ack <sequence>` after each commit returns, flushing standard
+output each time.
+
+- `cargo xtask crash --minutes <n> [--seed <s>]` repeats rounds until the time is up. Each round
+  starts `crash-workload` on a fresh directory, kills it after a random delay with
+  `std::process::Child::kill` (`SIGKILL` on Unix, `TerminateProcess` on Windows), then runs
+  `crash-workload --verify` with the last acknowledged sequence number. The verifier reopens the
+  database and checks that its state equals the workload's state after some commit at or past
+  that number, and that `check` finds nothing.
+- A finding copies the directory to `target/crash-findings/<seed>/`, prints the seed, and exits
+  with code 1.
+- `cargo xtask crash --exhaustive` runs the crash-point tests (`crates/storage/tests/crash_points.rs`,
+  and from M7.4 `crates/softshelldb/tests/crash.rs`) with `SOFTSHELL_CRASH_POINTS=all`, so they
+  crash `FaultVfs` at every sync point instead of a seeded sample of 64.
+- Process kills catch what `FaultVfs` can't, such as real file handles, the OS page cache, and
+  lock release when a process dies. They don't simulate a power loss; `FaultVfs` does.
+
+## Benchmarks
+
+M4.5 builds the harness and the storage workloads; M5.3, M6.5, and M7.2 add theirs. The
+`softshell-bench` crate in `bench/` runs workloads in release mode:
+`cargo xtask bench [<filter>] [--check]` runs
+`cargo run --release --offline --locked -p softshell-bench -- <filter>`.
+
+- Each workload warms up, then runs 10 times, and reports the median of the runs' medians, p95,
+  p99, throughput, and for storage workloads write and space amplification. Results print as a
+  table and go to `target/bench/<workload>.json` with the machine's description.
+- Data comes from seeded generators, never from a download: uniform and Zipfian keys (a few keys
+  get most of the traffic), documents with skewed tags, and graphs whose node degrees follow a
+  power law.
+- Each budget in `docs/00-overview.md` has one workload: `point_read_cached`, `random_write`,
+  `bulk_load_sorted`, `recovery_64mib_wal`, `amplification`, and `crc32c` (M4.5);
+  `durable_commits` (M5.3); `indexed_find_1m` (M6.5); and `graph_two_hop` (M7.2).
+  YCSB-style workloads A, B, C, E, and F (from the Yahoo! Cloud Serving Benchmark) report numbers
+  without a budget.
+- `bench/src/budgets.rs` declares each budget's limit once, naming its row in the overview.
+  `--check` fails when a result misses its limit. It runs only on the reference machine, which it
+  recognizes by the CPU model in `/proc/cpuinfo`; elsewhere it prints `bench: not the reference
+  machine; budgets not checked` and exits with code 1.
+- CI runs no timed benchmark. The operation-count tests in each crate's `tests/op_counts.rs`, such as
+  blocks read per point lookup, catch a slower algorithm on any machine (`docs/04-quality.md`).
+
+## The soak test
+
+M8.2 builds `cargo xtask soak --minutes <n>`, which runs a `soak` workload from `softshell-bench`
+that mixes all three models, closes and reopens the database every 10 minutes, and samples memory,
+open files, and compaction debt (data waiting to be compacted). On Linux, it reads memory from
+`/proc/self/status` and counts files in `/proc/self/fd`; other OSes report compaction debt only.
+It fails when the largest sample of the last quarter of the run is over 10% above the largest of
+the second quarter, which shows growth that doesn't level off.
+
+## CI
+
+M0.8 builds `.github/workflows/ci.yml`, run on every pull request and every push to `main`:
+
+| Runner | Runs |
+| :- | :- |
+| Linux x86_64 | `cargo xtask ci`; `cargo xtask fuzz-smoke --secs 30` from M0.7; `cargo xtask crash --minutes 5` from M3.8 |
+| Linux aarch64, macOS aarch64, Windows x86_64 | `cargo xtask ci` |
+
+- Each job checks out the code with `actions/checkout` and `persist-credentials: false`, lets
+  rustup install the pinned toolchain from `rust-toolchain.toml`, and runs the same commands as a
+  contributor runs locally.
+- Every action comes from the `actions` organization, pinned by full commit SHA with its release
+  tag in a comment, as in `.github/workflows/codeql.yml`. Dependabot proposes updates to the pins.
+- The workflow sets `permissions: contents: read` and uses no secret, so a pull request from a
+  fork gains nothing by changing the workflow.
+- M0.8 records the GitHub-hosted runner label for each target in the workflow's comments.
+
+## The release workflow
+
+M8.5 builds `.github/workflows/release.yml`, which runs only on a `v<version>` tag that the
+maintainer pushes. `docs/05-release.md` gives its steps. On top of those, it builds `softshell`
+alone (`cargo build --release --locked -p softshell-cli`) on each target, fails if the binary is
+over the 10 MB budget, and fails if `cargo tree -p softshell-cli -e features` shows the `dev` or
+`fault-injection` feature. Publishing to crates.io and creating the GitHub release stay the
+maintainer's decision; `xtask` itself never publishes.
+
+## Invariants
+
+1. `cargo xtask ci` exits with code 0 only when all nine checks pass, and runs all nine even when
+   one fails.
+2. `xtask` never reaches the network: every `cargo` command it runs passes `--offline`.
+3. `softshell check` and `softshell stats` never change a file in the database directory.
+4. `softshell` exits with the code its error's kind maps to.
+5. Exporting a collection and importing the file into an empty collection gives the same
+   documents.
+6. A saved fuzz finding fails the same way when its target reruns it.
+7. The crash runner reports a finding whenever an acknowledged commit is missing or the
+   recovered state isn't one the workload passed through.
+8. Every budget in `docs/00-overview.md` has exactly one benchmark workload.
+9. Each guardrail check fails on a workspace that breaks its rule.
+
+## Tests
+
+| Invariant | Test | Task |
+| :- | :- | :- |
+| 1, 9 | `xtask/tests/checks.rs`: one fixture workspace under `xtask/tests/fixtures/` per rule broken, such as a registry dependency, a forbidden layer edge, a missing header, `unsafe` in a doc example, and a ticked task with no feature; each check must fail with its exact message, and `ci` must report every failure | M0.6 |
+| 2 | `every_cargo_call_is_offline`: a unit test over the table of commands `xtask` runs | M0.6 |
+| 3 | `check_leaves_directory_unchanged`: hashes every file before and after `softshell check` | M4.6 |
+| 4 | `crates/cli/tests/exit_codes.rs`: runs the built binary (`env!("CARGO_BIN_EXE_softshell")`) against a corrupted database, a locked one, a bad command line, and a bad import line | M4.6, extended by M6.7 |
+| 5 | `export_then_import_round_trips` | M6.7 |
+| 6 | `saved_finding_replays`, with a target that panics on one known input | M0.7 |
+| 7 | `crash_runner_catches_lost_ack`: runs `crash-workload --ack-early`, a self-test mode that prints each `ack` before its commit runs, and requires a finding | M3.8 |
+| 8 | `budgets_match_overview`: compares `bench/src/budgets.rs` with the overview's Budgets table | M4.5 |
+
+The graph commands get end-to-end tests in `crates/cli/tests/graph.rs` (M7.5), and M8.1 records
+each fuzz target's run time and findings in its task note.

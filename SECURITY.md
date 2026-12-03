@@ -31,9 +31,10 @@ Include as much of this as you can:
 - The commit (`git rev-parse HEAD`) or release.
 - The OS and its version, the CPU architecture and the filesystem.
 - The input that triggers it: attach a small database directory, file,
-  request or query to the private report rather than linking to it.
+  document, or query to the private report rather than linking to it.
 - The steps to reproduce it, or a proof of concept. A failing test, or a
-  finding from `cargo xtask fuzz-smoke` or `cargo xtask crash`, is ideal.
+  finding from `cargo xtask fuzz-smoke` or `cargo xtask crash` once
+  roadmap tasks M0.7 and M3.8 add them, is ideal.
 - The impact: what an attacker has to control, and what they gain.
 - A suggested fix, if you have one.
 
@@ -62,8 +63,10 @@ published, or until you and the maintainer agree on a date.
 
 ## Scope
 
-softshellDB treats every file it reads and every byte a client sends as
-possibly malformed or hostile. In scope:
+softshellDB treats every file it reads, and every value, document, query,
+and import file a caller passes in, as possibly malformed or hostile. It
+is an embedded library and command-line tool with no network server
+(ADR-0001). In scope:
 
 - **Database files:** opening or reading a crafted or corrupted database
   directory (WAL, SST, manifest, `CURRENT`, `IDENTITY`, catalog) causes a
@@ -72,15 +75,13 @@ possibly malformed or hostile. In scope:
   directory.
 - **Data loss:** a commit acknowledged as durable is lost or partially
   applied after a crash or power loss on a supported OS and filesystem.
-- **Decoders:** SDOC, JSON and JSONC, keycode, SLZ, series chunks, query
-  documents and the server configuration: a panic, hang, stack overflow or
-  allocation past `Limits` on any input.
-- **The server:** any request processed before authentication; a token
-  role bypass; a way to make the server bind a non-loopback address
-  without TLS; a client exhausting memory, threads or the writer lock past
-  the configured limits; tokens appearing in logs or errors.
-- **`unsafe` code** in `softshell-sys` and `softshell-platform`: undefined
-  behavior reachable from safe code.
+- **Decoders:** SDOC, JSON and JSONC, keycode, SLZ, record framing, query
+  and update documents, and the `softshell` REPL's input: a panic, hang,
+  stack overflow or allocation past `Limits` on any input.
+- **Undefined behavior** reachable through the public API or the
+  `softshell` command. Every crate forbids `unsafe` code (ADR-0003), so a
+  report of this kind most likely concerns the Rust standard library or
+  compiler; the maintainer forwards it upstream as well.
 - **Build automation and CI:** `xtask` reaching the network or a secret; a
   workflow that exposes secrets to pull requests.
 
@@ -90,8 +91,7 @@ Out of scope:
   support (`docs/03-platforms.md`).
 - Reading or changing data by someone who can already read or write the
   database directory: filesystem permissions protect it, and encryption at
-  rest is in the backlog. (A crafted directory that makes softshellDB
-  misbehave is in scope, above.)
-- Denial of service by an authenticated `admin` token.
-- Missing TLS, until roadmap task M11.7: the server refuses non-loopback
-  addresses by design.
+  rest is in the backlog (ADR-0020). (A crafted directory that makes
+  softshellDB misbehave is in scope, above.)
+- Network attacks: softshellDB opens no socket and has no server, client,
+  or wire protocol (ADR-0001).
