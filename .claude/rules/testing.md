@@ -38,7 +38,9 @@ branches".
   seeds in `fuzz/corpus/<target>/`; `cargo xtask crash --exhaustive` for a change to `storage`,
   `txn`, or `platform`; and CodeQL on `main`. Only CodeQL runs today; `cargo xtask fuzz-smoke`
   comes with roadmap task M0.7 and `cargo xtask crash` with M3.8.
-- **CI:** today only `.github/workflows/codeql.yml` runs. Roadmap task M0.8 adds a CI workflow that
+- **CI:** today only `.github/workflows/codeql.yml` runs on pushes and pull requests, and
+  `.github/workflows/release.yml` runs `cargo fmt`, Clippy, and the tests on a `v*` tag before it
+  publishes. Roadmap task M0.8 adds a CI workflow that
   runs `cargo xtask ci` on Linux (x86_64 and aarch64), macOS (aarch64), and Windows (x86_64), and
   from then on it must pass on every runner (`CONTRIBUTING.md`). Which checks a merge requires is a
   GitHub setting that only the maintainer changes.

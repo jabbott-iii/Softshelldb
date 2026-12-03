@@ -33,7 +33,8 @@ runners.
 
 **Decisions:** ADR-0001 (scope), ADR-0002 (first-party dependencies only), ADR-0003 (no `unsafe`
 code), ADR-0004 (license headers), ADR-0005 (layered crates), ADR-0006 (targets), ADR-0017
-(limits on every input), and ADR-0018 (our own test tools).
+(limits on every input), ADR-0018 (our own test tools), and ADR-0021 (reserve the crate names on
+crates.io).
 
 - [x] **M0.1 — workspace: skeleton, toolchain, and lints**
   - Note: 2026-12-02: the user chose Rust 1.100.1 in place of the 1.99.1 that `Do` names, before
@@ -50,6 +51,8 @@ code), ADR-0004 (license headers), ADR-0005 (layered crates), ADR-0006 (targets)
     `publish = false`. ADR-0004 (an Apache-2.0 header on every source file) asks for the copies
     only in published crates, and `05-release.md` ships the `softshell` binary through GitHub
     Releases, not crates.io. M8.5, the release pipeline, settles whether it goes to crates.io.
+  - Note: 2026-12-02: ADR-0021 (reserve the crate names on crates.io) settles that question
+    early: `softshell-cli` is published too, so M0.9 gives it copies of `LICENSE` and `NOTICE`.
   - Depends: none
   - Do:
     - Create the root `Cargo.toml`, `rust-toolchain.toml` (1.99.1, with `rustfmt` and `clippy`),
@@ -70,6 +73,31 @@ code), ADR-0004 (license headers), ADR-0005 (layered crates), ADR-0006 (targets)
     warnings); `cargo test --workspace --offline --locked` (expect every result `ok`);
     `cargo tree --workspace --edges normal,build,dev --target all --prefix none` (expect only
     workspace packages)
+
+- [ ] **M0.9 — ci: reserve the crate names on crates.io**
+  - Note: 2026-12-02: the user moved the crates.io half of the release workflow, and
+    `make release`, here from M8.5, and chose to publish the 10 user-facing crates as empty 0.1.0
+    crates (ADR-0021, the user's choice). It is listed after M0.1 because it is done now.
+  - ⏳ needs the maintainer: the `crates-io` environment with `CARGO_REGISTRY_TOKEN` and the tag
+    ruleset ("Release secrets and settings" in `05-release.md`), then `make release
+    VERSION=v0.1.0`, a successful `Release` run, and the 10 crates on crates.io at 0.1.0
+  - Depends: M0.1
+  - Do:
+    - Add `.github/workflows/release.yml` and the root `Makefile`, as ADR-0021 and "Release
+      process" in [`05-release.md`](05-release.md) describe.
+    - Give each published crate a `description`, `readme`, `keywords`, and `categories`, and a
+      `README.md`, as "Crate READMEs" and "docs.rs and crates.io metadata" in
+      `.claude/rules/rust.md` ask, and give `softshell-cli` copies of `LICENSE` and `NOTICE`.
+  - Accept:
+    - `cargo publish --workspace --dry-run --locked` packages and builds the 10 crates, and no
+      others, and uploads nothing.
+    - `make release VERSION=v0.1.0 DRY_RUN=1` prints the tag and push commands without running
+      them.
+    - crates.io lists each of the 10 crates at 0.1.0.
+  - Verify: `cargo publish --workspace --dry-run --locked` (expect 10 `Uploading` lines, each
+    followed by `aborting upload due to dry run`); `make release VERSION=v0.1.0 DRY_RUN=1` (expect
+    two `would run:` lines); `gh run list --workflow release.yml --limit 1` (expect `completed`
+    and `success`); `cargo search softshell --limit 20` (expect the 10 crates at `0.1.0`)
 
 - [ ] **M0.2 — core: bytes, varints, errors, and limits**
   - Note: 2026-12-02: the user chose to port this code from commit `0460966` (ADR-0002).
@@ -163,6 +191,9 @@ code), ADR-0004 (license headers), ADR-0005 (layered crates), ADR-0006 (targets)
     (expect `== ci: all 9 checks passed`)
 
 - [ ] **M0.8 — ci: the CI workflow on four runners**
+  - Note (from M0.9): 2026-12-02: the `gate` job of `.github/workflows/release.yml` runs
+    `cargo fmt`, Clippy, and the tests itself, because no CI workflow exists yet. Once `ci.yml`
+    does, the gate can check that CI passed on the tagged commit instead (ADR-0021).
   - Depends: M0.7
   - Do:
     - Add `.github/workflows/ci.yml` as "CI" in [`04-quality.md`](04-quality.md) and
@@ -933,6 +964,11 @@ ADR-0018 (our own test tools).
     result `ok`)
 
 - [ ] **M8.5 — ci: the release pipeline**
+  - Note (from M0.9): 2026-12-02: the user moved the crates.io publishing, and `make release`,
+    to M0.9 (ADR-0021), which reserves every published name. `release.yml` exists from M0.9: this
+    task adds `cargo xtask ci`, the binaries, `SHA256SUMS`, `CHANGELOG.md`, and the GitHub release
+    to it. Its `crates` job publishes on any tag that names the workspace's version, so the dry
+    run below needs a way to run the workflow without that job.
   - Depends: M8.3, M8.4
   - Do:
     - Add `.github/workflows/release.yml` and `CHANGELOG.md`, as "Release process" in

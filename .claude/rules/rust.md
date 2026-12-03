@@ -62,7 +62,10 @@ so they can fill them in.
 - **Public API:** `softshelldb`, the facade. No tool
   catches breaks, so review does. A break needs the issue's agreement and an ADR in
   `docs/decisions.md` (`CONTRIBUTING.md`).
-- **Published crates:** none yet.
+- **Published crates:** every workspace member without `publish = false`: `softshelldb`,
+  `softshell-core`, `softshell-platform`, `softshell-codec`, `softshell-storage`, `softshell-expr`,
+  `softshell-txn`, `softshell-documents`, `softshell-graph`, and `softshell-cli`. The release
+  workflow publishes them from a version tag, from roadmap task M0.9 (ADR-0021).
 - **Design docs:** `docs/subsystems/<name>.md`, one spec per subsystem. The
   "Read before working" table in `AGENTS.md` maps each crate to its spec.
 - **Test layout:** unit tests in `#[cfg(test)] mod tests` beside the code; integration and model

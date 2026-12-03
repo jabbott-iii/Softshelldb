@@ -34,6 +34,13 @@
       "ticked": []
     },
     {
+      "name": "Crate names on crates.io",
+      "area": "Release",
+      "summary": "softshellDB's 10 published crates will hold their names on crates.io as empty 0.1.0 crates. A workflow will publish them when the maintainer pushes a version tag with `make release`, after it checks the tag and runs the checks.",
+      "tasks": ["M0.9"],
+      "ticked": []
+    },
+    {
       "name": "Foundation library",
       "area": "Foundation",
       "summary": "`softshell-core` will provide what every other crate builds on: bounds-checked byte readers, varints, CRC-32C, hashes, seeded random numbers, time-ordered IDs, a clock, logging, metrics, a command-line parser, and a property-test harness.",

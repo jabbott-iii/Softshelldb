@@ -1,0 +1,172 @@
+# Copyright 2026 Joseph Anthony Abbott III
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Publishes softshellDB's crates to crates.io when the maintainer pushes a
+# tag `v<version>` with `make release` (ADR-0021). It is specified in
+# docs/05-release.md, under "Release process", with the secret and the
+# settings it needs. Roadmap task M8.5 adds the `softshell` binaries and
+# the GitHub release to it.
+#
+# Rules for this file:
+# - Pin every action by its full commit SHA, with the tag in a comment.
+# - Use no action other than actions/checkout.
+# - Install the toolchain with rustup, not with an action.
+# - The secret is in the `crates-io` environment, which only `v*` tags may
+#   use. No job may write to the repository.
+
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+# One release at a time, and none canceled: a second tag waits.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  # Decides whether the tag is a release before anything is published: it
+  # must name the workspace's version and be on main, and the commit must
+  # pass the checks. Until the CI workflow exists (roadmap task M0.8), the
+  # gate runs the checks itself.
+  gate:
+    name: Check the tag
+    if: github.repository == 'jabbott-iii/Softshelldb'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+    steps:
+      # All of main's history, to see whether the tag is on it.
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check the tag and the version
+        id: check
+        env:
+          TAG: ${{ github.ref_name }}
+          COMMIT: ${{ github.sha }}
+        run: |
+          version=$(python3 -I -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
+          if [ "$TAG" != "v$version" ]; then
+            echo "::error::The tag is $TAG, but the workspace's version is $version: tag v$version, or raise the version first."
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor "$COMMIT" origin/main; then
+            echo "::error::$TAG is not on main: a release is made from main's history."
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      # With no toolchain named, rustup installs the one that
+      # rust-toolchain.toml pins, with the components listed there.
+      - name: Install the pinned toolchain
+        run: rustup toolchain install --profile minimal --no-self-update
+
+      - name: Show the toolchain
+        run: cargo --version --verbose
+
+      # The checks a contributor runs ("Checks" in CONTRIBUTING.md), with
+      # the same flags, until `cargo xtask ci` (M0.6) replaces them.
+      - name: Check the formatting
+        run: cargo fmt --all --check
+
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets --offline --locked -- -D warnings
+
+      - name: Run the tests
+        run: cargo test --workspace --offline --locked
+
+  # Every crate the workspace gives crates.io: each member without
+  # `publish = false`. cargo packages and builds every crate before it
+  # uploads one, so a crate that won't build from its package, or a stale
+  # Cargo.lock, stops the release with nothing published.
+  crates:
+    name: Publish the crates
+    needs: gate
+    runs-on: ubuntu-24.04
+    # crates.io takes 5 new crates at once, then one each 10 minutes: the
+    # first release, of 10 new crates, waits about 50 minutes.
+    timeout-minutes: 120
+    environment:
+      name: crates-io
+    permissions:
+      contents: read
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install the pinned toolchain
+        run: rustup toolchain install --profile minimal --no-self-update
+
+      # crates.io takes each version once, and cargo refuses to start when
+      # one it was given is there: each attempt leaves out the crates there
+      # already, those a failed attempt or job published. An attempt that
+      # crates.io stops for publishing too many new crates (429), or that
+      # times out waiting for one to show in the index, is tried again
+      # after a wait; any other failure ends the job.
+      - name: Publish
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+          VERSION: ${{ needs.gate.outputs.version }}
+        run: |
+          if [ -z "$CARGO_REGISTRY_TOKEN" ]; then
+            echo "::error::The crates-io environment has no CARGO_REGISTRY_TOKEN secret (docs/05-release.md)."
+            exit 1
+          fi
+          crates=$(cargo metadata --no-deps --format-version 1 --offline --locked | jq -r '.packages[] | select(.publish == null) | .name')
+          log="$RUNNER_TEMP/publish.log"
+          for attempt in $(seq 1 15); do
+            exclude=()
+            left=()
+            for name in $crates; do
+              status=$(curl -s -o /dev/null -w '%{http_code}' -A "$GITHUB_REPOSITORY release workflow" "https://crates.io/api/v1/crates/$name/$VERSION")
+              if [ "$status" = 200 ]; then
+                exclude+=(--exclude "$name")
+              else
+                left+=("$name")
+              fi
+            done
+            if [ "${#left[@]}" = 0 ]; then
+              echo "Every crate is on crates.io at $VERSION."
+              exit 0
+            fi
+            echo "Attempt $attempt: publishing ${left[*]}"
+            if cargo publish --workspace --locked "${exclude[@]}" 2>&1 | tee "$log"; then
+              exit 0
+            elif grep -q 'status 429' "$log"; then
+              echo "crates.io limits new crates: waiting 10 minutes."
+              sleep 610
+            elif grep -q 'timeout while waiting' "$log"; then
+              sleep 60
+            else
+              exit 1
+            fi
+          done
+          echo "::error::The crates were not all published after 15 attempts."
+          exit 1

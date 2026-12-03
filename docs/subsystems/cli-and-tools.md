@@ -258,12 +258,17 @@ M0.8 builds `.github/workflows/ci.yml`, run on every pull request and every push
 
 ## The release workflow
 
-M8.5 builds `.github/workflows/release.yml`, which runs only on a `v<version>` tag that the
-maintainer pushes. `docs/05-release.md` gives its steps. On top of those, it builds `softshell`
-alone (`cargo build --release --locked -p softshell-cli`) on each target, fails if the binary is
-over the 10 MB budget, and fails if `cargo tree -p softshell-cli -e features` shows the `dev` or
-`fault-injection` feature. Publishing to crates.io and creating the GitHub release stay the
-maintainer's decision; `xtask` itself never publishes.
+M0.9 builds `.github/workflows/release.yml` and the root `Makefile` (ADR-0021, reserve the crate
+names on crates.io). The workflow runs only on a `v<version>` tag, which the maintainer pushes
+with `make release VERSION=v<version>`: `DRY_RUN=1` prints the tag and push commands instead of
+running them, and `REMOTE=<name>` pushes to a remote other than `origin`. `docs/05-release.md`
+gives the workflow's jobs and the secret they need.
+
+M8.5 extends the workflow. It builds `softshell` alone
+(`cargo build --release --locked -p softshell-cli`) on each target, fails if the binary is over
+the 10 MB budget, and fails if `cargo tree -p softshell-cli -e features` shows the `dev` or
+`fault-injection` feature. Publishing stays the maintainer's decision, because only the
+maintainer pushes a tag; `xtask` itself never publishes.
 
 ## Invariants
 

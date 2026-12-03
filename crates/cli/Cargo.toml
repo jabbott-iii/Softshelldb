@@ -5,6 +5,10 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
+description = "softshell, the command-line tool that checks, inspects, and maintains softshellDB databases."
+readme = "README.md"
+keywords.workspace = true
+categories = ["command-line-utilities", "database-implementations"]
 
 [[bin]]
 name = "softshell"

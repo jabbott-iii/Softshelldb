@@ -22,7 +22,10 @@ so they can fill them in. Until **Git access** is filled in, treat it as "read-o
   `rustc-ice-*.txt`, `.env` files other than `.env.example`, `.claude/settings.local.json`, and
   `CLAUDE.local.md`.
 - **Push effect:** a push to `main` runs the CodeQL workflow (`.github/workflows/codeql.yml`), and
-  the CI workflow once roadmap task M0.8 adds it. It publishes nothing.
+  the CI workflow once roadmap task M0.8 adds it. It publishes nothing. A push of a `v*` tag runs
+  the release workflow (`.github/workflows/release.yml`), which publishes every published crate to
+  crates.io, where a version can never be replaced. Only the maintainer pushes one, with
+  `make release`.
 - **Scopes:** the crate's directory name, such as `core`, `storage`, or `xtask`, and `claude` for a
   change under `.claude/`. Leave the scope out when the change spans several areas or touches only
   top-level files such as `README.md`.

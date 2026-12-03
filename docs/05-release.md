@@ -1,17 +1,19 @@
 # 05 — Versioning and release
 
 This document says what a release contains, how versions are numbered, how on-disk formats stay
-compatible, and how a release is made. No release exists yet; M8.5 builds the release pipeline,
-and the maintainer makes every release by hand.
+compatible, and how a release is made. No release exists yet. M0.9 builds the release workflow
+that publishes the crates, M8.5 adds the rest of the pipeline, and the maintainer starts every
+release by hand.
 
 ## What gets released
 
 | Artifact | Where | Built by |
 | :- | :- | :- |
-| The library crates: `softshelldb` and the `softshell-*` crates it depends on | crates.io | The release workflow (M8.5) |
-| The `softshell` binary | GitHub Releases: `.tar.gz` for Linux and macOS, `.zip` for Windows, with a `SHA256SUMS` file computed by the runner's `sha256sum` | The release workflow, one job per target |
+| The crates: `softshelldb`, the `softshell-*` libraries it depends on, and `softshell-cli`, which installs the `softshell` command | crates.io | The release workflow's `crates` job (M0.9) |
+| The `softshell` binary | GitHub Releases: `.tar.gz` for Linux and macOS, `.zip` for Windows, with a `SHA256SUMS` file computed by the runner's `sha256sum` | The release workflow, one job per target (M8.5) |
 
-`xtask`, `softshell-bench`, and `softshell-fuzz` set `publish = false`.
+`xtask`, `softshell-bench`, and `softshell-fuzz` set `publish = false`; every other workspace member
+is published.
 
 ## Build profiles
 
@@ -27,12 +29,15 @@ No profile turns on the `dev` or `fault-injection` features, and overflow checks
 
 - The facade publishes as `softshelldb`. The lower crates publish as `softshell-core`,
   `softshell-platform`, and so on.
-- M8.5 confirms that every name is free on crates.io before the first release, and the maintainer
-  reserves them.
+- M0.9 reserves the 10 names by publishing each crate as an empty 0.1.0 crate (ADR-0021, reserve
+  the crate names on crates.io). The bare name `softshell` belongs to an unrelated crate, so the
+  command installs from `softshell-cli`.
 
 ## Version numbers
 
 - Every published crate shares one version, set in `[workspace.package]`.
+- Version 0.1.0 of every published crate is M0.9's empty placeholder, so the first version with
+  code is 0.1.1 or later.
 - Versions follow Semantic Versioning. Before 1.0, a minor version (`0.x`) may break the Rust API
   and a patch version (`0.x.y`) may not.
 - The minimum supported Rust version is the pinned toolchain, 1.100.1. Raising it is a
@@ -77,15 +82,51 @@ The maintainer makes every release; a coding agent never tags, publishes, or pus
    each OS for this commit.
 2. The maintainer updates the version in `[workspace.package]` and `CHANGELOG.md` in an ordinary
    pull request.
-3. The maintainer tags the merge commit `v<version>` and pushes the tag.
-4. The release workflow, which M8.5 adds and which runs only on tags:
-   - checks that the tag is on `main` and matches `[workspace.package]`;
-   - runs `cargo xtask ci` again;
-   - builds the `softshell` binary for each target and writes `SHA256SUMS`;
-   - publishes the crates to crates.io in dependency order, with a token from the repository's
-     secret storage;
-   - creates the GitHub release with the binaries and the release notes.
+3. On the merged commit, the maintainer runs `make release VERSION=v<version>`. The root
+   `Makefile` checks that the version is `[workspace.package]`'s and that `HEAD` is on the
+   remote's `main`, then tags `HEAD` and pushes only that tag. With `DRY_RUN=1` it prints the tag
+   and push commands instead of running them.
+4. The release workflow, `.github/workflows/release.yml`, runs only on `v*` tags:
+   1. **`gate`** checks that the tag names the workspace's version and is on `main`, and runs
+      `cargo fmt --all --check`, Clippy, and the tests with the flags in `CONTRIBUTING.md`.
+      M8.5 adds `cargo xtask ci`.
+   2. **`crates`**, in the `crates-io` environment, runs `cargo publish --workspace --locked`
+      with `CARGO_REGISTRY_TOKEN`. Cargo packages and builds every crate from its package
+      before it uploads any, then publishes them in the order of their dependencies. A crate
+      whose version crates.io has already is left out, so a failed attempt can run again.
+      crates.io takes 5 new crates at once, then one each 10 minutes: an attempt it stops with
+      `status 429` waits 10 minutes and tries again, up to 15 times. The first release, of 10 new
+      crates, takes about 50 minutes; later ones publish new versions, which crates.io takes 30
+      at once.
+   3. M8.5 adds jobs that build the `softshell` binary for each target, write `SHA256SUMS`, and
+      create the GitHub release with the binaries and the release notes.
 5. Nothing in `xtask` uploads, publishes, or reads a secret.
+
+For the 0.1.0 placeholders of M0.9, steps 1 and 2 don't apply yet: no CI workflow or changelog
+exists before M0.8 and M8.5.
+
+## Release secrets and settings
+
+The `crates` job needs one secret, which only the maintainer creates and stores:
+
+| Secret | Environment | What it is |
+| :- | :- | :- |
+| `CARGO_REGISTRY_TOKEN` | `crates-io` | A crates.io API token with the scopes `publish-new` and `publish-update` |
+
+1. **The token:** crates.io → Account Settings → API Tokens, with `publish-new` and
+   `publish-update`, the crates limited to `softshell-*` and `softshelldb`, and an expiry date.
+   Store it as `CARGO_REGISTRY_TOKEN` in the `crates-io` environment, never in a file. crates.io
+   publishes only from an account with a verified email address.
+2. **The environment** (Settings → Environments): make `crates-io`. Under "Deployment branches
+   and tags", allow only tags that match `v*`. A required reviewer makes each release wait for
+   the maintainer's approval before anything is published.
+3. **Who may tag** (Settings → Rules → Rulesets): a tag ruleset for `v*` that lets only the
+   maintainer create tags, and blocks updating and deleting them. The gate checks a tag's version
+   and `main`, but it is a step of the tagged commit's own workflow: anyone who can push a `v*`
+   tag can reach the environment's secret.
+4. Once every crate exists on crates.io, crates.io's trusted publishing, which trades the
+   workflow's GitHub identity for a short-lived token, can replace the stored token. It can't
+   create a crate, so the first release needs a token with `publish-new`.
 
 ## Security releases
 

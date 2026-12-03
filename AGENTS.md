@@ -33,7 +33,7 @@ run, and leave its `⏳ needs <OS>` line in place. `/next-task` does this for yo
 | `crates/documents` | [`docs/subsystems/documents.md`](docs/subsystems/documents.md) |
 | `crates/graph` | [`docs/subsystems/graph.md`](docs/subsystems/graph.md) |
 | `crates/softshelldb` | [`docs/subsystems/facade.md`](docs/subsystems/facade.md) |
-| `crates/cli`, `xtask`, `bench`, `fuzz`, or `.github/workflows/` | [`docs/subsystems/cli-and-tools.md`](docs/subsystems/cli-and-tools.md) |
+| `crates/cli`, `xtask`, `bench`, `fuzz`, `.github/workflows/`, or the `Makefile` | [`docs/subsystems/cli-and-tools.md`](docs/subsystems/cli-and-tools.md) |
 | Why something is the way it is | [`docs/decisions.md`](docs/decisions.md) |
 | What users get | [`docs/features.jsonc`](docs/features.jsonc) |
 

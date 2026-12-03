@@ -5,6 +5,10 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
+description = "File and OS access for softshellDB: one virtual filesystem whose sync, rename, and lock mean the same thing on Linux, macOS, and Windows."
+readme = "README.md"
+keywords.workspace = true
+categories.workspace = true
 
 [lints]
 workspace = true

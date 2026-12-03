@@ -24,6 +24,9 @@ edition = "2024"
 license = "Apache-2.0"
 repository = "https://github.com/jabbott-iii/softshellDB"
 rust-version = "1.100.1"
+# What crates.io shows for each published crate (`.claude/rules/rust.md`).
+keywords = ["database", "embedded", "nosql", "key-value", "graph"]
+categories = ["database-implementations"]
 
 [workspace.lints.rust]
 # `forbid` can't be overridden by an `allow` further down (ADR-0003).

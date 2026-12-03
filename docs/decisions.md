@@ -499,3 +499,56 @@ under the same numbers, and none of them applies unless a record here repeats it
   approved one); homemade AES (ruled out by `.claude/rules/dependencies.md`).
 - **Revisit when:** a user must store data on a disk without OS encryption, or a contract requires
   encryption at rest.
+
+## ADR-0021 — Reserve the crate names on crates.io with empty 0.1.0 crates, published from a tag
+
+- **Status:** Accepted (the user's choice, 2026-12-02)
+- **Date:** 2026-12-02
+- **Context:**
+  - The plan had M8.5, the release pipeline, check that every crate name is free on crates.io,
+    and the maintainer reserve the names by hand before the first release. crates.io gives each
+    name to whoever publishes it first.
+  - On 2026-12-02 `cargo search softshell` found none of the workspace's names taken. The bare
+    name `softshell`, which the command uses, belongs to an unrelated crate at 0.0.2.
+  - The workspace's 13 crates exist as stubs since M0.1, at version 0.1.0. crates.io takes 5 new
+    crates at once, then one each 10 minutes.
+  - crates.io's usage policy lets it delete a crate that "exists only to reserve a name for a
+    prolonged period of time" without real development behind it, usually after asking the owner
+    to justify it.
+  - The maintainer's Nadir project publishes its crates from a tag with `make release` and a
+    `release.yml` workflow.
+- **Decision** (the user chose "the 10 user-facing crates" over all 12 `softshell` names on
+  2026-12-02, and asked for version 0.1.0, a tag-triggered workflow, and a `make release` like
+  Nadir's):
+  - Publish `softshelldb`, the eight `softshell-*` libraries, and `softshell-cli` to crates.io
+    as empty 0.1.0 crates, to hold their names. `xtask`, `softshell-bench`, and `softshell-fuzz`
+    keep `publish = false`.
+  - `.github/workflows/release.yml` publishes every workspace member without `publish = false`
+    when a `v<version>` tag is pushed. Its gate checks that the tag names the workspace's version
+    and is on `main`, and runs the checks that `CONTRIBUTING.md` lists. Its `crates` job runs
+    `cargo publish --workspace` in the `crates-io` environment with `CARGO_REGISTRY_TOKEN`, leaves
+    out the crates crates.io already has, and waits out the new-crate limit.
+  - `make release VERSION=v<version>` checks the version and `main` the way the gate does, then
+    tags `HEAD` and pushes the tag. Only the maintainer runs it.
+- **Consequences:**
+  - Good: no one else can take the names. The release workflow runs from the first version, so
+    M8.5 extends a workflow that has already worked instead of writing one.
+  - Bad: version 0.1.0 of each crate stays empty forever, so the first version with code is
+    0.1.1 or later. Each crate now needs the crates.io metadata and the `README.md` that
+    `.claude/rules/rust.md` asks of published crates. Anyone who can push a `v*` tag can start a
+    publish, so the `crates-io` environment and a tag ruleset must restrict that. If the project
+    stalled, crates.io could delete the empty crates.
+  - Follow-up: the maintainer creates the token and the environment and runs `make release
+    VERSION=v0.1.0` (M0.9). Once M0.8 adds CI, the gate can check that CI passed instead of
+    running the checks itself.
+    M8.5 adds the binaries, `cargo xtask ci`, and the GitHub release. Once every crate exists,
+    crates.io's trusted publishing can replace the token.
+- **Alternatives considered:**
+  - Publish once by hand with `cargo publish` from the maintainer's machine: no secret on GitHub,
+    but nothing repeatable for later releases.
+  - Wait for M8.5: the names stay open to anyone until then.
+  - Placeholders at 0.0.0, which would keep 0.1.0 for the first code: the user chose 0.1.0.
+  - Also publish `softshell-bench` and `softshell-fuzz`: they are internal tools that no user
+    installs.
+- **Revisit when:** crates.io flags or removes a placeholder, or M8.5 builds the rest of the
+  release pipeline.

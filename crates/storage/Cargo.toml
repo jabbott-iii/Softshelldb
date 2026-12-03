@@ -5,6 +5,10 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
+description = "The storage engine of softshellDB: a crash-safe log-structured merge tree with a write-ahead log, snapshots, and leveled compaction."
+readme = "README.md"
+keywords.workspace = true
+categories.workspace = true
 
 [lints]
 workspace = true
