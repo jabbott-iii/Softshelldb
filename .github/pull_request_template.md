@@ -22,7 +22,7 @@ Closes #
 - [ ] Bug fix
 - [ ] Roadmap task (every acceptance criterion in `docs/roadmap.md` is met)
 - [ ] New feature or change outside the roadmap (recorded in `docs/decisions.md`)
-- [ ] Breaking change: a public API, an on-disk format, the dependency matrix or a CLI
+- [ ] Breaking change: a public API, an on-disk format, the dependency matrix or a CLI (recorded in an ADR in `docs/decisions.md`)
 - [ ] Performance
 - [ ] Documentation
 - [ ] Build, CI or `xtask`
@@ -76,6 +76,16 @@ paste output here
 3. Crash-point, corruption or model test covering the new path:
 4. Locks newly held across I/O:
 5. On-disk format changes:
+
+## Decoder review checklist
+
+<!-- Required for a change that adds or changes a decoder of bytes from
+disk or from callers (docs/04-quality.md). Remove otherwise. -->
+
+1. The `Limits` field that bounds each size it reads, checked before it allocates:
+2. `clippy::indexing_slicing` and `clippy::arithmetic_side_effects` denied in the module:
+3. The fuzz target that covers it, and the seeds added to `fuzz/corpus/<target>/`:
+4. The test that feeds it empty, truncated, oversized, and deeply nested input, and checks each exact error:
 
 ## Security and compatibility
 
