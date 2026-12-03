@@ -1,2 +1,0 @@
-[alias]
-xtask = "run --profile xtask --package xtask --"
