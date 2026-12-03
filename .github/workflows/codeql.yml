@@ -50,14 +50,19 @@ jobs:
         with:
           # Don't leave the token in .git/config for later steps.
           persist-credentials: false
+      # CodeQL fails on a language with no source files, and there is no
+      # Rust code until roadmap task M0.1 creates the workspace. Skip the
+      # Rust scan until a .rs file exists; it then runs on its own.
       - name: "Initialize CodeQL"
+        if: matrix.language != 'rust' || hashFiles('**/*.rs') != ''
         uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         with:
           languages: ${{ matrix.language }}
           build-mode: ${{ matrix.build-mode }}
-          # softshellDB reads untrusted files and network input.
+          # softshellDB decodes untrusted files, documents, and queries.
           queries: security-extended
       - name: "Analyze"
+        if: matrix.language != 'rust' || hashFiles('**/*.rs') != ''
         uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         with:
           category: "/language:${{ matrix.language }}"
