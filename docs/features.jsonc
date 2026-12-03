@@ -22,9 +22,9 @@
     {
       "name": "No third-party crates and no unsafe code",
       "area": "Quality",
-      "summary": "softshellDB will build from this workspace's crates and the Rust standard library alone, with no `unsafe` code in any crate. `cargo xtask deps` will fail when a crate from outside the workspace appears, and `cargo xtask unsafe` will fail when a crate stops forbidding `unsafe` code.",
+      "summary": "softshellDB builds from this workspace's 13 crates and the Rust standard library alone, and every crate forbids `unsafe` code, both through the workspace's lints and in its own crate root. `cargo xtask deps` will fail when a crate from outside the workspace appears, and `cargo xtask unsafe` will fail when a crate stops forbidding `unsafe` code.",
       "tasks": ["M0.1", "M0.6"],
-      "ticked": []
+      "ticked": ["M0.1"]
     },
     {
       "name": "Guardrails on every push",

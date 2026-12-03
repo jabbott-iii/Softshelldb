@@ -13,11 +13,13 @@ Rust's standard library.
 
 ## Status
 
-**Planning.** The design and the plan were written again on December 2,
-2026, after the earlier code was removed. No crate exists yet, and no
-roadmap task is ticked; the first task is M0.1, the workspace skeleton. The
-design, the decisions behind it, and the task-by-task plan are in
-[`docs/`](docs):
+**Milestone M0, foundation and guardrails.** The design and the plan were
+written again on December 2, 2026, after the earlier code was removed.
+Roadmap task M0.1 is ticked: the workspace's 13 crates build, pinned to
+Rust 1.99.1, with no third-party crates and no `unsafe` code, but they are
+stubs that hold no engine code yet. The next task is M0.2, which ports the
+foundation crate's byte readers, varints, errors, and limits. The design,
+the decisions behind it, and the task-by-task plan are in [`docs/`](docs):
 
 - [`docs/00-overview.md`](docs/00-overview.md): goals, non-goals,
   performance budgets, and risks

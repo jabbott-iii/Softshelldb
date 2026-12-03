@@ -35,7 +35,18 @@ runners.
 code), ADR-0004 (license headers), ADR-0005 (layered crates), ADR-0006 (targets), ADR-0017
 (limits on every input), and ADR-0018 (our own test tools).
 
-- [ ] **M0.1 — workspace: skeleton, toolchain, and lints**
+- [x] **M0.1 — workspace: skeleton, toolchain, and lints**
+  - Note: 2026-12-02: built and verified on Linux x86_64 with rustc 1.99.1 (58cf8f9c3 2026-10-13)
+    and Cargo 1.99.1. The workspace version is 0.1.0, with `resolver = "3"`, and `Cargo.lock` is
+    lock-file format 4. Each crate root puts `#![forbid(unsafe_code)]` right after the license
+    header, before the crate docs.
+  - Note: 2026-12-02: the 13 crates are stubs with no dependency edges, so the root `Cargo.toml`
+    has no `[workspace.dependencies]` table yet. It also sets `[profile.release]` and
+    `[profile.xtask]` as `05-release.md` describes.
+  - Note: 2026-12-02: `softshell-cli` gets no copies of `LICENSE` and `NOTICE` and doesn't set
+    `publish = false`. ADR-0004 (an Apache-2.0 header on every source file) asks for the copies
+    only in published crates, and `05-release.md` ships the `softshell` binary through GitHub
+    Releases, not crates.io. M8.5, the release pipeline, settles whether it goes to crates.io.
   - Depends: none
   - Do:
     - Create the root `Cargo.toml`, `rust-toolchain.toml` (1.99.1, with `rustfmt` and `clippy`),
@@ -102,6 +113,9 @@ code), ADR-0004 (license headers), ADR-0005 (layered crates), ADR-0006 (targets)
 
 - [ ] **M0.5 — codec: `Value`, JSON, and JSONC**
   - Note: 2026-12-02: `Value::F32Vec` and the `$f32vec` JSON form aren't ported (ADR-0013).
+  - Note (from M0.1): the ported `crates/codec/Cargo.toml` names its edge to `core` as
+    `softshell-core.workspace = true`, which needs a `softshell-core` entry in a
+    `[workspace.dependencies]` table in the root `Cargo.toml`. That table doesn't exist yet.
   - Depends: M0.4
   - Do:
     - Port `value`, `json`, `jsonc`, `macros`, `base64`, `test_values`, and

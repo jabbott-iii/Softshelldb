@@ -5,7 +5,7 @@ test tools, so its tests do the job that a widely used library would otherwise d
 each test must be is in [`.claude/rules/testing.md`](../.claude/rules/testing.md): no test is
 weakened to make it pass, every assertion checks an exact result, and every decoder is fuzzed.
 This document lists the project's own test layers, tools, and checks, and the task that builds
-each one. Nothing here exists yet; M0.1 creates the workspace.
+each one; the ticks in [`roadmap.md`](roadmap.md) say which of those tasks are done.
 
 ## Test layers
 

@@ -1,7 +1,7 @@
 # 01 — Architecture
 
-This document describes the design. No crate exists yet: roadmap task M0.1 creates the workspace,
-and each section names the task that builds what it describes.
+This document describes the design. Each section names the roadmap task that builds what it
+describes, and the ticks in [`roadmap.md`](roadmap.md) say which of those tasks are done.
 
 ## Principles
 
@@ -66,7 +66,8 @@ The models test against a real engine without new edges: `softshell-txn` offers
 
 ## Workspace layout
 
-Planned for M0.1:
+Built in M0.1 as shown, except `tests/fixtures/`, which each format's task adds, starting with
+M2.1 (SDOC binary documents):
 
 ```text
 .

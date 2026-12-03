@@ -1,0 +1,50 @@
+[workspace]
+resolver = "3"
+# In layer order, as the dependency matrix in docs/01-architecture.md lists
+# them. A crate may depend only on the crates in its row of that matrix.
+members = [
+    "crates/core",
+    "crates/platform",
+    "crates/codec",
+    "crates/storage",
+    "crates/expr",
+    "crates/txn",
+    "crates/documents",
+    "crates/graph",
+    "crates/softshelldb",
+    "crates/cli",
+    "xtask",
+    "bench",
+    "fuzz",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/jabbott-iii/softshellDB"
+rust-version = "1.99.1"
+
+[workspace.lints.rust]
+# `forbid` can't be overridden by an `allow` further down (ADR-0003).
+unsafe_code = "forbid"
+missing_docs = "warn"
+unreachable_pub = "warn"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+print_stdout = "deny"
+print_stderr = "deny"
+dbg_macro = "deny"
+todo = "deny"
+
+# docs/05-release.md: M4.5 measures these two settings before keeping them.
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
+# The `cargo xtask` alias builds with this profile, so checks over the whole
+# workspace run fast.
+[profile.xtask]
+inherits = "dev"
+opt-level = 3

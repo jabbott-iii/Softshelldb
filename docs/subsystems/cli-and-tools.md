@@ -8,7 +8,7 @@ third-party crate or `unsafe` code enters the workspace, and that every decoder,
 budget is tested. ADR-0002 (first-party dependencies only), ADR-0003 (no `unsafe` code), ADR-0004
 (an Apache-2.0 header on every source file), ADR-0005 (layered crates), ADR-0017 (limits on every
 input), and ADR-0018 (our own fault-injecting file system, process kills, and fuzzer) shaped them.
-None of them is built yet; M0.1 creates the workspace.
+Each section names the roadmap task that builds what it describes.
 
 ## Why build the tools here
 
@@ -20,7 +20,7 @@ bugs more slowly than libFuzzer (ADR-0018 says when to revisit that).
 
 ## The workspace skeleton
 
-M0.1 builds this, as "Workspace layout" in `docs/01-architecture.md` shows:
+Built in M0.1, as "Workspace layout" in `docs/01-architecture.md` shows:
 
 - `rust-toolchain.toml` pins 1.99.1 with the `rustfmt` and `clippy` components.
 - The root `Cargo.toml` lists every crate of the dependency matrix as a member, sets
