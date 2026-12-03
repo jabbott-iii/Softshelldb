@@ -1,10 +1,12 @@
-# Dependabot version updates (docs/02-dependency-policy.md).
+# Dependabot version updates ("CI" in docs/04-quality.md).
 #
 # Only the GitHub Actions in .github/workflows/ are updated. Cargo is left
-# out because Cargo.lock holds only workspace crates (ADR-0002): add a
-# "cargo" entry when the first third-party crate is approved. The Rust
-# toolchain is left out because raising it also raises `rust-version` in
-# Cargo.toml, and is a task of its own (docs/05-release.md).
+# out because the workspace uses only its own crates (ADR-0002,
+# first-party dependencies only): add a "cargo" entry when the first
+# third-party crate is approved (docs/02-dependency-policy.md). The Rust
+# toolchain is left out because the pinned toolchain is also the minimum
+# supported Rust version, and raising it is a minor-version change and a
+# commit of its own (docs/05-release.md).
 version: 2
 updates:
   - package-ecosystem: "github-actions"
