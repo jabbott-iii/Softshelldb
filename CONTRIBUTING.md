@@ -74,7 +74,8 @@ up on:
   `platform` keep the crash tests passing and answer the storage review
   checklist in [`docs/04-quality.md`](docs/04-quality.md).
 - **Hostile input never panics.** Every decoder checks bounds and sizes
-  and has a fuzz target.
+  and has a fuzz target. A change to a decoder answers the decoder review
+  checklist in `docs/04-quality.md`.
 - **Format changes are versioned.** A change to what is written to disk
   bumps the format's version, keeps old data readable or clearly
   rejected, and adds fixtures.
@@ -116,8 +117,7 @@ says how strict each one must be.
 Run these before every pull request. None of them exists yet:
 `cargo xtask ci` comes with roadmap task M0.6, `fuzz-smoke` with M0.7,
 `crash` with M3.8, and `bench` with M4.5, and `cargo xtask help` will list
-what there is. Until M0.6, run the commands in "Check commands" in
-[`.claude/rules/rust.md`](.claude/rules/rust.md).
+what there is.
 
 | Command | When |
 | :- | :- |
@@ -132,6 +132,20 @@ ends with this line:
 ```text
 == ci: all 9 checks passed
 ```
+
+Until M0.6, run the three commands that "Check commands" in
+[`.claude/rules/rust.md`](.claude/rules/rust.md) gives instead of
+`cargo xtask ci`. They need the workspace, which roadmap task M0.1
+creates:
+
+```bash
+cargo fmt --all --check
+cargo clippy --workspace --all-targets --offline --locked -- -D warnings
+cargo test --workspace --offline --locked
+```
+
+A change is ready when `cargo fmt` prints nothing, Clippy prints no
+warning, and every `test result:` line says `ok`.
 
 ## Commit messages
 
