@@ -8,7 +8,7 @@ body:
 
         **Do not report a security vulnerability here.** Report it privately, as [SECURITY.md](https://github.com/jabbott-iii/softshellDB/blob/main/SECURITY.md) describes.
 
-        softshellDB is a single-node, embedded-first database with no third-party crates. Distribution (sharding, consensus), SQL, WASM, mobile and network filesystems are out of scope ([docs/00-overview.md](https://github.com/jabbott-iii/softshellDB/blob/main/docs/00-overview.md)).
+        softshellDB is an embedded database for key-value, document, and graph data, with no third-party crates and no `unsafe` code. A network server, time-series, full-text and vector search, distribution (sharding, consensus), SQL, WASM, mobile, and network filesystems are out of scope ([docs/00-overview.md](https://github.com/jabbott-iii/softshellDB/blob/main/docs/00-overview.md)).
   - type: dropdown
     id: kind
     attributes:
@@ -33,20 +33,15 @@ body:
       options:
         - Not sure
         - core
-        - sys or platform (files, durability, locks)
+        - platform (files, durability, locks)
         - codec (Value, JSON, SDOC, keycode, SLZ, framing)
         - storage (WAL, SSTs, compaction, caches)
         - txn (transactions, keyspaces)
         - expr (query documents)
         - documents
         - graph
-        - series (time-series)
-        - text (full-text search)
-        - vector (vector search)
         - softshelldb facade (Database, catalog, maintenance)
-        - proto, server or client
         - cli
-        - tidepool
         - xtask or CI
         - benchmarks
         - docs
@@ -67,7 +62,7 @@ body:
         For a proposal: the problem it solves, what you propose (with an API sketch if it helps), and the alternatives you considered.
         For performance: the workload, what you measured and how (`cargo xtask bench`), and the numbers.
       placeholder: |
-        1. Open a database with `Sync::Always`
+        1. Open a database with `SyncPolicy::Always`
         2. ...
     validations:
       required: true
@@ -86,13 +81,12 @@ body:
         - Linux x86_64
         - Linux aarch64
         - macOS (Apple Silicon)
-        - macOS (Intel)
         - Windows x86_64
   - type: textarea
     id: environment
     attributes:
       label: Environment
-      description: The OS version, CPU, filesystem (ext4, XFS, btrfs, APFS, NTFS), storage device, and `rustc -V`.
+      description: The OS version, CPU, filesystem (ext4, XFS, Btrfs, APFS, NTFS), storage device, and `rustc -V`.
       placeholder: Ubuntu 24.04, x86_64, ext4 on NVMe, rustc 1.xx.0
   - type: textarea
     id: logs

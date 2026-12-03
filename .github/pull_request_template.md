@@ -22,7 +22,7 @@ Closes #
 - [ ] Bug fix
 - [ ] Roadmap task (every acceptance criterion in `docs/roadmap.md` is met)
 - [ ] New feature or change outside the roadmap (recorded in `docs/decisions.md`)
-- [ ] Breaking change: a public API, an on-disk format, the protocol, the dependency matrix or a CLI
+- [ ] Breaking change: a public API, an on-disk format, the dependency matrix or a CLI
 - [ ] Performance
 - [ ] Documentation
 - [ ] Build, CI or `xtask`
@@ -35,10 +35,10 @@ you could not run, and why (a check that needs macOS or Windows, for
 example). -->
 
 - [ ] `cargo xtask ci`
-- [ ] `cargo xtask fuzz-smoke`, for changes to a decoder (`codec`, `storage` readers, `proto`, `expr` parser, catalog, config)
+- [ ] `cargo xtask fuzz-smoke`, for changes to a decoder (`codec`, `storage` readers, `expr` parsers, the catalog, the REPL)
 - [ ] `cargo xtask crash --exhaustive`, for changes to `storage`, `txn` or `platform`
 - [ ] `cargo xtask bench <filter>`, for performance work (paste the numbers before and after)
-- [ ] `cargo xtask fixtures --new <format>`, for a format change
+- [ ] New fixtures under `tests/fixtures/<format>/v<N>/`, for a format change
 
 **Tested on:** <!-- OS and version, CPU, filesystem, and `rustc -V` -->
 
@@ -57,12 +57,12 @@ paste output here
 
 - [ ] No crate from outside the workspace is added, and `Cargo.lock` has no `source =` entries (`docs/02-dependency-policy.md`).
 - [ ] Each crate depends only on the crates its row of the dependency matrix in `docs/01-architecture.md` allows.
-- [ ] `unsafe` and platform `cfg`s are only in `softshell-sys` and `softshell-platform`; each `unsafe` block has a `// SAFETY:` comment.
+- [ ] No `unsafe` code: every crate root keeps `#![forbid(unsafe_code)]` (ADR-0003), and platform `cfg`s are only in `softshell-platform`.
 - [ ] No `unwrap()` in library code, every `pub` item is documented, and no lint is weakened.
 - [ ] Decoders never panic on input, check sizes against `Limits` before allocating, and have fuzz targets.
-- [ ] An on-disk format or protocol change bumps its version, reads or clearly rejects old data, and adds fixtures (`/change-on-disk-format`).
+- [ ] An on-disk format change bumps its version, reads or clearly rejects old data, and adds fixtures (ADR-0016, `docs/05-release.md`).
 - [ ] No test is deleted or ignored, no limit or tolerance is raised, no crash point is skipped and no committed fixture is rewritten to make a check pass, unless the summary says why.
-- [ ] Docs are updated where behavior or design changed: the subsystem spec, an ADR in `docs/decisions.md`, and for a roadmap task its tick and its feature in `docs/features.jsonc`.
+- [ ] Docs are updated where behavior or design changed: the subsystem spec, an ADR in `docs/decisions.md`, for a roadmap task its tick, its feature in `docs/features.jsonc`, and the Status section of `README.md`, and for a new crate, command, or document the tables in `AGENTS.md`.
 - [ ] No secrets, tokens, credentials, database files with real data, or build output (`target/`) are included.
 - [ ] If a coding agent wrote part of this change, I have reviewed all of it, and the agent followed `AGENTS.md`.
 
@@ -80,12 +80,12 @@ paste output here
 ## Security and compatibility
 
 <!--
-Security: does this change how untrusted files or network input are read,
-authentication or authorization, limits, `unsafe` code, or CI workflows and
-their permissions? Describe the effect. Never describe an undisclosed
-vulnerability here: report it privately as SECURITY.md describes.
-Compatibility: does this change a public API, an on-disk format, the
-protocol or a command's arguments? Write "None" if neither applies.
+Security: does this change how untrusted files, documents, or queries are
+read, limits, the `unsafe` lints, or CI workflows and their permissions?
+Describe the effect. Never describe an undisclosed vulnerability here:
+report it privately as SECURITY.md describes.
+Compatibility: does this change a public API, an on-disk format, or a
+command's arguments? Write "None" if neither applies.
 -->
 
 ## Notes for reviewers
