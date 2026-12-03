@@ -78,6 +78,9 @@ crates.io).
   - Note: 2026-12-02: the user moved the crates.io half of the release workflow, and
     `make release`, here from M8.5, and chose to publish the 10 user-facing crates as empty 0.1.0
     crates (ADR-0021, the user's choice). It is listed after M0.1 because it is done now.
+  - Note (from M0.2): 2026-12-03: the workspace version is still 0.1.0, and `make release` tags
+    `HEAD`. A `v0.1.0` tag on a commit that includes M0.2 would publish `softshell-core` 0.1.0
+    with code, not empty. The last commit before M0.2 is `6697bae`.
   - ⏳ needs the maintainer: the `crates-io` environment with `CARGO_REGISTRY_TOKEN` and the tag
     ruleset ("Release secrets and settings" in `05-release.md`), then `make release
     VERSION=v0.1.0`, a successful `Release` run, and the 10 crates on crates.io at 0.1.0
@@ -99,8 +102,22 @@ crates.io).
     two `would run:` lines); `gh run list --workflow release.yml --limit 1` (expect `completed`
     and `success`); `cargo search softshell --limit 20` (expect the 10 crates at `0.1.0`)
 
-- [ ] **M0.2 — core: bytes, varints, errors, and limits**
+- [x] **M0.2 — core: bytes, varints, errors, and limits**
   - Note: 2026-12-02: the user chose to port this code from commit `0460966` (ADR-0002).
+  - Note: 2026-12-03: built and verified on Linux x86_64 with rustc 1.100.1. `error.rs` and
+    `bytes.rs` are the pre-reset files, unchanged. `varint.rs` differs only in
+    `edge_values_round_trip_at_minimal_length`, which now expects the exact error
+    (`VarintOverflow` or `VarintOverlong`, 32 bits) for a value too wide for a `u32`, not any
+    error. The 29 ported tests keep their names; with the new one, 30 unit tests and 6 doc tests
+    pass. `bytes` and `varint` keep their module-level
+    `#![deny(clippy::indexing_slicing, clippy::arithmetic_side_effects)]`, as ADR-0017 (limits on
+    every input) asks of decoders.
+  - Note: 2026-12-03: `defaults_match_the_spec` compares the whole `Limits` value with a struct
+    literal, so a field added later doesn't compile until its default is tested.
+    `default_limits_let_a_maximum_document_decompress` puts the largest one-entry SST block at
+    16,785,463 bytes with the defaults, and fails with the pre-reset 4 MiB limit.
+  - Note: 2026-12-03: the spec's sketches now match the ported code: `VarintOverlong` and
+    `VarintOverflow` carry `bits: u32`, and `check_count` takes `min_item_bytes: NonZeroUsize`.
   - Depends: M0.1
   - Do:
     - Port `error`, `bytes`, `varint`, and `limits` with their tests from commit `0460966`, as
@@ -442,6 +459,12 @@ durable), ADR-0016 (checksums and versioned formats), and ADR-0018 (our own test
   - Verify: `cargo test -p softshell-storage --offline --locked` (expect every result `ok`)
 
 - [ ] **M3.4 — storage: SST files and bloom filters**
+  - Note (from M0.2): `limits::tests::default_limits_let_a_maximum_document_decompress` in
+    `softshell-core` sizes the largest one-entry data block from "SST files" in
+    `subsystems/storage-engine.md`: a 4-byte keyspace prefix, an 8-byte internal key trailer,
+    three varints of at most 10 bytes, one restart offset and a `u32` restart count, and the
+    5-byte block trailer. If the block built here has more framing, or a wider restart count,
+    update that test and "Limits" in `subsystems/core.md` in the same change.
   - Depends: M1.1, M2.3
   - Do:
     - Build the SST writer and reader, the block format, and the bloom filter, as "SST files" in

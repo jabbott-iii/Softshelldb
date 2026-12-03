@@ -48,7 +48,7 @@ library and CLI first) leaves out. It can come back with the server from the bac
 
 ## Errors
 
-M0.2 builds this, ported from commit `0460966`. Each error's `Display` describes its own layer,
+Built in M0.2, ported from commit `0460966`. Each error's `Display` describes its own layer,
 and `source()` returns the cause, so `Chain` can print the whole story on one line.
 
 ```rust
@@ -56,23 +56,24 @@ and `source()` returns the cause, so `Chain` can print the whole story on one li
 pub enum CoreError {
     UnexpectedEnd { offset: u64, needed: u64, available: u64 },
     TrailingBytes { offset: u64, count: u64 },
-    VarintOverlong { offset: u64 },
+    VarintOverlong { offset: u64, bits: u32 },
     VarintNonMinimal { offset: u64 },
-    VarintOverflow { offset: u64 },
+    VarintOverflow { offset: u64, bits: u32 },
     LimitExceeded { offset: u64, max: u64, found: u64 },
 }
 
 pub trait ErrorContext<T, E> {
-    fn context(self, what: &'static str) -> Result<T, Context<E>>;
+    fn context(self, doing: &'static str) -> Result<T, Context<E>>;
 }
 ```
 
 Every offset is an absolute `u64` from the start of the outermost input, so an error deep inside
-a nested reader still points at the right byte of the file.
+a nested reader still points at the right byte of the file. `bits` is the width being decoded,
+32 or 64, so the message can say how many bytes that width allows.
 
 ## Byte readers and varints
 
-M0.2 builds this, ported from commit `0460966`.
+Built in M0.2, ported from commit `0460966`.
 
 ```rust
 pub struct ByteReader<'a> { /* a slice, a position, and a base offset */ }
@@ -86,7 +87,8 @@ impl<'a> ByteReader<'a> {
     pub fn read_bytes(&mut self, len: usize) -> Result<&'a [u8], CoreError>;
     pub fn sub_reader(&mut self, len: usize) -> Result<ByteReader<'a>, CoreError>;
     pub fn split_tail(&mut self, len: usize) -> Result<ByteReader<'a>, CoreError>;
-    pub fn check_count(&self, count: u64, min_item_bytes: u64) -> Result<usize, CoreError>;
+    pub fn check_count(&self, count: u64, min_item_bytes: NonZeroUsize)
+        -> Result<usize, CoreError>;
     pub fn finish(&self) -> Result<(), CoreError>;
 }
 ```
@@ -96,7 +98,8 @@ impl<'a> ByteReader<'a> {
 - `sub_reader` and `split_tail` hand out readers bounded to part of the input that keep absolute
   offsets.
 - `check_count` bounds a declared item count by what the remaining input can hold, so a decoder
-  never preallocates for a count a few bytes can claim.
+  never preallocates for a count a few bytes can claim. `min_item_bytes` is a `NonZeroUsize`,
+  because items of zero bytes would let any count pass.
 - `ByteWriter` appends the same fixed-width forms to a `Vec<u8>`.
 
 A varint stores an integer in as few bytes as it needs. LEB128, the form used here, puts seven
@@ -111,7 +114,7 @@ unsigned ones (0, −1, 1, −2, … become 0, 1, 2, 3, …), so small negative 
 
 ## Limits
 
-M0.2 builds this, ported from commit `0460966`, without the pre-reset `max_vector_dims`, and adds
+Built in M0.2, ported from commit `0460966`, without the pre-reset `max_vector_dims`, and with
 the last three fields, which ADR-0017 names. Every decoder and every query takes a `Limits` and
 checks each declared size against it, and against the remaining input, before it allocates.
 `Limits` is `#[non_exhaustive]`, so callers start from `Limits::default()` and change the fields
@@ -131,7 +134,12 @@ they need.
 
 The pre-reset default for `max_decompressed_bytes` was 4 MiB. It rises to 32 MiB so that an SST
 block holding one document of `max_document_bytes`, with its key and block framing, still
-decompresses; M0.2 confirms the figure with a test.
+decompresses. With the defaults, that block is at most 16,785,463 bytes: the 4-byte keyspace
+prefix, an 8 KiB user key, the 8-byte internal key trailer, three entry varints of at most
+10 bytes each, one restart offset and the restart count (4 bytes each), the 5-byte block
+trailer, and the 16 MiB document. `limits::tests::default_limits_let_a_maximum_document_decompress`
+checks that sum against the limit. If M3.4 builds the SST block with more framing than "SST
+files" in [`storage-engine.md`](storage-engine.md) describes, that test changes with it.
 
 ## Checksums, hashes, and random numbers
 

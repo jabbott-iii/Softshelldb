@@ -15,11 +15,14 @@ Rust's standard library.
 
 **Milestone M0, foundation and guardrails.** The design and the plan were
 written again on December 2, 2026, after the earlier code was removed.
-Roadmap task M0.1 is ticked: the workspace's 13 crates build, pinned to
-Rust 1.100.1, with no third-party crates and no `unsafe` code, but they
-are stubs that hold no engine code yet. The next task is M0.2, which ports the
-foundation crate's byte readers, varints, errors, and limits. The design,
-the decisions behind it, and the task-by-task plan are in [`docs/`](docs):
+Roadmap tasks M0.1 and M0.2 are ticked: the workspace's 13 crates build,
+pinned to Rust 1.100.1, with no third-party crates and no `unsafe` code.
+The foundation crate, `softshell-core`, has its checked byte readers,
+varints, errors, and limits; the other crates are still stubs. The next
+task is M0.3, which ports CRC-32C, hashes, and a seeded random number
+generator. M0.9, which publishes the crate names on crates.io, waits on the
+maintainer. The design, the decisions behind it, and the task-by-task plan
+are in [`docs/`](docs):
 
 - [`docs/00-overview.md`](docs/00-overview.md): goals, non-goals,
   performance budgets, and risks
