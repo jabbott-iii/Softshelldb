@@ -345,6 +345,16 @@ crates.io).
     fixture repositories of `xtask`'s tests converted too, passed `cargo xtask ci` with all 9
     checks. So line endings alone don't break a check; the Windows job is still the first run on
     Windows itself.
+  - Note: 2026-12-04: the first run, 47287401239, came from the push of `4629c49` to `main`, not
+    from a pull request. It passed on Linux x86_64 and aarch64 and on macOS aarch64, and the fuzz
+    job passed. On Windows, 8 of the 9 checks passed, and `test` failed in
+    `clock::tests::system_times_convert_and_saturate`. Windows' `SystemTime` holds only whole
+    100 ns intervals: in toolchain 1.100.1, `checked_dur2intervals` in
+    `library/std/src/sys/pal/windows/time.rs` (lines 9–15) rounds a `Duration` down, so
+    `UNIX_EPOCH` plus 1 ns is `UNIX_EPOCH`. So the test was wrong, not `from_system_time`. With
+    the user's agreement, the test now checks each 1 ns case only where the platform holds that
+    exact time. It also adds cases at whole 100 ns intervals, which every platform must hold:
+    ±100 ns, and each side of both ends of the `Timestamp` range.
   - ⏳ needs a pull request on GitHub: its CI run passes the four `cargo xtask ci` jobs and the
     fuzz job (`gh run list --workflow ci.yml --limit 1`, expect `completed` and `success`)
   - Depends: M0.7

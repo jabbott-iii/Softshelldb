@@ -328,22 +328,64 @@ mod tests {
     #[test]
     fn system_times_convert_and_saturate() {
         let epoch = SystemTime::UNIX_EPOCH;
-        let ns = Duration::from_nanos;
         assert_eq!(from_system_time(epoch), Timestamp::UNIX_EPOCH);
-        // Some platforms cannot hold every one of these times (Windows'
-        // starts in 1601), so each is checked only where it exists.
-        let cases = [
-            (epoch.checked_add(ns(1)), Timestamp(1)),
-            (epoch.checked_sub(ns(1)), Timestamp(-1)),
-            (epoch.checked_add(ns(i64::MAX as u64)), Timestamp::MAX),
-            (epoch.checked_add(ns(1 << 63)), Timestamp::MAX),
-            (epoch.checked_sub(ns(i64::MAX as u64)), Timestamp(-i64::MAX)),
-            (epoch.checked_sub(ns(1 << 63)), Timestamp::MIN),
-            (epoch.checked_sub(ns((1 << 63) + 1)), Timestamp::MIN),
+        // `epoch` moved by `offset` nanoseconds, or `None` where this
+        // platform's `SystemTime` can't hold that exact time. Windows' holds
+        // only whole 100 ns intervals, from 1601 on, and rounds a `Duration`
+        // down to whole intervals when it adds or subtracts one.
+        let at = |offset: i128| {
+            let size = Duration::from_nanos(u64::try_from(offset.unsigned_abs()).ok()?);
+            let (time, held) = if offset < 0 {
+                let time = epoch.checked_sub(size)?;
+                (time, epoch.duration_since(time))
+            } else {
+                let time = epoch.checked_add(size)?;
+                (time, time.duration_since(epoch))
+            };
+            (held.ok() == Some(size)).then_some(time)
+        };
+        // Whole 100 ns intervals, which every supported platform holds: on
+        // each side of zero, and on each side of both ends of the range.
+        let everywhere = [
+            (100, Timestamp(100)),
+            (-100, Timestamp(-100)),
+            (
+                9_223_372_036_854_775_800,
+                Timestamp(9_223_372_036_854_775_800),
+            ),
+            (9_223_372_036_854_775_900, Timestamp::MAX),
+            (
+                -9_223_372_036_854_775_800,
+                Timestamp(-9_223_372_036_854_775_800),
+            ),
+            (-9_223_372_036_854_775_900, Timestamp::MIN),
         ];
-        for (time, expected) in cases {
-            if let Some(time) = time {
-                assert_eq!(from_system_time(time), expected);
+        for (offset, expected) in everywhere {
+            let time = at(offset).expect("every supported platform holds whole 100 ns intervals");
+            assert_eq!(
+                from_system_time(time),
+                expected,
+                "{offset} ns from the epoch"
+            );
+        }
+        // Single nanoseconds at zero and at both ends of the range, checked
+        // only where the platform holds them: Linux and macOS, not Windows.
+        let where_held = [
+            (1, Timestamp(1)),
+            (-1, Timestamp(-1)),
+            (i128::from(i64::MAX), Timestamp::MAX),
+            (1 << 63, Timestamp::MAX),
+            (-i128::from(i64::MAX), Timestamp(-i64::MAX)),
+            (-(1 << 63), Timestamp::MIN),
+            (-(1 << 63) - 1, Timestamp::MIN),
+        ];
+        for (offset, expected) in where_held {
+            if let Some(time) = at(offset) {
+                assert_eq!(
+                    from_system_time(time),
+                    expected,
+                    "{offset} ns from the epoch"
+                );
             }
         }
     }
