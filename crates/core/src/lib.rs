@@ -17,12 +17,13 @@
 //! `softshell-core` is the foundation that every other softshellDB crate builds on. It reads
 //! untrusted bytes without panicking, encodes and decodes variable-length integers (varints),
 //! holds the limits that every decoder obeys, and computes checksums, hashes, and seeded random
-//! numbers that are identical on every target.
+//! numbers that are identical on every target. It also issues time-ordered IDs, converts time to
+//! and from RFC 3339 text, logs, counts metrics, parses command lines, and runs seeded property
+//! tests.
 //!
 //! It depends only on the standard library and contains no `unsafe` code. Applications aren't
 //! meant to use it directly: the `softshelldb` crate will build on it and re-export what callers
-//! need. Its design is in [`docs/subsystems/core.md`]. Roadmap task M0.4 will add IDs, time,
-//! logging, metrics, a command-line parser, and a property-test harness.
+//! need. Its design is in [`docs/subsystems/core.md`].
 //!
 //! [`docs/subsystems/core.md`]: https://github.com/jabbott-iii/softshellDB/blob/main/docs/subsystems/core.md
 //!
@@ -41,6 +42,22 @@
 //!   [`hash::FastHashSet`], deterministic in-memory maps for keys the engine chooses.
 //! - Random numbers: [`rng::Pcg32`], a seeded generator that gives the same sequence on every
 //!   target, for tests and sampling. It never produces secrets.
+//! - IDs: [`id::Id`], a 128-bit identifier whose bytes, numeric value, and text all sort in the
+//!   same order, and [`id::IdGenerator`], which issues them in strictly increasing order from a
+//!   [`clock::Clock`] and an [`id::Entropy`] source of random bits.
+//! - Time: [`clock::Timestamp`], nanoseconds since 1970 in UTC; the [`clock::Clock`] trait, with
+//!   [`clock::SystemClock`] and, for tests, [`clock::ManualClock`]; and the [`civil`] module,
+//!   which converts a timestamp to and from a calendar date and RFC 3339 text.
+//! - Logging: the [`log::error!`], [`log::warn!`], [`log::info!`], [`log::debug!`], and
+//!   [`log::trace!`] macros, and the process-wide [`log::Logger`] they write to, with sinks for
+//!   standard error, a rotating file, and memory.
+//! - Metrics: [`metrics::Counter`], [`metrics::Gauge`], and [`metrics::Histogram`], updated
+//!   without locks from any thread, and a [`metrics::Registry`] that names them.
+//! - Command lines: [`cli::Args`], the argument parser for the project's binaries, which rejects
+//!   any argument the program didn't read.
+//! - Property tests: [`testing::check`] and [`testing::check_sized`] run a property against many
+//!   seeded inputs and print the seed that replays a failure, and [`testing::assert_approx!`]
+//!   compares floats.
 //! - Errors: [`error::CoreError`] for failed reads, [`error::ErrorContext`] and
 //!   [`error::Context`] to say what was being done, and [`error::Chain`] to print an error with
 //!   its causes.
@@ -89,13 +106,27 @@
 //! - [`hash::FastHasher`] is predictable, so someone who chooses many keys can make them
 //!   collide. Key a map by values a caller controls in bulk with the standard library's
 //!   randomly seeded `HashMap`, or a `BTreeMap`.
+//! - [`rng::Pcg32`] implements [`id::Entropy`] so that tests issue the same IDs on every run.
+//!   Anyone who knows its seed can predict those IDs.
+//! - A library never installs a logger: only the application calls [`log::set_logger`], and
+//!   until it does, nothing is logged. Never log document contents, and log keys of user data
+//!   only below `info`.
+//! - [`testing::check`] and [`testing::check_sized`] panic when a property fails, so call them
+//!   only from tests.
 //!
 //! [`Limits::default`]: limits::Limits::default
 
 pub mod bytes;
+pub mod civil;
+pub mod cli;
+pub mod clock;
 pub mod crc32c;
 pub mod error;
 pub mod hash;
+pub mod id;
 pub mod limits;
+pub mod log;
+pub mod metrics;
 pub mod rng;
+pub mod testing;
 pub mod varint;

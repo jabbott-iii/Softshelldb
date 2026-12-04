@@ -191,14 +191,18 @@ impl Pcg32 {
 
 ## IDs and time
 
-M0.4 builds this, ported from commit `0460966`.
+Built in M0.4, ported from commit `0460966`.
 
 ```rust
 pub struct Id(u128);        // 48 bits of Unix milliseconds, then 80 random bits
 pub trait Entropy: Send {
     fn fill(&mut self, buf: &mut [u8]) -> Result<(), EntropyError>;
 }
-pub struct IdGenerator<C: Clock, E: Entropy> { /* last id issued */ }
+pub struct IdGenerator<C, E> { /* the clock, the entropy source, and the last ID issued */ }
+impl<C: Clock, E: Entropy> IdGenerator<C, E> {
+    pub const fn new(clock: C, entropy: E) -> Self;
+    pub fn next_id(&mut self) -> Result<Id, EntropyError>;
+}
 
 pub struct Timestamp(i64); // nanoseconds since 1970-01-01T00:00:00Z
 pub trait Clock: Send + Sync { fn now(&self) -> Timestamp; }
@@ -215,10 +219,21 @@ pub trait Clock: Send + Sync { fn now(&self) -> Timestamp; }
   30-character form and text order is time order. Parsing accepts any UTC offset and zero to nine
   fraction digits, and rejects a leap second or a time outside the range rather than rounding.
 - `ManualClock` lets a test set the time; the engine takes its clock through `Options`.
+- The port settled what the sketch above left open:
+  - `next_id` asks the entropy source for bits only for a new millisecond, and leaves the
+    generator unchanged when the source fails. When all 80 random bits are ones, adding one
+    carries into the millisecond. A clock before 1970 counts as millisecond 0.
+  - Parsing an `Id`'s text accepts letters in either case, and rejects I, L, O, and U, which
+    aren't Crockford digits, and a first character above 7, which would need more than 128 bits.
+    `ParseIdError` doesn't repeat the text.
+  - `SystemClock` gives `Timestamp::MIN` or `Timestamp::MAX` when the system clock is outside
+    the range, and `Timestamp::from_millis` returns `None` for a millisecond outside it.
+  - `civil::format_rfc3339_millis` writes the shorter form that log lines use, cut to the
+    millisecond; it is never stored.
 
 ## Logging, metrics, and the CLI parser
 
-M0.4 builds this, ported from commit `0460966`.
+Built in M0.4, ported from commit `0460966`.
 
 - `log::error!`, `warn!`, `info!`, `debug!`, and `trace!` write to one process-wide `Logger`,
   which the application installs; a library never does. With no logger installed, nothing is
@@ -230,11 +245,23 @@ M0.4 builds this, ported from commit `0460966`.
   and snapshots them in name order.
 - `cli::Args` reads subcommands, `--flag`, `--key value`, `--key=value`, positionals, and `--`.
   An argument the program never read is an error, and every `CliError` means exit status 2.
+- The port settled what this section left open:
+  - A `Filter` has a default level and a level for each module-path prefix. The longest matching
+    prefix decides, and a prefix matches only whole path segments: `softshell_storage` matches
+    `softshell_storage::flush`, not `softshell_storage2`.
+  - `FileSink::open(path, max_bytes, keep)` shifts the file to `path.1`, keeping up to `keep`
+    old files, before a write would take it past `max_bytes`. It never fails its caller: it
+    counts failed writes and failed rotations, and tries again later. It writes with `std::fs`
+    and never syncs, because log files aren't database files, so the crash tests of ADR-0018
+    (a fault-injecting filesystem and process kills) don't cover them.
+  - `capture` keeps the last 10,000 entries of the thread's records.
+  - Asking a `Registry` for a name already registered as another kind of metric returns
+    `MetricsError::KindMismatch`.
 
 ## The test harness
 
-M0.4 builds `check`, `check_sized`, and `assert_approx!`, ported from commit `0460966`. The fuzz
-driver that M0.7 adds lives in `softshell-fuzz`, not here, and uses `Pcg32` from this crate
+Built in M0.4: `check`, `check_sized`, and `assert_approx!`, ported from commit `0460966`. The
+fuzz driver that M0.7 adds lives in `softshell-fuzz`, not here, and uses `Pcg32` from this crate
 (`docs/subsystems/cli-and-tools.md`).
 
 ```rust
@@ -252,6 +279,17 @@ comes from the `SOFTSHELL_SEED` environment variable, or `DEFAULT_SEED` (`0x5EED
 unset, so a run in continuous integration (CI) replays exactly. A failure panics with the case,
 the input, the property's message, and the line that replays it. `check_sized` grows the input
 size from 0 to 100 and reports the smallest size that still fails.
+
+The port settled the details:
+
+- `SOFTSHELL_SEED` is a `u64` in decimal, or in hex after `0x`. Any other value makes `check` and
+  `check_sized` panic with the reason.
+- A failing case of `check_sized` runs again with the same generator seed at every smaller size.
+- A report shows at most 4,096 bytes of the input's `Debug` text and of the message.
+- A generator or property that panics fails its case, as an `Err` does.
+- `assert_approx!(a, b)` passes when `|a - b| <= tolerance * max(1, |a|, |b|)`: relative to the
+  values' size, but never tighter than the tolerance itself near zero. The tolerance is `1e-9`
+  unless the call gives a third argument. NaN is never near any value.
 
 ## Invariants
 

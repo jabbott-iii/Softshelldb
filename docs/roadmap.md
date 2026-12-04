@@ -156,7 +156,21 @@ crates.io).
     - `hash::tests::fnv1a64_known_values` and `rng::tests::matches_the_reference_output` pass.
   - Verify: `cargo test -p softshell-core --offline --locked` (expect every result `ok`)
 
-- [ ] **M0.4 — core: ids, clock, civil time, logging, metrics, CLI parser, and test harness**
+- [x] **M0.4 — core: ids, clock, civil time, logging, metrics, CLI parser, and test harness**
+  - Note: 2026-12-03: built and verified on Linux x86_64 with rustc 1.100.1. `metrics.rs`,
+    `check_replay.rs`, `downstream.rs`, and `log_file.rs` are the pre-reset files, unchanged. The
+    others differ only in comments and lint attributes. Their docs no longer cite ADR-0013 for
+    the `Timestamp` range or ADR-0020 for the fuzzer, because the reset rewrote and renumbered
+    those records, and no longer name the network server or API tokens, which ADR-0001 (scope)
+    leaves out. Each `#[allow(…, reason = …)]` is now `#[expect(…)]`, as
+    `.claude/rules/rust.md` asks. That showed two exceptions were never needed, so
+    `arithmetic_side_effects` in `civil`'s tests and `dead_code` in `tests/log_global.rs` are
+    gone.
+  - Note: 2026-12-03: the 67 ported unit tests and 18 integration tests keep their names. With
+    M0.2's and M0.3's, 117 unit tests, 18 integration tests, and 16 doc tests pass, with
+    `SOFTSHELL_SEED` unset and set to 42. "IDs and time", "Logging, metrics, and the CLI
+    parser", and "The test harness" in [`subsystems/core.md`](subsystems/core.md) now note what
+    the port settled.
   - Depends: M0.3
   - Do:
     - Port `id`, `clock`, `civil`, `log`, `metrics`, `cli`, and `testing`, and the integration
@@ -222,6 +236,11 @@ crates.io).
   - Note (from M0.9): 2026-12-02: the `gate` job of `.github/workflows/release.yml` runs
     `cargo fmt`, Clippy, and the tests itself, because no CI workflow exists yet. Once `ci.yml`
     does, the gate can check that CI passed on the tagged commit instead (ADR-0021).
+  - Note (from M0.4): 2026-12-03: two `core` tests depend on the OS and have run only on Linux.
+    `tests/log_file.rs` renames real files in `CARGO_TARGET_TMPDIR`, closing each handle first
+    because Windows may refuse to rename an open file, and
+    `clock::tests::system_times_convert_and_saturate` skips the times that a platform's
+    `SystemTime` can't hold. This task's CI runs them on macOS and Windows for the first time.
   - Depends: M0.7
   - Do:
     - Add `.github/workflows/ci.yml` as "CI" in [`04-quality.md`](04-quality.md) and

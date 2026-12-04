@@ -2,8 +2,8 @@
 
 `softshell-core` is the foundation that every other softshellDB crate builds on: checked byte
 readers, variable-length integers (varints), the limits every decoder obeys, checksums, hashes,
-seeded random numbers, and, still to come, IDs, time, logging, metrics, a command-line parser,
-and a property-test harness.
+seeded random numbers, time-ordered IDs, time, logging, metrics, a command-line parser, and a
+property-test harness.
 
 It is part of [softshellDB](https://github.com/jabbott-iii/softshellDB), an embedded NoSQL database
 engine in Rust for key-value, document, and graph data, built with no third-party crates and no
@@ -15,9 +15,9 @@ callers need.
 
 Version 0.1.0 is an empty placeholder that holds this name on crates.io. It contains no code.
 The repository is ahead of it: it has the checked byte readers and writers, varints, errors, and
-limits (roadmap task M0.2), and CRC-32C, hashes, and a seeded random number generator (M0.3).
-Roadmap task M0.4 will add the rest. A later version
-will be the first published with code. The
+limits (roadmap task M0.2); CRC-32C, hashes, and a seeded random number generator (M0.3); and
+IDs, time, logging, metrics, the command-line parser, and the property-test harness (M0.4). A
+later version will be the first published with code. The
 [roadmap](https://github.com/jabbott-iii/softshellDB/blob/main/docs/roadmap.md) tracks the work.
 
 ## Usage
