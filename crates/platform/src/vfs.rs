@@ -105,6 +105,11 @@ pub trait Vfs: Send + Sync + 'static {
     ///
     /// - [`NotFound`](std::io::ErrorKind::NotFound) if no file is at
     ///   `from`, or `to`'s directory doesn't exist.
+    ///
+    /// These name [`OpKind::RenameDurable`], `from`, and `to`. If the rename
+    /// itself succeeded and the directory sync after it failed, the error is
+    /// the sync's instead: [`OpKind::SyncDir`] and the directory. The file
+    /// then has its new name, but the rename may not survive a crash.
     fn rename_durable(&self, from: &Path, to: &Path) -> Result<(), VfsError>;
 
     /// Makes durable every file created, renamed, or removed in `dir` so

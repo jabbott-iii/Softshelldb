@@ -27,7 +27,7 @@ task named.
 | Need | Decision | Task | Why |
 | :- | :- | :- | :- |
 | File I/O, positional reads, syncing, locking | Standard library | M1.1–M1.4 | `File::try_lock`, `FileExt`, `sync_data`, and `sync_all` cover it without `unsafe` (ADR-0003, no `unsafe` code) |
-| OS randomness, for non-secret IDs | Standard library | M1.2, M1.4 | `/dev/urandom` through `std::fs` on Linux and macOS; seeds drawn from `RandomState` on Windows, where the standard library has no stable random API |
+| OS randomness, for non-secret IDs | Standard library | M1.2–M1.4 | `/dev/urandom` through `std::fs` on Linux and macOS; seeds drawn from `RandomState` on Windows, where the standard library has no stable random API |
 | CRC-32C | Port | M0.3 | Safe Rust ran at 1.56–1.59 GB/s on the reference machine on 2026-12-02; `nadir-core` has only the IEEE CRC-32 |
 | Hashes for bloom filters and in-memory maps | Port | M0.3 | `fnv1a64` is part of the SST format and must never change with someone else's release |
 | Deterministic random numbers (PCG32) | Port | M0.3 | Tests and the fuzzer need seeded, reproducible streams |

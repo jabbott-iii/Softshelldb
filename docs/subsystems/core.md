@@ -212,7 +212,8 @@ pub trait Clock: Send + Sync { fn now(&self) -> Timestamp; }
   its big-endian bytes, its numeric value, and its 26-character Crockford base32 text all sort
   in the same order. `IdGenerator::next_id` issues strictly increasing IDs, even when the clock
   steps back: it keeps the larger millisecond and adds one to the last ID.
-- The facade's generator draws its randomness from `softshell_platform::OsEntropy` (M1.2).
+- The facade's generator draws its randomness from `softshell_platform::entropy::OsEntropy`
+  (built on Linux in M1.2).
   Tests use a `Pcg32`, which also implements `Entropy`.
 - `Timestamp` covers 1677-09-21 to 2262-04-11, the span of an `i64` of nanoseconds. `civil`
   formats it as RFC 3339 text in UTC with exactly nine fraction digits, so each timestamp has one

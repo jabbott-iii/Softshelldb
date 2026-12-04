@@ -16,16 +16,16 @@
 
 //! `softshell-platform` is the only softshellDB crate that touches files and the operating system.
 //! It defines the [`Vfs`](vfs::Vfs) trait (a virtual filesystem: the file operations the storage
-//! engine needs, and no others), so the engine has one meaning per operation on every OS. Today it
-//! has the trait and [`MemVfs`](mem::MemVfs), which keeps files in memory. `OsVfs`, over the real
-//! filesystem, lands in roadmap tasks M1.2–M1.4, one OS at a time; `FaultVfs`, which simulates
-//! crashes and I/O errors, in M1.5; and `OsEntropy`, OS-seeded randomness for IDs, in M1.2 and
-//! M1.4.
+//! engine needs, and no others), so the engine has one meaning per operation on every OS. It has
+//! the trait; [`MemVfs`](mem::MemVfs), which keeps files in memory; and, on Linux, `os::OsVfs`
+//! over the real filesystem and `entropy::OsEntropy`, OS-seeded randomness for IDs. Roadmap tasks
+//! M1.3 and M1.4 bring `OsVfs` and `OsEntropy` to macOS and Windows, and M1.5 adds `FaultVfs`,
+//! which simulates crashes and I/O errors.
 //!
-//! It depends only on the standard library and contains no `unsafe` code. Applications aren't
-//! meant to use it directly: the `softshelldb` crate will build on it and re-export what callers
-//! need. Its design is in [`docs/subsystems/platform.md`], and what each operation means on each
-//! OS in [`docs/03-platforms.md`].
+//! It depends only on the standard library and `softshell-core`, and contains no `unsafe` code.
+//! Applications aren't meant to use it directly: the `softshelldb` crate will build on it and
+//! re-export what callers need. Its design is in [`docs/subsystems/platform.md`], and what each
+//! operation means on each OS in [`docs/03-platforms.md`].
 //!
 //! [`docs/subsystems/platform.md`]: https://github.com/jabbott-iii/softshellDB/blob/main/docs/subsystems/platform.md
 //! [`docs/03-platforms.md`]: https://github.com/jabbott-iii/softshellDB/blob/main/docs/03-platforms.md
@@ -39,6 +39,13 @@
 //!   keeps the OS's error as its source, and [`error::VfsErrorKind`] to match on.
 //! - In memory: [`mem::MemVfs`], with the same meaning for each operation as the OS and no
 //!   durability model.
+//! - On the real filesystem, on Linux only: `os::OsVfs`, where each operation is one or two
+//!   standard-library calls, with the durability `docs/03-platforms.md` specifies.
+//! - Randomness, on Linux only: `entropy::OsEntropy`, which reads `/dev/urandom` and implements
+//!   `softshell_core::id::Entropy` for the random part of IDs. It is never for secrets.
+//!
+//! The last two aren't linked, because they aren't compiled on macOS or Windows yet, where a
+//! link to them would break the docs build.
 //!
 //! # Example
 //!
@@ -89,6 +96,10 @@
 //!   same process.
 //! - [`mem::MemVfs`] refuses a path with a `..` component, and it renames files only.
 
+#[cfg(target_os = "linux")]
+pub mod entropy;
 pub mod error;
 pub mod mem;
+#[cfg(target_os = "linux")]
+pub mod os;
 pub mod vfs;

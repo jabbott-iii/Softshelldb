@@ -35,6 +35,8 @@ use std::thread;
 
 use softshell_platform::error::{VfsError, VfsErrorKind};
 use softshell_platform::mem::MemVfs;
+#[cfg(target_os = "linux")]
+use softshell_platform::os::OsVfs;
 use softshell_platform::vfs::{OpKind, RandomAccessFile, Vfs};
 
 /// Runs every case over the implementation that `$setup` makes.
@@ -87,6 +89,24 @@ fn mem_vfs_setup(_case: &str) -> (MemVfs, PathBuf) {
     vfs.create_dir_all(&root)
         .expect("create the root directory");
     (vfs, root)
+}
+
+#[cfg(target_os = "linux")]
+conformance_suite!(os_vfs, os_vfs_setup);
+
+/// The real filesystem, with a fresh, empty directory for `case` under
+/// `target/tmp`. That directory survives between runs, so whatever an
+/// earlier run left in it is removed first.
+#[cfg(target_os = "linux")]
+fn os_vfs_setup(case: &str) -> (OsVfs, PathBuf) {
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join("conformance")
+        .join(case);
+    if root.exists() {
+        std::fs::remove_dir_all(&root).expect("remove the old test directory");
+    }
+    std::fs::create_dir_all(&root).expect("create the test directory");
+    (OsVfs::new(), root)
 }
 
 const NOT_FOUND: VfsErrorKind = VfsErrorKind::Io(io::ErrorKind::NotFound);

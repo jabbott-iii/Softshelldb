@@ -13,5 +13,5 @@ categories.workspace = true
 [lints]
 workspace = true
 
-[dev-dependencies]
+[dependencies]
 softshell-core.workspace = true

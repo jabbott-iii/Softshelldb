@@ -15,7 +15,7 @@ Rust's standard library.
 
 **Milestone M0, foundation and guardrails.** The design and the plan were
 written again on December 2, 2026, after the earlier code was removed.
-Roadmap tasks M0.1 through M0.7, and M1.1, are ticked: the workspace's 13
+Roadmap tasks M0.1 through M0.7, M1.1, and M1.2 are ticked: the workspace's 13
 crates build, pinned to Rust 1.100.1, with no third-party crates and no
 `unsafe` code. The foundation crate, `softshell-core`, has every module its spec
 plans: checked byte readers, varints, errors, limits, CRC-32C checksums,
@@ -28,12 +28,14 @@ layering, license headers, `unsafe` code, and the feature list. The
 fuzzer, `softshell-fuzz`, feeds mutated input to the JSON and JSONC
 parsers for a set time, through `cargo xtask fuzz-smoke`. The platform
 crate, `softshell-platform`, has the `Vfs` trait, the one file interface
-the storage engine will use, with an in-memory implementation and a
-conformance suite that every implementation must pass. The other crates
-are still stubs. M0.8, the CI workflow on four runners, waits on its first
-run from a pull request, and M0.9, which publishes the crate names on
-crates.io, waits on the maintainer. The next task is M1.2, the `Vfs` over
-the real filesystem on Linux.
+the storage engine will use, with an in-memory implementation, an
+implementation over the real filesystem on Linux, and a conformance suite
+that both pass. On Linux it also reads OS randomness for IDs. The other
+crates are still stubs. M0.8, the CI workflow on four runners, waits on
+its first run from a pull request, and M0.9, which publishes the crate
+names on crates.io, waits on the maintainer. M1.3 and M1.4, the real
+filesystem on macOS and Windows, wait on M0.8. The next task is M1.5,
+`FaultVfs`, which simulates crashes and I/O errors.
 The design, the decisions behind it, and the task-by-task plan are in
 [`docs/`](docs):
 

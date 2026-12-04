@@ -81,11 +81,17 @@ pub trait RandomAccessFile: Send + Sync {
   only after it has finished writing it.
 - `read_exact_at` fails with `UnexpectedEof` when the file ends before the buffer is full, and
   an empty buffer succeeds at any offset, as the standard library's `read_exact_at` does.
+- `rename_durable` reports a failed rename as `OpKind::RenameDurable`, with both paths. If the
+  rename succeeds and the directory sync after it fails, the error is the sync's, `OpKind::SyncDir`
+  with the directory, because the file already has its new name; only its durability is in doubt.
+  The engine treats it as any other failed sync and halts writes (ADR-0011).
 
 ## `OsVfs`: the real filesystem
 
-M1.2 builds `OsVfs` on Linux, M1.3 on macOS, and M1.4 on Windows. `docs/03-platforms.md` holds
-the durability contract per OS; this table names the standard-library call behind each operation.
+M1.2 built `OsVfs` on Linux, in the module `os`, as this section describes; M1.3 brings it to
+macOS, and M1.4 to Windows. Until then, the module is compiled on Linux only.
+`docs/03-platforms.md` holds the durability contract per OS; this table names the
+standard-library call behind each operation.
 
 | Operation | Linux and macOS | Windows |
 | :- | :- | :- |
@@ -97,7 +103,19 @@ the durability contract per OS; this table names the standard-library call behin
 | `lock_exclusive` | `File::try_lock` on `LOCK` | `File::try_lock` on `LOCK` |
 
 - **Linux (M1.2):** `sync_data` is `fdatasync(2)` and a directory's `sync_all` is `fsync(2)` on
-  the directory, the behavior the probe on December 2, 2026 exercised.
+  the directory, the behavior the probe on December 2, 2026 exercised. The code settles three
+  details the table leaves open:
+  - `read_exact_at` checks the range first. `pread(2)` refuses a range that ends past `i64::MAX`,
+    the largest file offset, with `EINVAL`, which the standard library reports as `InvalidInput`.
+    No file reaches that far, so `OsVfs` fails such a read with `UnexpectedEof` without calling
+    the OS, as `MemVfs` does.
+  - `rename_durable` syncs the target's directory and, when the source is in another directory,
+    the source's too. A relative path with one component, such as `CURRENT`, is in `.`, the
+    working directory.
+  - `lock_exclusive` opens the file for writing, creating it if needed but never truncating it,
+    and calls `File::try_lock`, which is `flock(2)` with `LOCK_EX | LOCK_NB`. An `flock` lock
+    belongs to the open file, so it also excludes a second handle in the same process, and the
+    OS releases it when the process exits, however it exits.
 - **macOS (M1.3):** plain `fsync(2)` on macOS doesn't flush the drive's cache, so durability needs
   `fcntl(F_FULLFSYNC)`. The plan relies on the standard library's `sync_all` and `sync_data`
   issuing `F_FULLFSYNC` on Apple targets. M1.3 verifies this in the pinned toolchain's standard
@@ -153,14 +171,18 @@ pub enum Tear { DropAll, KeepAlignedPrefix { align: u32 } }
 
 ## OS-seeded randomness
 
-M1.2 builds this on Linux and macOS, and M1.4 on Windows.
+M1.2 built this on Linux, in the module `entropy`, as this section describes; M1.3 brings it to
+macOS, and M1.4 to Windows. Until then, the module is compiled on Linux only.
 
 ```rust
 pub struct OsEntropy { /* per-OS source */ }
 impl softshell_core::id::Entropy for OsEntropy { /* fill(&mut self, buf) */ }
 ```
 
-- **Linux and macOS:** read bytes from `/dev/urandom` with `std::fs::File`.
+- **Linux and macOS:** each `fill` opens `/dev/urandom` with `std::fs::File` and reads exactly the
+  bytes it asks for, so an `OsEntropy` holds no open file. An empty request reads nothing. If the
+  file can't be opened or ends early, `fill` returns an `EntropyError` whose source names the file
+  and keeps the OS's error.
 - **Windows:** no device file exists, and the standard library has no stable public API for OS
   randomness. `OsEntropy` draws on `std::collections::hash_map::RandomState`, whose SipHash keys
   the standard library seeds from the OS, and hashes a counter and the time with them.
@@ -192,7 +214,7 @@ impl softshell_core::id::Entropy for OsEntropy { /* fill(&mut self, buf) */ }
 | 2 | `fault::tests::crash_drops_exactly_the_unsynced_writes`, `crash_keeps_an_aligned_torn_prefix` | M1.5 |
 | 3 | `fault::tests::directory_operations_follow_the_profile` | M1.5 |
 | 4 | `fault::tests::scheduled_failures_fire_on_the_nth_call` | M1.5 |
-| 5 | `crates/platform/tests/lock_across_processes.rs`, which starts a child process with `std::process::Command` | M1.2–M1.4 |
+| 5 | `crates/platform/tests/lock_across_processes.rs`, which starts its own test binary again as the child process with `std::process::Command` | M1.2–M1.4 |
 | 6 | `entropy::tests::two_draws_differ`, a quick check rather than a randomness test | M1.2, M1.4 |
 | 7 | `cargo xtask unsafe`, and the `forbid` lint at compile time | M0.6 |
 
@@ -200,7 +222,9 @@ impl softshell_core::id::Entropy for OsEntropy { /* fill(&mut self, buf) */ }
 - The suite checks only what every supported OS does the same way. `mem::tests` checks the rest of
   `MemVfs`'s behavior, and `mem::tests::random_steps_match_a_model` runs random creates, appends,
   removes, renames, and reads against a map of file names to contents, with
-  `softshell_core::testing::check_sized`.
+  `softshell_core::testing::check_sized`. `crates/platform/tests/os_vfs.rs` checks the rest of
+  `OsVfs`: reads past the largest file offset, a rename between directories, the error when the
+  directory sync after a rename fails, and a lock that leaves the lock file's contents alone.
 - What a test can't observe, such as whether a sync reached the drive's stable storage, M1.3 and
   M1.4 check by reading the standard library's source for the pinned toolchain and by
   power-cutting a virtual machine; each task records how in its notes.

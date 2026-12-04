@@ -418,7 +418,30 @@ durable), and ADR-0018 (our own test tools).
   - Verify: `cargo test -p softshell-platform --offline --locked` (expect every result `ok`);
     `cargo xtask ci` (expect `== ci: all 9 checks passed`)
 
-- [ ] **M1.2 — platform: `OsVfs` on Linux, and OS-seeded randomness**
+- [x] **M1.2 — platform: `OsVfs` on Linux, and OS-seeded randomness**
+  - Note: 2026-12-04: built and verified on Linux x86_64 (ext4) with rustc 1.100.1, in the modules
+    `os` (`OsVfs`) and `entropy` (`OsEntropy`). Both are compiled on Linux only, behind
+    `#[cfg(target_os = "linux")]`, until M1.3 and M1.4 widen them. `softshell-core` is now a
+    normal dependency, for the `Entropy` trait, the edge the matrix allows; `Cargo.lock` didn't
+    change.
+  - Note: 2026-12-04: `pread(2)` refuses a range that ends past `i64::MAX` with `EINVAL`, which
+    the standard library reports as `InvalidInput`; a probe on Linux 7.2 showed it at offsets
+    `i64::MAX` and `u64::MAX`. The trait promises `UnexpectedEof` for any read past the end, as
+    `MemVfs` gives, so `OsVfs::read_exact_at` checks the range before calling the OS.
+    `tests/os_vfs.rs` fails without that check.
+  - Note: 2026-12-04: if the rename in `rename_durable` succeeds and the directory sync after it
+    fails, the error is the sync's, `OpKind::SyncDir` with the directory, because the file
+    already has its new name. The trait docs and the spec say so. `rename_durable` also syncs the
+    source's directory when the file moved between directories.
+  - Note: 2026-12-04: `File::try_lock` is `flock(2)` here, so a second handle in one process is
+    refused too, as the conformance suite expects. `lock_exclusive` creates the lock file without
+    truncating it. `OsEntropy` opens `/dev/urandom` on each `fill` and reads exactly the bytes
+    asked for, with no buffer, so `03-platforms.md` no longer says it reads 32 bytes per refill.
+  - Note: 2026-12-04: `tests/lock_across_processes.rs` runs its own test binary again as the
+    child, with only `child_tries_the_lock` selected and an environment variable naming the lock
+    file; that test returns at once in a normal run. In `tests/os_vfs.rs`, the failed-sync test
+    takes read permission off a directory; a process that ignores permissions, such as root,
+    checks that the rename succeeds instead.
   - Note (from M1.1): 2026-12-04: add `conformance_suite!(os_vfs, os_vfs_setup)` to
     `tests/conformance.rs`, with `os_vfs_setup` making a fresh directory for each case under
     `CARGO_TARGET_TMPDIR`, as `crates/core/tests/log_file.rs` does. The suite expects
@@ -443,6 +466,11 @@ durable), and ADR-0018 (our own test tools).
 
 - [ ] **M1.3 — platform: `OsVfs` on macOS, with full-flush syncs verified**
   - ⏳ needs macOS: the conformance suite and `lock_across_processes` on the macOS CI runner
+  - Note (from M1.2): 2026-12-04: `OsVfs` and `OsEntropy` are compiled on Linux only. To build
+    them on macOS, widen `#[cfg(target_os = "linux")]` on the `os` and `entropy` modules in
+    `crates/platform/src/lib.rs`, and on the `OsVfs` parts of `tests/conformance.rs`,
+    `tests/os_vfs.rs`, and `tests/lock_across_processes.rs`. The tests assume `try_lock` is
+    `flock(2)` and that `pread(2)` refuses a range past `i64::MAX`; check both on macOS.
   - Depends: M1.2, M0.8
   - Decide first: if the pinned standard library doesn't issue `F_FULLFSYNC`, or `sync_all` on a
     directory fails on APFS, how does the engine reach durability on macOS without `unsafe`? Stop
@@ -464,6 +492,10 @@ durable), and ADR-0018 (our own test tools).
     and a power-cut test in a virtual machine
   - Note (from M1.1): 2026-12-04: the conformance case `remove_keeps_open_readers_working` removes
     a file a reader has open, so it passes on Windows only with read, write, and delete sharing.
+  - Note (from M1.2): 2026-12-04: `crates/platform/src/os.rs` uses
+    `std::os::unix::fs::FileExt`; the Windows half needs its own `read_exact_at` over `seek_read`
+    and its own `sync_dir`. `parent_dir` and the check that refuses reads ending past `i64::MAX`
+    don't depend on the OS. Widen the same `cfg` lines that M1.3 widens.
   - Depends: M1.2, M0.8
   - Decide first: if `FlushFileBuffers` on a directory opened with `FILE_FLAG_BACKUP_SEMANTICS`
     fails or doesn't make a rename durable, should `sync_dir` rely on NTFS's journal, or should
@@ -484,6 +516,10 @@ durable), and ADR-0018 (our own test tools).
     restarts
 
 - [ ] **M1.5 — platform: `FaultVfs`**
+  - Note (from M1.2): 2026-12-04: when the rename in `rename_durable` succeeds and the directory
+    sync fails, the trait docs say the error is `OpKind::SyncDir` with the directory, not
+    `RenameDurable`. A `fail_at(OpKind::SyncDir, …)` that fires inside `rename_durable` should
+    report it that way.
   - Depends: M1.1
   - Do:
     - Build `FaultVfs`, `DirProfile`, and `Tear` behind the `fault-injection` feature, as

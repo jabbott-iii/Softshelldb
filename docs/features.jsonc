@@ -70,9 +70,9 @@
     {
       "name": "Durable files on three OSes",
       "area": "Storage",
-      "summary": "One file interface, built on the standard library alone, has an in-memory implementation and a conformance suite that every implementation must pass. Its implementation over the real filesystem will make sync, rename, and lock mean the same thing on Linux, macOS, and Windows, verified on each OS.",
+      "summary": "One file interface, built on the standard library alone, has an in-memory implementation and one over the real filesystem on Linux, and both pass the same conformance suite. On Linux, appends, syncs, and renames follow a written durability contract, a second process can't take a database's lock, and IDs draw their random part from the OS. M1.3 and M1.4 will bring the real filesystem and OS randomness to macOS and Windows, verified on each OS.",
       "tasks": ["M1.1", "M1.2", "M1.3", "M1.4"],
-      "ticked": ["M1.1"]
+      "ticked": ["M1.1", "M1.2"]
     },
     {
       "name": "Crash testing",

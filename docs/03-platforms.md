@@ -61,9 +61,13 @@ writes until the database is reopened (ADR-0011).
 - `sync_dir` opens the directory with `File::open` and calls `File::sync_all`, which is `fsync(2)`
   on the directory.
 - `rename_durable` calls `std::fs::rename`, which is `rename(2)` and atomic, then `sync_dir` on
-  the parent.
-- `lock_exclusive` calls `File::try_lock`, stable since Rust 1.89.
-- `read_at` calls `std::os::unix::fs::FileExt::read_exact_at`, which is `pread(2)`.
+  the parent, and on the source's parent too when the file moved between directories.
+- `lock_exclusive` calls `File::try_lock`, stable since Rust 1.89, which is `flock(2)`. The lock
+  belongs to the open file, so a second handle in the same process can't take it either, and
+  the OS releases it when the process exits, even when it is killed.
+- `read_at` calls `std::os::unix::fs::FileExt::read_exact_at`, which is `pread(2)`. `pread(2)`
+  refuses with `EINVAL` a range that ends past `i64::MAX`, the largest file offset, so `OsVfs`
+  answers such a read itself with `UnexpectedEof`, the error for any read past the end.
 - A probe on 2026-12-02 ran `try_lock`, `write_at`, `read_exact_at`, `sync_data`, and a
   directory `sync_all` under `#![forbid(unsafe_code)]` on Linux 7.2 with Rust 1.99.
 
@@ -99,7 +103,7 @@ writes until the database is reopened (ADR-0011).
 
 | OS | Source | Task |
 | :- | :- | :- |
-| Linux and macOS | Read 32 bytes from `/dev/urandom` with `std::fs` for each refill | M1.2 |
+| Linux and macOS | Open `/dev/urandom` with `std::fs` and read the bytes each request asks for | M1.2 (Linux), M1.3 (macOS) |
 | Windows | Hash a counter with a fresh `std::collections::hash_map::RandomState`, whose keys the standard library draws from the OS | M1.4 |
 
 Randomness is used only for the random part of IDs and for the database identity, never for a
