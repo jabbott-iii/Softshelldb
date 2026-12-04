@@ -34,6 +34,8 @@ use std::sync::{Arc, Barrier};
 use std::thread;
 
 use softshell_platform::error::{VfsError, VfsErrorKind};
+#[cfg(feature = "fault-injection")]
+use softshell_platform::fault::{DirProfile, FaultVfs};
 use softshell_platform::mem::MemVfs;
 #[cfg(target_os = "linux")]
 use softshell_platform::os::OsVfs;
@@ -107,6 +109,28 @@ fn os_vfs_setup(case: &str) -> (OsVfs, PathBuf) {
     }
     std::fs::create_dir_all(&root).expect("create the test directory");
     (OsVfs::new(), root)
+}
+
+// `FaultVfs` without crashes passes every case over whichever `Vfs` it
+// wraps. Its profile changes only what a crash keeps, so each run uses one.
+#[cfg(feature = "fault-injection")]
+conformance_suite!(fault_over_mem_vfs, fault_over_mem_vfs_setup);
+
+#[cfg(feature = "fault-injection")]
+fn fault_over_mem_vfs_setup(case: &str) -> (FaultVfs, PathBuf) {
+    let (inner, root) = mem_vfs_setup(case);
+    (FaultVfs::new(inner, DirProfile::Unix), root)
+}
+
+#[cfg(all(feature = "fault-injection", target_os = "linux"))]
+conformance_suite!(fault_over_os_vfs, fault_over_os_vfs_setup);
+
+/// The real filesystem under `target/tmp/conformance/fault/<case>`, so the
+/// directories don't collide with those of the `os_vfs` run.
+#[cfg(all(feature = "fault-injection", target_os = "linux"))]
+fn fault_over_os_vfs_setup(case: &str) -> (FaultVfs, PathBuf) {
+    let (inner, root) = os_vfs_setup(&format!("fault/{case}"));
+    (FaultVfs::new(inner, DirProfile::Ntfs), root)
 }
 
 const NOT_FOUND: VfsErrorKind = VfsErrorKind::Io(io::ErrorKind::NotFound);

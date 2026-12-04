@@ -471,6 +471,9 @@ durable), and ADR-0018 (our own test tools).
     `crates/platform/src/lib.rs`, and on the `OsVfs` parts of `tests/conformance.rs`,
     `tests/os_vfs.rs`, and `tests/lock_across_processes.rs`. The tests assume `try_lock` is
     `flock(2)` and that `pread(2)` refuses a range past `i64::MAX`; check both on macOS.
+  - Note (from M1.5): 2026-12-04: two more `cfg` lines name Linux for `OsVfs`'s sake:
+    `parent_dir` in `crates/platform/src/vfs.rs`, and the `fault_over_os_vfs` run in
+    `tests/conformance.rs`. Widen them with the others.
   - Depends: M1.2, M0.8
   - Decide first: if the pinned standard library doesn't issue `F_FULLFSYNC`, or `sync_all` on a
     directory fails on APFS, how does the engine reach durability on macOS without `unsafe`? Stop
@@ -515,7 +518,31 @@ durable), and ADR-0018 (our own test tools).
     power-cut test: the renamed `CURRENT` names the new manifest after the virtual machine
     restarts
 
-- [ ] **M1.5 — platform: `FaultVfs`**
+- [x] **M1.5 — platform: `FaultVfs`**
+  - Note: 2026-12-04: built and verified on Linux x86_64 with rustc 1.100.1, in the module
+    `fault`, compiled under `#[cfg(any(test, feature = "fault-injection"))]`. The feature turns
+    on nothing else, and docs.rs builds with it. `parent_dir` moved from `os` to `vfs`, so
+    `FaultVfs` names the same directory in a failed rename's sync error as `OsVfs` does.
+  - Note: 2026-12-04: the code settles what the spec's sketch left open, and the spec now says
+    so. `crash` returns `Result<(), VfsError>`, because it rewrites the wrapped `Vfs`, which can
+    fail on a real disk. `fail_at`'s `nth` counts from 1, from the call. A failed operation never
+    reaches the wrapped `Vfs`. A crash makes older handles fail with `Other` and releases their
+    locks. Directories are durable at once, and files already in the wrapped `Vfs` are durable as
+    they are. A torn crash keeps every unsynced write but the last, and cuts the last at the
+    largest multiple of `align` not past its end; `Tear::SECTOR` is 512.
+  - Note: 2026-12-04: `FaultVfs` doesn't model an OS that discards what a failed sync was
+    writing: a retried sync that succeeds makes the bytes durable. ADR-0011 (a failed sync halts
+    writes) is what keeps the engine from retrying.
+  - Note: 2026-12-04: `cargo xtask ci` builds without features, so it runs `fault::tests` but
+    not the conformance suite over `FaultVfs` (`fault_over_mem_vfs`, and `fault_over_os_vfs` on
+    Linux). Those need `--features fault-injection` until a crate turns the feature on through a
+    dev-dependency, which M3.7 checks. `softshelldb` has no dependencies yet, so the `cargo tree`
+    check passes trivially today; `cargo tree -i softshell-platform -e features --features
+    fault-injection` printing the feature shows the check would see it.
+  - Note: 2026-12-04: 19 tests in `fault::tests` and 40 conformance cases over `FaultVfs` pass.
+    The project has no mutation tool, because `cargo mutants` is third party, so 12 small bugs
+    were put in by hand, such as tearing at the first unsynced write or keeping handles valid
+    after a crash, and each one failed a test.
   - Note (from M1.2): 2026-12-04: when the rename in `rename_durable` succeeds and the directory
     sync fails, the trait docs say the error is `OpKind::SyncDir` with the directory, not
     `RenameDurable`. A `fail_at(OpKind::SyncDir, …)` that fires inside `rename_durable` should
@@ -655,6 +682,11 @@ durable), ADR-0016 (checksums and versioned formats), and ADR-0018 (our own test
   - Verify: `cargo test -p softshell-storage --offline --locked` (expect every result `ok`)
 
 - [ ] **M3.3 — storage: the write path, group commit, and snapshots**
+  - Note (from M1.5): 2026-12-04: `visibility_after_sync` needs a `FaultVfs` that holds a sync
+    open, and M1.5 built none: it has `crash`, `fail_at`, and `op_count`. `FaultVfs` holds its
+    state lock for the whole of every operation but `read_exact_at`. A held sync must release
+    that lock while it waits, or every other writer blocks behind it, which M5.3's
+    `pipelining_order` can't allow.
   - Depends: M3.1, M3.2
   - Decide first: should `SyncPolicy::Interval` have a default interval, or must every caller
     pass one?
@@ -715,6 +747,12 @@ durable), ADR-0016 (checksums and versioned formats), and ADR-0018 (our own test
   - Verify: `cargo test -p softshell-storage --offline --locked` (expect every result `ok`)
 
 - [ ] **M3.7 — storage: crash-point, model, and corruption tests**
+  - Note (from M1.5): 2026-12-04: to crash at a sync point, schedule
+    `fail_at(OpKind::SyncData, n, …)` or `fail_at(OpKind::SyncDir, n, …)`, run the workload until
+    the engine halts, then `crash`: the `n`th sync then made nothing durable. A first run's
+    `op_count` gives how many operations a workload makes. Turn the `fault-injection` feature on
+    in `softshell-storage`'s `[dev-dependencies]`, then check that `cargo xtask ci` runs the
+    `fault_over_mem_vfs` conformance cases, which it doesn't while no crate turns the feature on.
   - Depends: M3.6
   - Do:
     - Add `crash_points` (in `crates/storage/tests/crash_points.rs`), `corruption`, and

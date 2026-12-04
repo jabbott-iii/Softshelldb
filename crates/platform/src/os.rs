@@ -31,7 +31,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::error::VfsError;
-use crate::vfs::{FileLock, OpKind, RandomAccessFile, Vfs, WritableFile};
+use crate::vfs::{FileLock, OpKind, RandomAccessFile, Vfs, WritableFile, parent_dir};
 
 /// A [`Vfs`] over the real filesystem.
 ///
@@ -94,17 +94,6 @@ impl OsVfs {
 impl fmt::Debug for OsVfs {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("OsVfs").finish_non_exhaustive()
-    }
-}
-
-/// The directory that holds `path`, for syncing it. A relative path with
-/// one component, such as `CURRENT`, is in the working directory, `.`. A
-/// path with no parent, such as `/`, is returned as it is.
-fn parent_dir(path: &Path) -> &Path {
-    match path.parent() {
-        Some(parent) if parent.as_os_str().is_empty() => Path::new("."),
-        Some(parent) => parent,
-        None => path,
     }
 }
 
@@ -292,26 +281,6 @@ impl RandomAccessFile for OsRandomAccessFile {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn the_parent_of_a_bare_name_is_the_working_directory() {
-        assert_eq!(parent_dir(Path::new("CURRENT")), Path::new("."));
-    }
-
-    #[test]
-    fn the_parent_of_a_nested_path_is_its_directory() {
-        assert_eq!(parent_dir(Path::new("db/CURRENT")), Path::new("db"));
-        assert_eq!(
-            parent_dir(Path::new("/var/db/CURRENT")),
-            Path::new("/var/db")
-        );
-        assert_eq!(parent_dir(Path::new("/CURRENT")), Path::new("/"));
-    }
-
-    #[test]
-    fn a_root_is_its_own_parent() {
-        assert_eq!(parent_dir(Path::new("/")), Path::new("/"));
-    }
 
     #[test]
     fn the_largest_offset_is_i64_max() {

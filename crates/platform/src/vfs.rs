@@ -252,6 +252,20 @@ impl fmt::Debug for FileLock {
     }
 }
 
+/// The directory that holds `path`, which [`Vfs::rename_durable`] syncs. A
+/// relative path with one component, such as `CURRENT`, is in the working
+/// directory, `.`. A path with no parent, such as `/`, is returned as it is.
+///
+/// Only `OsVfs` and `FaultVfs` use it, so it is compiled where they are.
+#[cfg(any(target_os = "linux", test, feature = "fault-injection"))]
+pub(crate) fn parent_dir(path: &Path) -> &Path {
+    match path.parent() {
+        Some(parent) if parent.as_os_str().is_empty() => Path::new("."),
+        Some(parent) => parent,
+        None => path,
+    }
+}
+
 /// One operation of [`Vfs`], [`WritableFile`], or [`RandomAccessFile`]: the
 /// one a [`VfsError`] says failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -308,6 +322,26 @@ mod tests {
         assert!(!dropped.load(Ordering::SeqCst));
         drop(lock);
         assert!(dropped.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn the_parent_of_a_bare_name_is_the_working_directory() {
+        assert_eq!(parent_dir(Path::new("CURRENT")), Path::new("."));
+    }
+
+    #[test]
+    fn the_parent_of_a_nested_path_is_its_directory() {
+        assert_eq!(parent_dir(Path::new("db/CURRENT")), Path::new("db"));
+        assert_eq!(
+            parent_dir(Path::new("/var/db/CURRENT")),
+            Path::new("/var/db")
+        );
+        assert_eq!(parent_dir(Path::new("/CURRENT")), Path::new("/"));
+    }
+
+    #[test]
+    fn a_root_is_its_own_parent() {
+        assert_eq!(parent_dir(Path::new("/")), Path::new("/"));
     }
 
     #[test]

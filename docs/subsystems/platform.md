@@ -132,7 +132,7 @@ standard-library call behind each operation.
 
 ## `MemVfs` and `FaultVfs`
 
-M1.1 built `MemVfs`, in the module `mem`, and M1.5 builds `FaultVfs`.
+M1.1 built `MemVfs`, in the module `mem`, and M1.5 built `FaultVfs`, in the module `fault`.
 
 - `MemVfs` keeps files in memory with the same semantics as `OsVfs` and no durability model:
   everything is durable at once. `TxnDb::open_in_memory()` and `Database::open_in_memory()` use
@@ -142,32 +142,65 @@ M1.1 built `MemVfs`, in the module `mem`, and M1.5 builds `FaultVfs`.
   component (`InvalidInput`), renames files but not directories (`Unsupported`), gives the error
   Linux gives where the OSes disagree (`IsADirectory`, `NotADirectory`), and refuses a directory
   where a file is needed, or a file where a directory is needed, even where the OS would allow it.
-- `FaultVfs` wraps another `Vfs` and keeps, for each file, a durable image and the writes made
-  since the last sync. It is compiled for tests, and outside them only with the
-  `fault-injection` feature, for `cargo xtask crash` and the fuzz targets.
+- `FaultVfs` wraps another `Vfs`. Every operation goes to the wrapped one, which holds the files
+  as a running process sees them, and `FaultVfs` keeps beside it a copy of each file, how many of
+  its bytes are synced, and which names are durable. It is compiled for tests, and outside them
+  only with the `fault-injection` feature, for `cargo xtask crash`, the fuzz targets, and other
+  crates' tests. docs.rs builds with the feature, so the API reference shows it.
+
+Built in M1.5 as sketched here, except that `crash` returns a `Result`: it rewrites the wrapped
+`Vfs`, which can fail on a real disk.
 
 ```rust
-pub struct FaultVfs { /* inner Vfs, durable images, pending writes, a schedule */ }
+pub struct FaultVfs { /* the wrapped Vfs, a copy of each file, durable names, a schedule */ }
 
 impl FaultVfs {
     pub fn new(inner: impl Vfs, profile: DirProfile) -> Self;
-    pub fn crash(&self, tear: Tear);                       // drop or tear unsynced writes
+    pub fn crash(&self, tear: Tear) -> Result<(), VfsError>; // drop or tear unsynced writes
     pub fn fail_at(&self, op: OpKind, nth: u64, kind: io::ErrorKind);
-    pub fn op_count(&self) -> u64;                         // operations so far, for crash points
+    pub fn op_count(&self) -> u64;                           // operations so far, for crash points
 }
 
 pub enum DirProfile { Unix, Ntfs }
 pub enum Tear { DropAll, KeepAlignedPrefix { align: u32 } }
+impl Tear { pub const SECTOR: u32 = 512; }
 ```
 
-- `crash` throws away every write that wasn't synced. With `Tear::KeepAlignedPrefix`, the last
-  unsynced write of each file keeps a prefix aligned to `align` bytes (512 by default), the way a
-  torn sector write looks.
+- `crash` throws away every write that wasn't synced, then rewrites the wrapped `Vfs` to what
+  survives. With `Tear::KeepAlignedPrefix`, the way a torn sector write looks, every unsynced
+  write but the last is kept whole, and the last ends at the largest multiple of `align`, counted
+  from the start of the file, that isn't past its end. If that multiple is before the write
+  starts, the last write is dropped whole. `Tear::SECTOR`, 512 bytes, is the usual `align`.
 - The `Unix` profile keeps a create, rename, or remove pending until `sync_dir`. The `Ntfs`
   profile makes them durable at once, matching NTFS's metadata journal. Crash tests run both.
 - `fail_at` makes the `nth` call of one kind of operation fail with the given error, so tests
   can check ADR-0011's rule that a failed sync halts writes.
 - `op_count` lets `cargo xtask crash --exhaustive` crash once at each operation in turn.
+
+The code settles what the sketch leaves open:
+
+- A crash ends the simulated process: every handle opened before it fails from then on with
+  `Other`, and every lock taken before it is released, as the OS releases a dead process's locks.
+  What survives counts as synced, so a second crash keeps it.
+- If a rename between two directories is durable in only one of them, because a sync failed, the
+  file survives a `Unix` crash under both names, as two files.
+- `nth` counts from 1, the next call of that kind after `fail_at`, and each failure fires once.
+  A failed operation never reaches the wrapped `Vfs` and changes nothing: a failed sync makes
+  nothing durable. A later sync that succeeds still makes those bytes durable, so `FaultVfs`
+  doesn't model an OS that discards what a failed sync was writing; ADR-0011's halt is what keeps
+  the engine from relying on a retry.
+- `rename_durable` is one `RenameDurable` operation, then one `SyncDir` operation for each
+  directory it syncs: the target's, then the source's if that is another one, as `OsVfs` syncs
+  them. A failure scheduled for one of those syncs leaves the file renamed but not durably, and
+  names the directory, as `OsVfs`'s error does.
+- `op_count` counts every operation, including the failed ones, and each `SyncDir` inside a
+  rename. A crash's rewrite counts none.
+- A directory is durable as soon as it is created, because the durability contract in
+  `docs/03-platforms.md` covers files. A file already in the wrapped `Vfs` when `FaultVfs` first
+  touches it is durable, with its contents then.
+- `FaultVfs` holds one lock from the start of each operation to its end, so operations and
+  crashes happen one at a time. Only `read_exact_at` releases it before reading, so many threads
+  still read at once.
 
 ## OS-seeded randomness
 
@@ -210,7 +243,7 @@ impl softshell_core::id::Entropy for OsEntropy { /* fill(&mut self, buf) */ }
 
 | Invariant | Test | Task |
 | :- | :- | :- |
-| 1 | `crates/platform/tests/conformance.rs`, run over `MemVfs` (M1.1), `OsVfs` in a temporary directory under `target/` (M1.2–M1.4), and `FaultVfs` without crashes (M1.5). `conformance_suite!(module, setup)` runs every case over one implementation, as one test each | M1.1–M1.5 |
+| 1 | `crates/platform/tests/conformance.rs`, run over `MemVfs` (M1.1), `OsVfs` in a temporary directory under `target/` (M1.2–M1.4), and `FaultVfs` without crashes, over `MemVfs` and, on Linux, over `OsVfs`, with the `fault-injection` feature (M1.5). `conformance_suite!(module, setup)` runs every case over one implementation, as one test each | M1.1–M1.5 |
 | 2 | `fault::tests::crash_drops_exactly_the_unsynced_writes`, `crash_keeps_an_aligned_torn_prefix` | M1.5 |
 | 3 | `fault::tests::directory_operations_follow_the_profile` | M1.5 |
 | 4 | `fault::tests::scheduled_failures_fire_on_the_nth_call` | M1.5 |
@@ -225,6 +258,11 @@ impl softshell_core::id::Entropy for OsEntropy { /* fill(&mut self, buf) */ }
   `softshell_core::testing::check_sized`. `crates/platform/tests/os_vfs.rs` checks the rest of
   `OsVfs`: reads past the largest file offset, a rename between directories, the error when the
   directory sync after a rename fails, and a lock that leaves the lock file's contents alone.
+- `fault::tests` checks the rest of `FaultVfs`: a failure of each kind of operation, stale
+  handles and released locks after a crash, files that were in the wrapped `Vfs` first, a rename
+  durable in only one directory, and `op_count`. `fault::tests::random_steps_match_a_model` runs
+  random creates, appends, syncs, removes, renames, and crashes, under both profiles and with both
+  kinds of `Tear`, against a model of what each name and file should hold after each step.
 - What a test can't observe, such as whether a sync reached the drive's stable storage, M1.3 and
   M1.4 check by reading the standard library's source for the pinned toolchain and by
   power-cutting a virtual machine; each task records how in its notes.

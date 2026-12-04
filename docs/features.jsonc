@@ -77,9 +77,9 @@
     {
       "name": "Crash testing",
       "area": "Quality",
-      "summary": "A fault-injecting filesystem will simulate a crash at every sync point, and real child processes will be killed at random moments, to show that no acknowledged commit is ever lost.",
+      "summary": "A fault-injecting filesystem wraps any other one, keeps what each sync made durable, and simulates a power loss by keeping only that, optionally with a torn last write. It also makes any chosen file operation fail. M3.7 will use it to crash the storage engine at every sync point, and M3.8 will kill real child processes at random moments, to show that no acknowledged commit is ever lost.",
       "tasks": ["M1.5", "M3.7", "M3.8"],
-      "ticked": []
+      "ticked": ["M1.5"]
     },
     {
       "name": "Write-ahead log and memtable",

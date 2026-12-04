@@ -30,12 +30,14 @@ parsers for a set time, through `cargo xtask fuzz-smoke`. The platform
 crate, `softshell-platform`, has the `Vfs` trait, the one file interface
 the storage engine will use, with an in-memory implementation, an
 implementation over the real filesystem on Linux, and a conformance suite
-that both pass. On Linux it also reads OS randomness for IDs. The other
+that both pass. On Linux it also reads OS randomness for IDs. For crash
+tests, it has `FaultVfs`, which simulates a power loss by keeping only
+what was synced, and makes chosen file operations fail. The other
 crates are still stubs. M0.8, the CI workflow on four runners, waits on
 its first run from a pull request, and M0.9, which publishes the crate
 names on crates.io, waits on the maintainer. M1.3 and M1.4, the real
-filesystem on macOS and Windows, wait on M0.8. The next task is M1.5,
-`FaultVfs`, which simulates crashes and I/O errors.
+filesystem on macOS and Windows, wait on M0.8. The next task is M2.1,
+the SDOC binary document format.
 The design, the decisions behind it, and the task-by-task plan are in
 [`docs/`](docs):
 

@@ -17,10 +17,10 @@
 //! `softshell-platform` is the only softshellDB crate that touches files and the operating system.
 //! It defines the [`Vfs`](vfs::Vfs) trait (a virtual filesystem: the file operations the storage
 //! engine needs, and no others), so the engine has one meaning per operation on every OS. It has
-//! the trait; [`MemVfs`](mem::MemVfs), which keeps files in memory; and, on Linux, `os::OsVfs`
-//! over the real filesystem and `entropy::OsEntropy`, OS-seeded randomness for IDs. Roadmap tasks
-//! M1.3 and M1.4 bring `OsVfs` and `OsEntropy` to macOS and Windows, and M1.5 adds `FaultVfs`,
-//! which simulates crashes and I/O errors.
+//! the trait; [`MemVfs`](mem::MemVfs), which keeps files in memory; `fault::FaultVfs`, which
+//! simulates crashes and I/O errors for tests; and, on Linux, `os::OsVfs` over the real
+//! filesystem and `entropy::OsEntropy`, OS-seeded randomness for IDs. Roadmap tasks M1.3 and M1.4
+//! bring `OsVfs` and `OsEntropy` to macOS and Windows.
 //!
 //! It depends only on the standard library and `softshell-core`, and contains no `unsafe` code.
 //! Applications aren't meant to use it directly: the `softshelldb` crate will build on it and
@@ -43,9 +43,13 @@
 //!   standard-library calls, with the durability `docs/03-platforms.md` specifies.
 //! - Randomness, on Linux only: `entropy::OsEntropy`, which reads `/dev/urandom` and implements
 //!   `softshell_core::id::Entropy` for the random part of IDs. It is never for secrets.
+//! - For crash tests, with the `fault-injection` feature only: `fault::FaultVfs`, which wraps
+//!   another `Vfs`, keeps what each sync made durable, and on a simulated crash rewrites the
+//!   files to what a power loss would leave. It also makes chosen calls fail. `DirProfile` and
+//!   `Tear` choose what a crash keeps. No release build turns the feature on.
 //!
-//! The last two aren't linked, because they aren't compiled on macOS or Windows yet, where a
-//! link to them would break the docs build.
+//! The last three aren't linked, because they aren't compiled on every OS, or without the
+//! feature, and a link to them would break the docs build there.
 //!
 //! # Example
 //!
@@ -95,10 +99,14 @@
 //! - A [`vfs::FileLock`] is held until it is dropped, and it also excludes other handles in the
 //!   same process.
 //! - [`mem::MemVfs`] refuses a path with a `..` component, and it renames files only.
+//! - `fault::FaultVfs` is a test tool: it keeps a copy of every file in memory, and it runs one
+//!   operation at a time, except reads.
 
 #[cfg(target_os = "linux")]
 pub mod entropy;
 pub mod error;
+#[cfg(any(test, feature = "fault-injection"))]
+pub mod fault;
 pub mod mem;
 #[cfg(target_os = "linux")]
 pub mod os;

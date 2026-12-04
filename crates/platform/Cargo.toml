@@ -15,3 +15,15 @@ workspace = true
 
 [dependencies]
 softshell-core.workspace = true
+
+[features]
+# `FaultVfs` outside this crate's own tests, for `cargo xtask crash`, the
+# fuzz targets, and other crates' tests. A crate turns it on only through a
+# dev-dependency, so no release build includes it ("Feature flags" in
+# docs/01-architecture.md).
+fault-injection = []
+
+# docs.rs builds without features by default, which would leave `FaultVfs`
+# out of the API reference.
+[package.metadata.docs.rs]
+features = ["fault-injection"]
