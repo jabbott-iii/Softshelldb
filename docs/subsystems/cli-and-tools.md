@@ -285,6 +285,10 @@ M0.8 builds `.github/workflows/ci.yml`, run on every pull request and every push
 - Each job checks out the code with `actions/checkout` and `persist-credentials: false`, lets
   rustup install the pinned toolchain from `rust-toolchain.toml`, and runs the same commands as a
   contributor runs locally.
+- Fuzz smoke is a job of its own on the Linux x86_64 runner, so it runs, and reports a finding,
+  even when `cargo xtask ci` fails. Its seed comes from the clock, and the log names it, so
+  `cargo xtask fuzz-smoke --target <t> --seed <s>` replays a finding.
+- One job's failure doesn't cancel the others, so a run reports every target that fails.
 - Every action comes from the `actions` organization, pinned by full commit SHA with its release
   tag in a comment, as in `.github/workflows/codeql.yml`. Dependabot proposes updates to the pins.
 - The workflow sets `permissions: contents: read` and uses no secret, so a pull request from a

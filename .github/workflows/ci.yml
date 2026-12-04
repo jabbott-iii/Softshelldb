@@ -1,0 +1,110 @@
+# Copyright 2026 Joseph Anthony Abbott III
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Runs the checks on every pull request and every push to main: `cargo
+# xtask ci` on each target in docs/03-platforms.md, and the fuzz smoke run
+# on Linux x86_64. It is specified under "CI" in docs/04-quality.md and
+# docs/subsystems/cli-and-tools.md.
+#
+# Rules for this file:
+# - Pin every action by its full commit SHA, with the tag in a comment.
+# - Use no action other than actions/checkout.
+# - Install the toolchain with rustup, not with an action.
+# - Run the same commands a contributor runs ("Checks" in CONTRIBUTING.md).
+# - Read no secret, and give the token read access only, so a pull request
+#   from a fork gains nothing by changing this file.
+
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: ["main"]
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  # `cargo xtask ci` on each target. Each runner label names an image
+  # version, not `-latest`, so a new image comes as a change to this file:
+  # - Linux x86_64: `ubuntu-24.04`, as in release.yml.
+  # - Linux aarch64: `ubuntu-24.04-arm`.
+  # - macOS aarch64: `macos-15`, the oldest Apple Silicon image GitHub
+  #   hosts, so the closest to the macOS 13 minimum.
+  # - Windows x86_64: `windows-2025`, with the MSVC build tools. Its Git
+  #   checks files out with `\r\n` line endings (`core.autocrlf`), so this
+  #   job also checks that every check reads a Windows checkout.
+  ci:
+    name: cargo xtask ci (${{ matrix.target }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      # A failure on one target doesn't cancel the others, so one run
+      # reports every target that fails.
+      fail-fast: false
+      matrix:
+        include:
+          - target: Linux x86_64
+            runner: ubuntu-24.04
+          - target: Linux aarch64
+            runner: ubuntu-24.04-arm
+          - target: macOS aarch64
+            runner: macos-15
+          - target: Windows x86_64
+            runner: windows-2025
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # With no toolchain named, rustup installs the one that
+      # rust-toolchain.toml pins, with the components listed there.
+      - name: Install the pinned toolchain
+        run: rustup toolchain install --profile minimal --no-self-update
+
+      - name: Show the toolchain
+        run: cargo --version --verbose
+
+      - name: Run the checks
+        run: cargo xtask ci
+
+  # Every fuzz target for 30 seconds after its seeds. It is a job of its
+  # own, so it runs, and reports a finding, even when `cargo xtask ci`
+  # fails. The seed comes from the clock, and the first line of each
+  # target's output names it: `cargo xtask fuzz-smoke --target <t> --seed
+  # <s>` replays the run. M3.8 adds the process-kill crash runs, `cargo
+  # xtask crash --minutes 5`, on this runner.
+  fuzz:
+    name: cargo xtask fuzz-smoke (Linux x86_64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install the pinned toolchain
+        run: rustup toolchain install --profile minimal --no-self-update
+
+      - name: Show the toolchain
+        run: cargo --version --verbose
+
+      - name: Run the fuzz targets
+        run: cargo xtask fuzz-smoke --secs 30

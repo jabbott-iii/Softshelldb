@@ -331,6 +331,22 @@ crates.io).
     little over a minute after the build. On a finding it exits with 1 and leaves the input in
     `fuzz/crashes/<target>/`, which the workflow could upload as an artifact. Its tests have run
     only on Linux; the paths it prints are built with `/` on every OS.
+  - Note: 2026-12-04: `.github/workflows/ci.yml` is written, and checked on Linux x86_64 only.
+    Its runner labels are `ubuntu-24.04`, `ubuntu-24.04-arm`, `macos-15`, and `windows-2025`,
+    each an image version rather than `-latest`. `macos-15` is the oldest Apple Silicon image
+    GitHub hosts. The four images ship rustup 1.29.3, which installs the toolchain that
+    `rust-toolchain.toml` pins. Both `uses:` lines pin `actions/checkout` v7.0.1, its latest
+    release, by full SHA, as `codeql.yml` and `release.yml` do.
+  - Note: 2026-12-04: fuzz smoke is a job of its own on `ubuntu-24.04`, so it runs, and reports a
+    finding, even when `cargo xtask ci` fails. It uploads no artifact: the log names each target's
+    seed, and `--target <t> --seed <s>` replays the run.
+  - Note: 2026-12-04: Git on the Windows runner checks files out with `\r\n` line endings
+    (`core.autocrlf`). A Linux clone with `core.autocrlf=true` set for every Git command, so the
+    fixture repositories of `xtask`'s tests converted too, passed `cargo xtask ci` with all 9
+    checks. So line endings alone don't break a check; the Windows job is still the first run on
+    Windows itself.
+  - ⏳ needs a pull request on GitHub: its CI run passes the four `cargo xtask ci` jobs and the
+    fuzz job (`gh run list --workflow ci.yml --limit 1`, expect `completed` and `success`)
   - Depends: M0.7
   - Do:
     - Add `.github/workflows/ci.yml` as "CI" in [`04-quality.md`](04-quality.md) and
