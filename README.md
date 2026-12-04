@@ -13,33 +13,35 @@ Rust's standard library.
 
 ## Status
 
-**Milestone M0, foundation and guardrails.** The design and the plan were
-written again on December 2, 2026, after the earlier code was removed.
-Roadmap tasks M0.1 through M0.7, M1.1, M1.2, M1.5, and M2.1 are ticked: the workspace's 13
-crates build, pinned to Rust 1.100.1, with no third-party crates and no
-`unsafe` code. The foundation crate, `softshell-core`, has every module its spec
-plans: checked byte readers, varints, errors, limits, CRC-32C checksums,
-hashes, a seeded random number generator, time-ordered IDs, time,
-logging, metrics, a command-line parser, and a property-test harness. The
-codec crate, `softshell-codec`, has the value model, the JSON and
-JSONC parsers and writers, and SDOC, the binary format stored documents
-use, with fixtures that its tests read on every run. `cargo xtask ci` runs the nine guardrail
-checks: formatting, Clippy, the docs, the tests, dependencies, crate
-layering, license headers, `unsafe` code, and the feature list. The
-fuzzer, `softshell-fuzz`, feeds mutated input to the JSON and JSONC
-parsers and the SDOC decoder for a set time, through
-`cargo xtask fuzz-smoke`. The platform
-crate, `softshell-platform`, has the `Vfs` trait, the one file interface
-the storage engine will use, with an in-memory implementation, an
-implementation over the real filesystem on Linux, and a conformance suite
-that both pass. On Linux it also reads OS randomness for IDs. For crash
-tests, it has `FaultVfs`, which simulates a power loss by keeping only
-what was synced, and makes chosen file operations fail. The other
+**Milestone M0, foundation and guardrails.** The design and the plan
+were written again on December 2, 2026, after the earlier code was
+removed. Roadmap tasks M0.1 through M0.7, M1.1, M1.2, M1.5, M2.1, and
+M2.2 are ticked: the workspace's 13 crates build, pinned to Rust
+1.100.1, with no third-party crates and no `unsafe` code. The foundation
+crate, `softshell-core`, has every module its spec plans: checked byte
+readers, varints, errors, limits, CRC-32C checksums, hashes, a seeded
+random number generator, time-ordered IDs, time, logging, metrics, a
+command-line parser, and a property-test harness. The codec crate,
+`softshell-codec`, has the value model, the JSON and JSONC parsers and
+writers, SDOC, the binary format stored documents use, and keycode, the
+key encoding whose byte order is value order, each binary format with
+fixtures that its tests read on every run. `cargo xtask ci` runs the
+nine guardrail checks: formatting, Clippy, the docs, the tests,
+dependencies, crate layering, license headers, `unsafe` code, and the
+feature list. The fuzzer, `softshell-fuzz`, feeds mutated input to the
+JSON and JSONC parsers and the SDOC and keycode decoders for a set time,
+through `cargo xtask fuzz-smoke`. The platform crate,
+`softshell-platform`, has the `Vfs` trait, the one file interface the
+storage engine will use, with an in-memory implementation, an
+implementation over the real filesystem on Linux, and a conformance
+suite that both pass. On Linux it also reads OS randomness for IDs. For
+crash tests, it has `FaultVfs`, which simulates a power loss by keeping
+only what was synced, and makes chosen file operations fail. The other
 crates are still stubs. M0.8, the CI workflow on four runners, waits on
 its first run from a pull request, and M0.9, which publishes the crate
 names on crates.io, waits on the maintainer. M1.3 and M1.4, the real
-filesystem on macOS and Windows, wait on M0.8. The next task is M2.2,
-keycode, the key encoding whose byte order is value order.
+filesystem on macOS and Windows, wait on M0.8. The next task is M2.3,
+SLZ, the block compression format.
 The design, the decisions behind it, and the task-by-task plan are in
 [`docs/`](docs):
 

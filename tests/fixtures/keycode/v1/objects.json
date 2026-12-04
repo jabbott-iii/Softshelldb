@@ -1,0 +1,7 @@
+[
+  {"asc": {}},
+  {"asc": {"": null}},
+  {"asc": {"a": 1, "b": [false]}},
+  {"asc": {"z": {"y": "x"}, "a": 0}},
+  {"asc": {"a.b": null, "$in": null, "k\u0000": null}}
+]

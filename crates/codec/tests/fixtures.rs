@@ -22,6 +22,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use softshell_codec::json;
+use softshell_codec::keycode::{self, KeyPart, Order};
 use softshell_codec::sdoc;
 use softshell_codec::value::Value;
 use softshell_core::limits::Limits;
@@ -34,16 +35,18 @@ fn folder(format: &str, version: u32) -> PathBuf {
         .join(format!("v{version}"))
 }
 
-/// One SDOC fixture: `<name>.sdoc`, and the value in `<name>.json`.
-struct SdocFixture {
+/// One fixture: `<name>.<extension>`, and the value in `<name>.json`.
+struct Fixture {
     name: String,
     bytes: Vec<u8>,
     value: Value,
 }
 
-/// The SDOC fixtures of `version`, by name. Every file is half of a pair.
-fn sdoc_fixtures(version: u32) -> Vec<SdocFixture> {
-    let dir = folder("sdoc", version);
+/// The fixtures of `format` at `version`, by name, each a file with
+/// `extension` and its value beside it, which is read under `limits`.
+/// Every file is half of a pair.
+fn fixtures(format: &str, version: u32, extension: &str, limits: Limits) -> Vec<Fixture> {
+    let dir = folder(format, version);
     let mut names: Vec<String> = fs::read_dir(&dir)
         .unwrap_or_else(|e| panic!("{}: {e}", dir.display()))
         .map(|entry| {
@@ -55,28 +58,34 @@ fn sdoc_fixtures(version: u32) -> Vec<SdocFixture> {
         })
         .collect();
     names.sort();
+    let bytes_suffix = format!(".{extension}");
     let mut fixtures = Vec::new();
     for file in &names {
-        let Some(name) = file.strip_suffix(".sdoc") else {
-            let name = file
-                .strip_suffix(".json")
-                .unwrap_or_else(|| panic!("{file}: a fixture is a `.sdoc` file or a `.json` file"));
+        let Some(name) = file.strip_suffix(&bytes_suffix) else {
+            let name = file.strip_suffix(".json").unwrap_or_else(|| {
+                panic!("{file}: a fixture is a `{bytes_suffix}` file or a `.json` file")
+            });
             assert!(
-                names.contains(&format!("{name}.sdoc")),
-                "{file} has no `.sdoc` beside it"
+                names.contains(&format!("{name}{bytes_suffix}")),
+                "{file} has no `{bytes_suffix}` beside it"
             );
             continue;
         };
         let text = fs::read_to_string(dir.join(format!("{name}.json")))
             .unwrap_or_else(|e| panic!("{name}.json, beside {file}: {e}"));
-        fixtures.push(SdocFixture {
+        fixtures.push(Fixture {
             name: name.to_owned(),
             bytes: fs::read(dir.join(file)).unwrap_or_else(|e| panic!("{file}: {e}")),
-            value: json::parse(&text, Limits::default())
-                .unwrap_or_else(|e| panic!("{name}.json: {e}")),
+            value: json::parse(&text, limits).unwrap_or_else(|e| panic!("{name}.json: {e}")),
         });
     }
     fixtures
+}
+
+/// The SDOC fixtures of `version`: `<name>.sdoc`, and the value in
+/// `<name>.json`.
+fn sdoc_fixtures(version: u32) -> Vec<Fixture> {
+    fixtures("sdoc", version, "sdoc", Limits::default())
 }
 
 #[test]
@@ -106,5 +115,83 @@ fn sdoc_writes_version_1_byte_for_byte() {
             "{}",
             fixture.name
         );
+    }
+}
+
+/// One keycode fixture: `<name>.keycode`, and its parts from `<name>.json`.
+struct KeycodeFixture {
+    name: String,
+    bytes: Vec<u8>,
+    parts: Vec<(Value, Order)>,
+}
+
+/// The keycode fixtures of `version`: `<name>.keycode`, and in
+/// `<name>.json` the key's parts, each a one-key object `{"asc": value}`
+/// or `{"desc": value}`, holding the values as `decode` returns them.
+/// The array and the object around each value add two levels of nesting,
+/// so the JSON is read with `max_depth` two above the default.
+fn keycode_fixtures(version: u32) -> Vec<KeycodeFixture> {
+    let mut limits = Limits::default();
+    limits.max_depth += 2;
+    fixtures("keycode", version, "keycode", limits)
+        .into_iter()
+        .map(|fixture| {
+            let parts = fixture
+                .value
+                .as_array()
+                .unwrap_or_else(|| panic!("{}.json: not an array", fixture.name))
+                .iter()
+                .map(|part| {
+                    let (order, value) = part
+                        .as_object()
+                        .filter(|object| object.len() == 1)
+                        .and_then(|object| object.iter().next())
+                        .unwrap_or_else(|| panic!("{}.json: {part:?}", fixture.name));
+                    let order = match order {
+                        "asc" => Order::Asc,
+                        "desc" => Order::Desc,
+                        other => panic!("{}.json: the order {other:?}", fixture.name),
+                    };
+                    (value.clone(), order)
+                })
+                .collect();
+            KeycodeFixture {
+                name: fixture.name,
+                bytes: fixture.bytes,
+                parts,
+            }
+        })
+        .collect()
+}
+
+#[test]
+fn keycode_v1_fixtures_decode_to_the_parts_beside_them() {
+    let fixtures = keycode_fixtures(1);
+    assert_eq!(fixtures.len(), 13);
+    for KeycodeFixture { name, bytes, parts } in &fixtures {
+        let decoded =
+            keycode::decode(bytes, Limits::default()).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(decoded.len(), parts.len(), "{name}: decoded {decoded:?}");
+        for ((value, order), (expected, expected_order)) in decoded.iter().zip(parts) {
+            assert!(
+                value.identical(expected) && order == expected_order,
+                "{name}: decoded {value:?} {order:?}, expected {expected:?} {expected_order:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn keycode_writes_version_1_byte_for_byte() {
+    // As for SDOC above: version 1 is the version `encode` writes.
+    for KeycodeFixture { name, bytes, parts } in keycode_fixtures(1) {
+        let parts: Vec<KeyPart<'_>> = parts
+            .iter()
+            .map(|(value, order)| KeyPart {
+                value,
+                order: *order,
+            })
+            .collect();
+        assert_eq!(keycode::encode(&parts), bytes, "{name}");
     }
 }

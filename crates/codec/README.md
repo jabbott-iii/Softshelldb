@@ -1,8 +1,8 @@
 # softshell-codec
 
 `softshell-codec` holds the byte and text formats that softshellDB reads and writes. Today that is
-the `Value` model, JSON, JSONC, and SDOC, the binary encoding of stored documents. Keycode (keys
-whose byte order is their value order), SLZ block compression, record framing, and conversions
+the `Value` model, JSON, JSONC, SDOC (the binary encoding of stored documents), and keycode (keys
+whose byte order is their value order). SLZ block compression, record framing, and conversions
 between Rust types and `Value` are planned.
 
 It is part of [softshellDB](https://github.com/jabbott-iii/softshellDB), an embedded NoSQL database
@@ -16,10 +16,12 @@ callers need.
 Version 0.1.0 is an empty placeholder that holds this name on crates.io. It contains no code.
 The repository is ahead of it: it has the `Value` model, with one order across every type, and
 the JSON and JSONC parsers and writers, with extended JSON for IDs, timestamps, bytes, and
-non-finite floats (roadmap task M0.5), and SDOC, with one encoding per value and a reader for one
-top-level field (M2.1). Roadmap tasks M2.2–M2.5 will build the other binary formats and the
-conversions, and a later version will be the first published with code. The
-[roadmap](https://github.com/jabbott-iii/softshellDB/blob/main/docs/roadmap.md) tracks the work.
+non-finite floats (roadmap task M0.5), SDOC, with one encoding per value and a reader for one
+top-level field (M2.1), and keycode, which encodes a tuple of values, each ascending or
+descending, so that the keys sort as the tuples do (M2.2). Roadmap tasks M2.3–M2.5 will build the
+other binary formats and the conversions, and a later version will be the first published with
+code. The [roadmap](https://github.com/jabbott-iii/softshellDB/blob/main/docs/roadmap.md) tracks
+the work.
 
 ## Usage
 

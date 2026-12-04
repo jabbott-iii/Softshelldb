@@ -15,10 +15,10 @@
 #![forbid(unsafe_code)]
 
 //! `softshell-codec` holds the byte and text formats that softshellDB reads and writes. Today
-//! that is the [`Value`](value::Value) model, JSON, JSONC, and SDOC, the binary encoding of stored
-//! documents. Keycode (keys whose byte order is their value order), SLZ block compression, record
-//! framing, and conversions between Rust types and `Value` land in roadmap tasks M2.2–M2.5. It
-//! does no I/O: every function works on strings and byte slices.
+//! that is the [`Value`](value::Value) model, JSON, JSONC, SDOC (the binary encoding of stored
+//! documents), and keycode (keys whose byte order is their value order). SLZ block compression,
+//! record framing, and conversions between Rust types and `Value` land in roadmap tasks
+//! M2.3–M2.5. It does no I/O: every function works on strings and byte slices.
 //!
 //! It depends only on `softshell-core` and the standard library, and contains no `unsafe` code.
 //! Applications aren't meant to use it directly: the `softshelldb` crate will build on it and
@@ -40,6 +40,10 @@
 //!   per value, and [`sdoc::decode`] reads it back. [`sdoc::field`] finds one top-level field
 //!   without decoding the others, and [`sdoc::decode_value`] decodes it. [`sdoc::SdocError`]
 //!   says what was wrong and at which byte.
+//! - Keycode: [`keycode::encode`] writes a tuple of [`keycode::KeyPart`]s, each a value that sorts
+//!   in [`keycode::Order::Asc`] or [`keycode::Order::Desc`], so that comparing the bytes compares
+//!   the tuples. [`keycode::decode`] reads each value and its order back.
+//!   [`keycode::KeycodeError`] says what was wrong and at which byte.
 //! - Base64: [`base64::encode`] and [`base64::decode`], the strict padded form that extended
 //!   JSON uses for bytes.
 //!
@@ -76,21 +80,25 @@
 //!
 //! # Using it safely
 //!
-//! - [`json::parse`], [`jsonc::parse`], and the SDOC readers check every size against the
-//!   [`Limits`](softshell_core::limits::Limits) they are given before allocating, and never
-//!   panic on any input. A value takes more memory than its text or its SDOC bytes. The
-//!   parsers, the SDOC encoder and decoder, and every operation that walks a value recurse once
-//!   per level of nesting, so keep `max_depth` at its default of 64 unless the thread's stack is
-//!   known to be large enough.
+//! - [`json::parse`], [`jsonc::parse`], the SDOC readers, and [`keycode::decode`] check every
+//!   size against the [`Limits`](softshell_core::limits::Limits) they are given before
+//!   allocating, and never panic on any input. A value takes more memory than its text, its SDOC
+//!   bytes, or its key. The parsers, the SDOC and keycode encoders and decoders, and every
+//!   operation that walks a value recurse once per level of nesting, so keep `max_depth` at its
+//!   default of 64 unless the thread's stack is known to be large enough.
+//! - [`keycode::decode`] returns an integral number that fits an `i64` as `Int` and any other as
+//!   `Float`, whichever variant was encoded, because equal numbers share one key.
 //! - `==`, `Ord`, and `Hash` on [`value::Value`] follow the value order, not the variant:
 //!   `Int(5) == Float(5.0)`, and every NaN equals every other. Compare with
 //!   [`value::Value::identical`] to tell variants and signed zeros apart.
 //! - [`json::JsonError`]'s `Display` shows at most one escaped character of the text and never
-//!   a key, and [`sdoc::SdocError`]'s shows no byte of the input, so both are safe to log.
+//!   a key, and [`sdoc::SdocError`]'s and [`keycode::KeycodeError`]'s show no byte of the input
+//!   but a tag, so all three are safe to log.
 
 pub mod base64;
 pub mod json;
 pub mod jsonc;
+pub mod keycode;
 pub mod sdoc;
 pub mod value;
 

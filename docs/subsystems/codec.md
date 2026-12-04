@@ -4,13 +4,13 @@
 engine's own file layouts: the value model (`Value`), JSON and JSONC text, SDOC (the binary
 encoding of stored documents), keycode (the order-preserving encoding of keys), SLZ block
 compression, record framing for the write-ahead log (WAL) and the manifest, and the typed
-conversions between Rust types and `Value`. It does no I/O: every function works on byte slices
-and strings. It guarantees that each value has exactly one encoding in each binary format, that
-every decoder rejects malformed or oversized input with an error before allocating, and that
-keycode's byte order equals value order. ADR-0013 (the value model, SDOC, and keycode, with one
-canonical NaN) defines its formats, ADR-0016 (CRC-32C on every record and block; every format
-versioned) versions them, and ADR-0017 (limits on every input) bounds every decoder. M0.5 ported
-`Value` and JSON from commit `0460966`, M2.1 built SDOC, and M2.2–M2.5 build the rest.
+conversions between Rust types and `Value`. It does no I/O: every function works on byte slices and
+strings. It guarantees that each value has exactly one encoding in each binary format, that every
+decoder rejects malformed or oversized input with an error before allocating, and that keycode's
+byte order equals value order. ADR-0013 (the value model, SDOC, and keycode, with one canonical
+NaN) defines its formats, ADR-0016 (CRC-32C on every record and block; every format versioned)
+versions them, and ADR-0017 (limits on every input) bounds every decoder. M0.5 ported `Value` and
+JSON from commit `0460966`, M2.1 built SDOC, M2.2 built keycode, and M2.3–M2.5 build the rest.
 
 ## Why one codec crate, with formats of our own
 
@@ -169,9 +169,9 @@ The code settles what the design above left open:
 
 ## Keycode: order-preserving keys
 
-M2.2 builds this. `keycode::encode(&[KeyPart]) -> Vec<u8>` encodes a tuple of values, each
-ascending or descending, so that comparing two encodings byte by byte gives the same answer as
-comparing the tuples. Document IDs, index entries, and graph keys all use it.
+Built in M2.2 as described here (format version 1). `keycode::encode` encodes a tuple of values,
+each ascending or descending, so that comparing two encodings byte by byte gives the same answer
+as comparing the tuples. Document IDs, index entries, and graph keys all use it.
 
 | Element | Encoding |
 | :- | :- |
@@ -186,6 +186,15 @@ comparing the tuples. Document IDs, index entries, and graph keys all use it.
 | Array | `0x80`, each element, then `0x00` |
 | Object | `0x90`, each key as a String element and then its value, then `0x00` |
 
+```rust
+// softshell_codec::keycode
+pub enum Order { Asc, Desc }
+pub struct KeyPart<'a> { pub value: &'a Value, pub order: Order }
+
+pub fn encode(parts: &[KeyPart<'_>]) -> Vec<u8>;
+pub fn decode(bytes: &[u8], limits: Limits) -> Result<Vec<(Value, Order)>, KeycodeError>;
+```
+
 - Equal numbers encode to the same bytes whatever their type, so `5` and `5.0` are one key.
 - Every element encoding is prefix-free, meaning no encoding is the start of another. A
   descending element inverts every byte of its encoding, which reverses its order.
@@ -193,6 +202,46 @@ comparing the tuples. Document IDs, index entries, and graph keys all use it.
   keycode keeps value order, not the numeric type. A caller that needs the original type reads
   the record.
 - An encoding longer than `max_key_bytes` is an error.
+
+The code settles what the design above left open:
+
+- **Numbers:** every number element is 11 bytes. The order key is the `f64`'s bits, big-endian,
+  with the sign bit set for a positive number and every bit inverted for a negative one, so the
+  keys sort as the floats do. The correction is the `Int` minus its nearest `f64` (rounded to
+  the nearest, ties to even), as a signed 16-bit integer with its sign bit flipped, big-endian.
+  It is zero for every `Float` and for every `Int` that an `f64` holds exactly, which is every
+  `Int` within ±2^53, and at most 512 either way, because `f64`s just below 2^63 are 1,024
+  apart. Every number carries a correction, even a zero one: if only some did, a number that
+  needs none, followed by the next element's tag, could compare wrongly against one that does.
+- **Order of each element:** the 11 tags and their 11 inverses are 22 different bytes, so
+  `decode` tells each element's order from its first byte and returns it beside the value.
+  Inside an element, every byte is in that element's order.
+- **Encoding is unchecked:** `encode` can't fail and checks no limit, like `sdoc::encode`. A
+  caller that stores a key compares its length with `max_key_bytes` before writing it, as the
+  documents crate will for `DocError::KeyTooLong` in M6.5 (`docs/subsystems/documents.md`). The
+  decoder rejects a longer key.
+- **Limits:** `decode` checks the input against `max_key_bytes` before reading it, and nesting
+  against `max_depth`, counted as JSON and SDOC count it. No other limit applies, because every
+  byte of a string and every entry of a container takes at least one byte of the key, so the
+  key's length bounds them. Empty input is a key of no elements.
+- **One encoding per key:** `decode` accepts exactly the bytes `encode` writes. An order key of
+  NaN or `-0.0`, and a correction that `encode` wouldn't write for the number it makes, are
+  errors, as are an object key that isn't a String element and a repeated key.
+- **Errors:** a `KeycodeError` has a byte offset and one of these kinds. Its `Display` shows the
+  offset and the kind, never a byte, string, or key of the input apart from a byte that starts
+  no element.
+
+  | Kind | When | Offset |
+  | :- | :- | :- |
+  | `TooLong { max, found }` | The input is over `max_key_bytes` | 0 |
+  | `UnknownTag { tag }` | A byte that starts no element: at the start of a key's element, one that is neither a tag nor an inverted tag; inside an element, one that isn't a tag in the element's order. `tag` is the byte as it is in the input | The byte |
+  | `NonCanonicalNumber` | An order key of NaN or `-0.0`, or a correction that doesn't make the number an `i64` whose nearest `f64` is the order key's | The number's tag |
+  | `InvalidEscape` | A `0x00` in a String or Bytes element followed by a byte other than `0xFF` or `0x01` (inverted when descending) | The `0x00` |
+  | `InvalidUtf8(Utf8Error)` | A String element or object key that isn't UTF-8 once unescaped | The first byte that isn't |
+  | `KeyNotString` | An object entry that doesn't start with a String element | Its first byte |
+  | `DuplicateKey { key }` | A key repeats an earlier key of its object; found when the object ends | The repeated key's tag |
+  | `TooDeep { max }` | A container nested past `max_depth` | Its tag |
+  | `Malformed(Context<CoreError>)` | The input ends inside an element | Where the read that ran out began |
 
 ## SLZ: block compression (format version 1)
 
@@ -268,18 +317,22 @@ record! {
 | 1 | `value::tests::the_order_is_total`, `numbers_compare_like_exact_rationals`, ported | M0.5 |
 | 2 | `json::tests::writers_have_one_text_per_value`, `extended_json_round_trips_every_variant`, ported, and the property test `json::tests::json_round_trips`, which also checks that each limit one below what a value's text needs fails with that limit's error | M0.5 |
 | 3 | The property tests `sdoc_round_trips` and `sdoc_reencodes_identically` | M2.1 |
-| 4 | The property test `keycode_order_matches_value_order`, with integers and floats near ±2^53 and ±2^63 | M2.2 |
+| 4 | The property test `keycode_order_matches_value_order`, with integers and floats near ±2^53 and ±2^63, and `keycode::tests::numbers_near_2_53_and_2_63_sort_exactly`, which compares every pair of 96 such numbers, ascending and descending | M2.2 |
 | 5 | The property test `slz_round_trips`, over random and highly repetitive inputs | M2.3 |
 | 6 | `framing::tests::torn_tail_only_at_the_end_of_the_last_file`, and a test that flips every byte of a framed file | M2.4 |
 | 7 | The fuzz targets `json`, `jsonc`, `sdoc`, `keycode`, `slz`, and `framing` in `fuzz/`, with seeds in `fuzz/corpus/<target>/` | M0.7, M2.1–M2.4 |
-| 8 | `sdoc::tests::only_the_canonical_nan_decodes`, and the keycode NaN case | M2.1, M2.2 |
-| 9 | `crates/codec/tests/fixtures.rs`, reading `tests/fixtures/sdoc/v1/`, where each `.sdoc` file has its value beside it as extended JSON, and `tests/fixtures/keycode/v1/`, `tests/fixtures/slz/v1/`, and `tests/fixtures/framing/v1/` | M2.1–M2.4 |
+| 8 | `sdoc::tests::only_the_canonical_nan_decodes`, and `keycode::tests::only_the_canonical_numbers_decode` | M2.1, M2.2 |
+| 9 | `crates/codec/tests/fixtures.rs`, reading `tests/fixtures/sdoc/v1/`, where each `.sdoc` file has its value beside it as extended JSON; `tests/fixtures/keycode/v1/`, where each `.keycode` file has beside it a JSON array of its parts, each `{"asc": value}` or `{"desc": value}`; and `tests/fixtures/slz/v1/` and `tests/fixtures/framing/v1/` | M2.1–M2.4 |
 
 - Each fuzz target also asserts the round trip: whatever decodes must re-encode to the same bytes.
 - `sdoc::tests` also feeds the decoder empty, truncated, oversized, and deeply nested input,
   every unknown tag, non-canonical varints, and each limit at its value and one past it, and
   checks the exact error and offset of each. `sdoc_round_trips` also checks that `field` finds
   every top-level field of an object as `decode` reads it.
+- `keycode::tests` likewise checks the exact error and offset of every byte that starts no
+  element, every invalid escape, every non-canonical number it lists, every cut through a key,
+  and each limit at its value and one past it, in both orders. `keycode_round_trips` checks that
+  each key decodes to its values, with whole floats as `Int`, and encodes back to the same bytes.
 - The ported JSON tests include the RFC 8259 examples and the base64 vectors of RFC 4648;
   `base64` is fuzzed through the `json` target's `$bytes` form.
 - `crates/codec/tests/downstream.rs`, ported in M0.5, uses the crate only through its public API,

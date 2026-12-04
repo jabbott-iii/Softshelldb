@@ -24,8 +24,11 @@ use std::borrow::Cow;
 
 use softshell_codec::json::{self, JsonError, JsonErrorKind};
 use softshell_codec::jsonc;
+use softshell_codec::keycode::{self, KeyPart, KeycodeError, KeycodeErrorKind, Order};
 use softshell_codec::sdoc::{self, SdocError, SdocErrorKind};
-use softshell_codec::value::Value;
+use softshell_codec::value::{Object, Value};
+use softshell_core::clock::Timestamp;
+use softshell_core::id::Id;
 use softshell_core::limits::Limits;
 
 /// One decoder to fuzz.
@@ -42,7 +45,7 @@ pub(crate) struct Target {
 }
 
 /// Every target, in the order a run without `--target` runs them.
-pub(crate) static TARGETS: [Target; 3] = [
+pub(crate) static TARGETS: [Target; 4] = [
     Target {
         name: "json",
         about: "JSON text, `softshell_codec::json::parse`",
@@ -57,6 +60,11 @@ pub(crate) static TARGETS: [Target; 3] = [
         name: "sdoc",
         about: "SDOC documents, `softshell_codec::sdoc::decode` and `field`",
         run: sdoc_target,
+    },
+    Target {
+        name: "keycode",
+        about: "keycode keys, `softshell_codec::keycode::decode`",
+        run: keycode_target,
     },
 ];
 
@@ -106,6 +114,7 @@ fn tight_limits() -> Limits {
     limits.max_document_bytes = 4096;
     limits.max_string_bytes = 16;
     limits.max_entries = 8;
+    limits.max_key_bytes = 256;
     limits
 }
 
@@ -287,6 +296,148 @@ fn check_fields(
     }
 }
 
+/// The type of `keycode::decode`.
+type DecodeKey = fn(&[u8], Limits) -> Result<Vec<(Value, Order)>, KeycodeError>;
+
+/// The type of `keycode::encode`.
+type EncodeKey = for<'a, 'b> fn(&'a [KeyPart<'b>]) -> Vec<u8>;
+
+/// The most decoded parts [`check_key_order`] compares with each other, so
+/// a key of thousands of one-byte elements costs a bounded time.
+const MAX_COMPARED_PARTS: usize = 16;
+
+/// Keycode: what decodes must survive tight limits as
+/// [`check_keycode_limits`] says, encode back to the input byte for byte,
+/// since each key has one encoding, and sort as its values do.
+fn keycode_target(input: &[u8]) -> Result<(), String> {
+    let decoded = keycode::decode(input, Limits::default());
+    check_keycode_limits(keycode::decode, input, decoded.as_ref())?;
+    let Ok(parts) = decoded else {
+        return Ok(());
+    };
+    check_key_reencodes(&parts, input, keycode::encode)?;
+    check_key_order(&parts, keycode::encode)
+}
+
+/// Whether `kind` is a limit error, the only error tight limits may add.
+fn is_keycode_limit(kind: &KeycodeErrorKind) -> bool {
+    matches!(
+        kind,
+        KeycodeErrorKind::TooLong { .. } | KeycodeErrorKind::TooDeep { .. }
+    )
+}
+
+/// Whether two decoded keys hold identical values in the same orders.
+fn same_parts(a: &[(Value, Order)], b: &[(Value, Order)]) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .zip(b)
+            .all(|((x, p), (y, q))| x.identical(y) && p == q)
+}
+
+/// [`check_limits`] for keycode: an input that `decode` accepts under
+/// [`tight_limits`] must give the same parts under the defaults, whose
+/// result is `default`, and one it accepts under the defaults may fail
+/// under tight limits only with a limit error.
+fn check_keycode_limits(
+    decode: DecodeKey,
+    input: &[u8],
+    default: Result<&Vec<(Value, Order)>, &KeycodeError>,
+) -> Result<(), String> {
+    match (decode(input, tight_limits()), default) {
+        (Ok(tight), Ok(parts)) if same_parts(&tight, parts) => Ok(()),
+        (Ok(_), Ok(_)) => Err("tight limits change the key decoded".to_owned()),
+        (Ok(_), Err(err)) => Err(format!(
+            "tight limits accept an input the defaults reject: {err}"
+        )),
+        (Err(err), Ok(_)) if !is_keycode_limit(err.kind()) => Err(format!(
+            "tight limits reject an input the defaults accept, with an error that is not a limit: {err}"
+        )),
+        (Err(_), _) => Ok(()),
+    }
+}
+
+/// The parts of a decoded key, ready to encode.
+fn key_parts(parts: &[(Value, Order)]) -> Vec<KeyPart<'_>> {
+    parts
+        .iter()
+        .map(|(value, order)| KeyPart {
+            value,
+            order: *order,
+        })
+        .collect()
+}
+
+/// Checks that `encode` turns `parts`, decoded from `input`, back into
+/// `input`.
+fn check_key_reencodes(
+    parts: &[(Value, Order)],
+    input: &[u8],
+    encode: EncodeKey,
+) -> Result<(), String> {
+    if encode(&key_parts(parts)) == input {
+        Ok(())
+    } else {
+        Err("the decoded key encodes to other bytes than the input".to_owned())
+    }
+}
+
+/// One value of each type, and numbers on both sides of zero, for decoded
+/// values to be compared with.
+fn probe_values() -> Vec<Value> {
+    vec![
+        Value::Null,
+        Value::Bool(false),
+        Value::Bool(true),
+        Value::Int(-1),
+        Value::Int(0),
+        Value::Float(0.5),
+        Value::Float(f64::INFINITY),
+        Value::Float(f64::NAN),
+        Value::String(String::new()),
+        Value::String("a".to_owned()),
+        Value::Bytes(Vec::new()),
+        Value::Id(Id::from_u128(0)),
+        Value::Timestamp(Timestamp::UNIX_EPOCH),
+        Value::Array(Vec::new()),
+        Value::Object(Object::new()),
+    ]
+}
+
+/// Checks that each of the first [`MAX_COMPARED_PARTS`] decoded values,
+/// encoded alone in its order, compares with the others of that order and
+/// with [`probe_values`] as the values compare, reversed when descending.
+fn check_key_order(parts: &[(Value, Order)], encode: EncodeKey) -> Result<(), String> {
+    let probes = probe_values();
+    let compared = parts.get(..MAX_COMPARED_PARTS).unwrap_or(parts);
+    for (value, order) in compared {
+        let element = |value| {
+            encode(&[KeyPart {
+                value,
+                order: *order,
+            }])
+        };
+        let mine = element(value);
+        let others = compared
+            .iter()
+            .filter(|(_, other_order)| other_order == order)
+            .map(|(other, _)| other)
+            .chain(&probes);
+        for other in others {
+            let expected = match order {
+                Order::Asc => value.cmp(other),
+                Order::Desc => value.cmp(other).reverse(),
+            };
+            if mine.cmp(&element(other)) != expected {
+                return Err(
+                    "two values' keys compare differently from the values themselves".to_owned(),
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::Path;
@@ -327,7 +478,7 @@ mod tests {
     #[test]
     fn find_knows_every_target_by_name() {
         let names: Vec<_> = TARGETS.iter().map(|target| target.name).collect();
-        assert_eq!(names, ["json", "jsonc", "sdoc"]);
+        assert_eq!(names, ["json", "jsonc", "sdoc", "keycode"]);
         for target in TARGETS {
             assert_eq!(find(target.name).map(|found| found.name), Some(target.name));
         }
@@ -705,5 +856,159 @@ mod tests {
         let document =
             json::parse(r#"{"a": [1, {"b": null}], "c": 2.5}"#, Limits::default()).unwrap();
         assert_eq!(sdoc_target(&sdoc::encode(&document)), Ok(()));
+    }
+
+    fn keycode_error() -> KeycodeError {
+        keycode::decode(&[0x11], Limits::default()).unwrap_err()
+    }
+
+    fn decodes_no_parts(_: &[u8], _: Limits) -> Result<Vec<(Value, Order)>, KeycodeError> {
+        Ok(Vec::new())
+    }
+
+    fn rejects_byte(_: &[u8], _: Limits) -> Result<Vec<(Value, Order)>, KeycodeError> {
+        Err(keycode_error())
+    }
+
+    /// Encodes every key as the same bytes, so values that differ compare
+    /// equal.
+    fn encodes_nothing(_: &[KeyPart<'_>]) -> Vec<u8> {
+        Vec::new()
+    }
+
+    /// `keycode::encode`, with descending parts encoded as ascending.
+    fn ignores_order(parts: &[KeyPart<'_>]) -> Vec<u8> {
+        let ascending: Vec<KeyPart<'_>> = parts.iter().map(|p| KeyPart::asc(p.value)).collect();
+        keycode::encode(&ascending)
+    }
+
+    #[test]
+    fn keycode_tight_limits_add_only_limit_errors() {
+        let parts = |value: &Value| vec![(value.clone(), Order::Asc)];
+        let deep = json::parse("[[[[[1]]]]]", Limits::default()).unwrap();
+        let bytes = keycode::encode(&[KeyPart::asc(&deep)]);
+        assert_eq!(
+            check_keycode_limits(keycode::decode, &bytes, Ok(&parts(&deep))),
+            Ok(())
+        );
+        let shallow = json::parse("[[[[1]]]]", Limits::default()).unwrap();
+        let bytes = keycode::encode(&[KeyPart::asc(&shallow)]);
+        assert_eq!(
+            check_keycode_limits(keycode::decode, &bytes, Ok(&parts(&shallow))),
+            Ok(())
+        );
+        assert_eq!(
+            check_keycode_limits(rejects_byte, &[], Err(&keycode_error())),
+            Ok(())
+        );
+        assert_eq!(
+            check_keycode_limits(decodes_no_parts, &[], Ok(&Vec::new())),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn keycode_tight_limits_that_change_an_answer_are_reported() {
+        let one = vec![(Value::Int(1), Order::Asc)];
+        assert_eq!(
+            check_keycode_limits(decodes_no_parts, &[], Ok(&one)),
+            Err("tight limits change the key decoded".to_owned())
+        );
+        let descending = vec![(Value::Int(1), Order::Desc)];
+        let ascending_one = |_: &[u8], _: Limits| Ok(vec![(Value::Int(1), Order::Asc)]);
+        assert_eq!(
+            check_keycode_limits(ascending_one, &[], Ok(&descending)),
+            Err("tight limits change the key decoded".to_owned())
+        );
+        assert_eq!(
+            check_keycode_limits(decodes_no_parts, &[], Err(&keycode_error())),
+            Err(format!(
+                "tight limits accept an input the defaults reject: {}",
+                keycode_error()
+            ))
+        );
+        assert_eq!(
+            check_keycode_limits(rejects_byte, &[], Ok(&Vec::new())),
+            Err(format!(
+                "tight limits reject an input the defaults accept, with an error that is not a limit: {}",
+                keycode_error()
+            ))
+        );
+    }
+
+    #[test]
+    fn the_keycode_limit_errors_are_the_two_limit_kinds() {
+        let limits = tight_limits();
+        let deep = json::parse("[[[[[1]]]]]", Limits::default()).unwrap();
+        let long = Value::Bytes(vec![1; 254]);
+        let kinds: Vec<KeycodeErrorKind> = [deep, long]
+            .iter()
+            .map(|value| {
+                let bytes = keycode::encode(&[KeyPart::asc(value)]);
+                let err = keycode::decode(&bytes, limits).unwrap_err();
+                assert!(is_keycode_limit(err.kind()), "{err}");
+                err.kind().clone()
+            })
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                KeycodeErrorKind::TooDeep { max: 4 },
+                KeycodeErrorKind::TooLong {
+                    max: 256,
+                    found: 257
+                },
+            ]
+        );
+        assert!(!is_keycode_limit(keycode_error().kind()));
+        let cut = keycode::decode(&[0x30, 0x80], Limits::default()).unwrap_err();
+        assert!(!is_keycode_limit(cut.kind()));
+    }
+
+    #[test]
+    fn keycode_reencoding_to_other_bytes_is_reported() {
+        let parts = vec![(Value::Null, Order::Asc)];
+        assert_eq!(
+            check_key_reencodes(&parts, &[0x10], keycode::encode),
+            Ok(())
+        );
+        assert_eq!(
+            check_key_reencodes(&parts, &[0xEF], keycode::encode),
+            Err("the decoded key encodes to other bytes than the input".to_owned())
+        );
+    }
+
+    #[test]
+    fn keycode_order_must_match_value_order() {
+        let parts: Vec<(Value, Order)> = vec![
+            (Value::Int(3), Order::Asc),
+            (Value::String("b".to_owned()), Order::Desc),
+            (Value::Float(f64::NAN), Order::Desc),
+        ];
+        assert_eq!(check_key_order(&parts, keycode::encode), Ok(()));
+        let wrong =
+            Err("two values' keys compare differently from the values themselves".to_owned());
+        assert_eq!(check_key_order(&parts, encodes_nothing), wrong);
+        // Ascending parts alone don't show an encoder that ignores order.
+        assert_eq!(check_key_order(&parts[..1], ignores_order), Ok(()));
+        assert_eq!(check_key_order(&parts, ignores_order), wrong);
+        assert_eq!(check_key_order(&[], encodes_nothing), Ok(()));
+    }
+
+    #[test]
+    fn keycode_input_that_decode_rejects_is_not_a_finding() {
+        for input in [
+            &[0x11][..],
+            &[0x30, 0x80],
+            &[0x40, 0x61],
+            &[0x90, 0x10, 0x10, 0x00],
+            &[0x80; 70],
+        ] {
+            assert_eq!(keycode_target(input), Ok(()), "{input:02X?}");
+        }
+        let document =
+            json::parse(r#"{"a": [1, {"b": null}], "c": 2.5}"#, Limits::default()).unwrap();
+        let key = keycode::encode(&[KeyPart::desc(&document), KeyPart::asc(&document)]);
+        assert_eq!(keycode_target(&key), Ok(()));
     }
 }

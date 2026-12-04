@@ -56,9 +56,9 @@
     {
       "name": "Binary formats",
       "area": "Foundation",
-      "summary": "Stored data uses formats this project defines and versions. SDOC stores a document in binary with one encoding per value, reads one top-level field without decoding the rest, and has version-1 fixtures and a fuzz target. Keycode for keys that sort in value order, SLZ for block compression, and checksummed record framing for logs will follow.",
+      "summary": "Stored data uses formats this project defines and versions, each with version-1 fixtures and a fuzz target. SDOC stores a document in binary with one encoding per value, and reads one top-level field without decoding the rest. Keycode encodes a tuple of values, each ascending or descending, so that keys sort as their values do, and equal numbers such as 5 and 5.0 are one key. SLZ for block compression and checksummed record framing for logs will follow.",
       "tasks": ["M2.1", "M2.2", "M2.3", "M2.4"],
-      "ticked": ["M2.1"]
+      "ticked": ["M2.1", "M2.2"]
     },
     {
       "name": "Fuzzed decoders",

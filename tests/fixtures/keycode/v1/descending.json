@@ -1,0 +1,15 @@
+[
+  {"desc": null},
+  {"desc": false},
+  {"desc": true},
+  {"desc": 7},
+  {"desc": 9007199254740993},
+  {"desc": -2.5},
+  {"desc": {"$float": "NaN"}},
+  {"desc": "a\u0000b"},
+  {"desc": {"$bytes": "AP8="}},
+  {"desc": {"$id": "01ARZ3NDEKTSV4RRFFQ69G5FAV"}},
+  {"desc": {"$ts": "1969-12-31T23:59:59.999999999Z"}},
+  {"desc": [1, "x"]},
+  {"desc": {"k": [null]}}
+]

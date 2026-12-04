@@ -607,7 +607,30 @@ formats), and ADR-0017 (limits on every input).
   - Verify: `cargo test -p softshell-codec --offline --locked` (expect every result `ok`);
     `cargo xtask fuzz-smoke --target sdoc --secs 60` (expect no findings)
 
-- [ ] **M2.2 — codec: keycode, the order-preserving key encoding**
+- [x] **M2.2 — codec: keycode, the order-preserving key encoding**
+  - Note: 2026-12-04: built and verified on Linux x86_64 with rustc 1.100.1. The spec left two
+    things open, and "Keycode: order-preserving keys" in
+    [`subsystems/codec.md`](subsystems/codec.md) now records how the code settles them. Every
+    number element is 11 bytes: the correction is the `Int` minus its nearest `f64`, as a signed
+    16-bit integer with its sign bit flipped, and it is present, as zero, even when the `f64` is
+    exact, because a correction only on some numbers would break the byte order. And
+    `keycode::decode` returns each value beside its `Order`, which it tells from the element's
+    first byte: the 11 tags and their inverses are 22 different bytes.
+  - Note: 2026-12-04: `keycode::encode` checks no limit, as `sdoc::encode` doesn't. `decode`
+    rejects a key over `max_key_bytes` with `KeycodeErrorKind::TooLong`, before reading it, and
+    nesting past `max_depth` with `TooDeep`.
+  - Note: 2026-12-04: a separate encoder in Python, written from the spec's table and not kept
+    in the repository, wrote the 13 fixtures in `tests/fixtures/keycode/v1/`. The Rust encoder
+    writes the same bytes for all 13, which `keycode_writes_version_1_byte_for_byte` checks. The
+    28 seeds in `fuzz/corpus/keycode/` are those 13, plus 15 that the decoder must reject.
+    `.gitattributes` marks `*.keycode` as `binary`.
+  - Note: 2026-12-04: `cargo xtask fuzz-smoke --target keycode --secs 60` ran 3,812,644 inputs in
+    60.0 s from `--seed 1796417266102909749`, with no findings.
+  - Note: 2026-12-04: the project has no mutation tool, because `cargo mutants` is third party,
+    so 20 small bugs were put in by hand, such as an order key without its sign bit, a depth
+    check off by one, or an escaped `0x00` decoded as `0xFF`. 19 failed a test. The 20th dropped
+    the decoder's check that a number's correction is the one `encode` writes, which can't change
+    the result once its nearest `f64` matches, so the decoder no longer makes that check.
   - Depends: M0.7
   - Do:
     - Build `keycode::encode` and `keycode::decode`, ascending and descending, as "Keycode:
@@ -1057,6 +1080,10 @@ a rule-based planner), and ADR-0017 (limits on every input).
     result `ok`); `cargo xtask fuzz-smoke --target update_doc --secs 60` (expect no findings)
 
 - [ ] **M6.5 — expr + documents: secondary indexes and the planner**
+  - Note (from M2.2): 2026-12-04: `softshell_codec::keycode::Order`, with the variants `Asc` and
+    `Desc`, is the order that `IndexField` and `IndexSpec::field` sketch, so they can use it.
+    `keycode::encode` checks no limit, so the check behind `DocError::KeyTooLong` must compare
+    the encoded key's length with `Limits::max_key_bytes` before the write.
   - Depends: M6.3, M4.5
   - Do:
     - Build `Filter::index_bounds` in `softshell-expr`, as "Index bounds" in
