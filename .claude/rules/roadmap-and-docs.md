@@ -41,12 +41,12 @@ so they can fill them in.
 - **Definition of done:** "Roadmap tasks" in `CONTRIBUTING.md`; `cargo xtask ci` runs every check
   once `xtask` is built.
 - **Decision log:** `docs/decisions.md`, with `ADR-NNNN`.
-- **Feature list:** `docs/features.jsonc`. No check keeps it in step with the roadmap yet; roadmap
-  task M0.6 adds `cargo xtask features`.
+- **Feature list:** `docs/features.jsonc`, which `cargo xtask features` keeps in step with the
+  roadmap.
 - **Status locations:** the roadmap's ticks, the "Status" section of `README.md`, and the feature
   list.
-- **Checked documents:** none yet. `docs/features.jsonc` becomes one when roadmap task M0.6 adds
-  `cargo xtask features`.
+- **Checked documents:** `docs/features.jsonc`, checked by `cargo xtask features`; and the
+  dependency matrix in `docs/01-architecture.md`, which `cargo xtask layers` reads.
 - **Agent guide:** the "Read before working" table in `AGENTS.md`.
 - **Update map:** step 4 of "Roadmap tasks" in `CONTRIBUTING.md`.
 - **Diagrams:** none.
