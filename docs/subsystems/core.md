@@ -261,7 +261,7 @@ Built in M0.4, ported from commit `0460966`.
 ## The test harness
 
 Built in M0.4: `check`, `check_sized`, and `assert_approx!`, ported from commit `0460966`. The
-fuzz driver that M0.7 adds lives in `softshell-fuzz`, not here, and uses `Pcg32` from this crate
+fuzz driver, built in M0.7, lives in `softshell-fuzz`, not here, and uses `Pcg32` from this crate
 (`docs/subsystems/cli-and-tools.md`).
 
 ```rust

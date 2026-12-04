@@ -1,0 +1,6 @@
+[
+  {"$id": "01ARZ3NDEKTSV4RRFFQ69G5FAV"}, // an id
+  {"$ts": "2026-11-01T12:00:00Z"},
+  {"$bytes": "AQID"}, /* three bytes */
+  {"$float": "NaN"},
+]

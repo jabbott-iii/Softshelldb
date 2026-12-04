@@ -15,7 +15,7 @@ Rust's standard library.
 
 **Milestone M0, foundation and guardrails.** The design and the plan were
 written again on December 2, 2026, after the earlier code was removed.
-Roadmap tasks M0.1 through M0.6 are ticked: the workspace's 13 crates
+Roadmap tasks M0.1 through M0.7 are ticked: the workspace's 13 crates
 build, pinned to Rust 1.100.1, with no third-party crates and no `unsafe`
 code. The foundation crate, `softshell-core`, has every module its spec
 plans: checked byte readers, varints, errors, limits, CRC-32C checksums,
@@ -24,10 +24,12 @@ logging, metrics, a command-line parser, and a property-test harness. The
 codec crate, `softshell-codec`, has the value model and the JSON and
 JSONC parsers and writers. `cargo xtask ci` runs the nine guardrail
 checks: formatting, Clippy, the docs, the tests, dependencies, crate
-layering, license headers, `unsafe` code, and the feature list. The other
-crates are still stubs. The next task is M0.7,
-the fuzz smoke harness. M0.9, which publishes the crate names on
-crates.io, waits on the maintainer.
+layering, license headers, `unsafe` code, and the feature list. The
+fuzzer, `softshell-fuzz`, feeds mutated input to the JSON and JSONC
+parsers for a set time, through `cargo xtask fuzz-smoke`. The other
+crates are still stubs. The next task
+is M0.8, the CI workflow on four runners. M0.9, which publishes the
+crate names on crates.io, waits on the maintainer.
 The design, the decisions behind it, and the task-by-task plan are in
 [`docs/`](docs):
 

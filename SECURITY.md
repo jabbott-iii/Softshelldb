@@ -32,9 +32,9 @@ Include as much of this as you can:
 - The OS and its version, the CPU architecture and the filesystem.
 - The input that triggers it: attach a small database directory, file,
   document, or query to the private report rather than linking to it.
-- The steps to reproduce it, or a proof of concept. A failing test, or a
-  finding from `cargo xtask fuzz-smoke` or `cargo xtask crash` once
-  roadmap tasks M0.7 and M3.8 add them, is ideal.
+- The steps to reproduce it, or a proof of concept. A failing test, a
+  finding from `cargo xtask fuzz-smoke`, or one from `cargo xtask crash`
+  once roadmap task M3.8 adds it, is ideal.
 - The impact: what an attacker has to control, and what they gain.
 - A suggested fix, if you have one.
 

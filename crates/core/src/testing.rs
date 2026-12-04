@@ -13,8 +13,8 @@
 // limitations under the License.
 
 //! The test harness: seeded property tests ([`check`], [`check_sized`])
-//! and approximate float comparison ([`assert_approx!`]). Roadmap task
-//! M0.7 will add the fuzz driver to the `softshell-fuzz` crate, not here.
+//! and approximate float comparison ([`assert_approx!`]). The fuzz driver,
+//! built in roadmap task M0.7, is in the `softshell-fuzz` crate, not here.
 //!
 //! ```
 //! use softshell_core::testing::check;

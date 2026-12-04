@@ -15,13 +15,14 @@
 #![forbid(unsafe_code)]
 
 //! `cargo xtask`, the workspace's build automation: the nine guardrail
-//! checks of `cargo xtask ci`, and each one alone.
+//! checks of `cargo xtask ci`, each one alone, and `fuzz-smoke`, which runs
+//! the fuzzer in `fuzz/`.
 //!
 //! Its design is in "`xtask`" in `docs/subsystems/cli-and-tools.md`, and
 //! the checks are listed in "Guardrail checks" in `docs/04-quality.md`.
-//! Roadmap tasks M0.7, M3.8, M4.5, and M8.2 will add the fuzz smoke, crash,
-//! benchmark, and soak commands. It never uploads, publishes, reads a
-//! secret, or reaches the network: every cargo command it runs is offline.
+//! Roadmap tasks M3.8, M4.5, and M8.2 will add the crash, benchmark, and
+//! soak commands. It never uploads, publishes, reads a secret, or reaches
+//! the network: every cargo command it runs is offline.
 //!
 //! Exit status: 0 when every check passed, 1 when a check found a problem
 //! or could not run, 2 for a command line it does not understand.
@@ -72,6 +73,9 @@ commands:
   clippy    cargo clippy, warnings as errors
   doc       cargo doc, warnings as errors
   test      cargo test --workspace
+  fuzz-smoke [--target <t>] [--secs <n>] [--seed <s>]
+            each fuzz target, or only <t>, for <n> seconds (default 60),
+            built in release mode; findings go to fuzz/crashes/
   help      this text
 
 Exit status: 0 when every check passed, 1 when one found a problem or
@@ -237,6 +241,62 @@ enum Request {
     Help,
     Ci,
     One(Step),
+    FuzzSmoke(FuzzOptions),
+}
+
+/// The options `fuzz-smoke` passes on to the fuzzer, which checks them.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct FuzzOptions {
+    target: Option<String>,
+    secs: Option<u64>,
+    seed: Option<u64>,
+}
+
+/// `fuzz-smoke`: the fuzzer, built in release mode and run with `options`.
+/// The `--key=value` form keeps a value that starts with `-` a value.
+fn fuzz_command(workspace: &Workspace, options: &FuzzOptions) -> Command {
+    let mut command = workspace.cargo();
+    command.args([
+        "run",
+        "--release",
+        "--offline",
+        "--locked",
+        "-p",
+        "softshell-fuzz",
+        "--",
+    ]);
+    if let Some(target) = &options.target {
+        command.arg(format!("--target={target}"));
+    }
+    if let Some(secs) = options.secs {
+        command.arg(format!("--secs={secs}"));
+    }
+    if let Some(seed) = options.seed {
+        command.arg(format!("--seed={seed}"));
+    }
+    command
+}
+
+/// Runs the fuzzer with its output shown. When it doesn't understand its
+/// command line, such as an unknown target, it says why and exits with
+/// status 2, which this passes on.
+fn fuzz_smoke(workspace: &Workspace, options: &FuzzOptions) -> ExitCode {
+    say!("== fuzz-smoke");
+    match fuzz_command(workspace, options).status() {
+        Ok(status) if status.success() => {
+            say!("== fuzz-smoke: passed");
+            ExitCode::SUCCESS
+        }
+        Ok(status) if status.code() == Some(2) => ExitCode::from(2),
+        Ok(status) => {
+            say!("== fuzz-smoke: failed ({status})");
+            ExitCode::FAILURE
+        }
+        Err(err) => {
+            say!("error: running cargo: {err}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 fn parse(mut args: Args) -> Result<Request, CliError> {
@@ -249,6 +309,11 @@ fn parse(mut args: Args) -> Result<Request, CliError> {
     let request = match name.as_str() {
         "help" => Request::Help,
         "ci" => Request::Ci,
+        "fuzz-smoke" => Request::FuzzSmoke(FuzzOptions {
+            target: args.value("--target")?,
+            secs: args.value("--secs")?,
+            seed: args.value("--seed")?,
+        }),
         _ => Step::ALL
             .into_iter()
             .find(|step| step.name() == name)
@@ -278,6 +343,7 @@ fn main() -> ExitCode {
             return ExitCode::SUCCESS;
         }
         Request::One(step) => step.run(&workspace),
+        Request::FuzzSmoke(options) => return fuzz_smoke(&workspace, &options),
         Request::Ci => {
             say!("== ci: checking {}", workspace.root().display());
             let failed = failed_steps(&Step::ALL, |step| step.run(&workspace));
@@ -337,6 +403,72 @@ mod tests {
             parsed(&["deps", "extra"]),
             Err(CliError::UnexpectedArgument("extra".to_owned()))
         );
+        assert_eq!(
+            parsed(&["deps", "--secs", "1"]),
+            Err(CliError::UnknownOption("--secs".to_owned()))
+        );
+    }
+
+    #[test]
+    fn fuzz_smoke_command_lines() {
+        assert_eq!(
+            parsed(&["fuzz-smoke"]),
+            Ok(Request::FuzzSmoke(FuzzOptions::default()))
+        );
+        assert_eq!(
+            parsed(&["fuzz-smoke", "--target", "json", "--secs", "30", "--seed=7"]),
+            Ok(Request::FuzzSmoke(FuzzOptions {
+                target: Some("json".to_owned()),
+                secs: Some(30),
+                seed: Some(7),
+            }))
+        );
+        assert_eq!(parsed(&["fuzz-smoke", "-h"]), Ok(Request::Help));
+        assert!(matches!(
+            parsed(&["fuzz-smoke", "--secs", "-5"]),
+            Err(CliError::InvalidValue { option, .. }) if option == "--secs"
+        ));
+        assert_eq!(
+            parsed(&["fuzz-smoke", "--minutes", "5"]),
+            Err(CliError::UnknownOption("--minutes".to_owned()))
+        );
+        assert_eq!(
+            parsed(&["fuzz-smoke", "json"]),
+            Err(CliError::UnexpectedArgument("json".to_owned()))
+        );
+    }
+
+    #[test]
+    fn fuzz_smoke_runs_the_fuzzer_in_release_mode_with_the_options_given() {
+        let workspace = Workspace::new();
+        let args = |options: &FuzzOptions| -> Vec<String> {
+            fuzz_command(&workspace, options)
+                .get_args()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect()
+        };
+        let base = [
+            "run",
+            "--release",
+            "--offline",
+            "--locked",
+            "-p",
+            "softshell-fuzz",
+            "--",
+        ];
+        assert_eq!(args(&FuzzOptions::default()), base);
+        let options = FuzzOptions {
+            target: Some("-odd".to_owned()),
+            secs: Some(0),
+            seed: Some(u64::MAX),
+        };
+        let mut expected: Vec<String> = base.iter().map(|&arg| arg.to_owned()).collect();
+        expected.extend([
+            "--target=-odd".to_owned(),
+            "--secs=0".to_owned(),
+            "--seed=18446744073709551615".to_owned(),
+        ]);
+        assert_eq!(args(&options), expected);
     }
 
     #[test]
@@ -401,7 +533,8 @@ mod tests {
             .map(|step| cargo_command(&workspace, step))
             .collect();
         commands.push(Metadata::command(&workspace));
-        assert_eq!(commands.len(), 5);
+        commands.push(fuzz_command(&workspace, &FuzzOptions::default()));
+        assert_eq!(commands.len(), 6);
         for command in &commands {
             let args: Vec<_> = command.get_args().collect();
             assert_eq!(
@@ -432,6 +565,7 @@ mod tests {
             );
         }
         assert!(USAGE.contains("\n  ci "));
+        assert!(USAGE.contains("\n  fuzz-smoke "));
         assert!(USAGE.contains("\n  help "));
     }
 }

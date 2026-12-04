@@ -63,9 +63,9 @@
     {
       "name": "Fuzzed decoders",
       "area": "Quality",
-      "summary": "Every decoder of bytes from disk or from callers will have a fuzz target that feeds it mutated input, so a crafted file or document returns an error instead of crashing or hanging the engine.",
+      "summary": "The JSON and JSONC parsers have fuzz targets, which `cargo xtask fuzz-smoke` feeds mutated input for a set time. Each target checks its own answers, and any input that panics, hangs, or answers wrong is saved so it can be replayed. M8.1 will run every decoder's target for at least an hour with no findings, so a crafted file or document returns an error instead of crashing or hanging the engine.",
       "tasks": ["M0.7", "M8.1"],
-      "ticked": []
+      "ticked": ["M0.7"]
     },
     {
       "name": "Durable files on three OSes",

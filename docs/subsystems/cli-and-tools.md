@@ -161,27 +161,47 @@ hold data. The fixture workspaces of `xtask`'s own tests break the rules on purp
 
 ## The fuzzer
 
-M0.7 builds the driver, the `json` and `jsonc` targets, and `cargo xtask fuzz-smoke`; each later decoder's task
-adds its target and seeds; M8.1 runs every target for hours. The `softshell-fuzz` crate in `fuzz/`
-holds a driver and a table of targets, each a function from bytes to `Result` that calls one
-decoder. `xtask` runs it as `cargo run --release --offline --locked -p softshell-fuzz -- <args>`.
+Built in M0.7 as this section describes: the driver, the `json` and `jsonc` targets, and
+`cargo xtask fuzz-smoke`. Each later decoder's task adds its target and seeds, and M8.1 runs every
+target for at least an hour. The `softshell-fuzz` crate in `fuzz/` is a binary with three modules:
+`targets`, a table of targets, each a function from bytes to `Result` that calls one decoder;
+`mutate`, which makes the inputs; and `driver`, which runs them. `xtask` runs it as
+`cargo run --release --offline --locked -p softshell-fuzz -- <args>`.
 
-- Each target first runs every seed in `fuzz/corpus/<target>/` unchanged. Then each input is a
-  random seed with 1–16 random mutations: bit flips, inserted or deleted bytes, splices of two
-  seeds, changed length fields, and boundary integers such as 0, 255, 65,535, and `u64::MAX`.
-  Mutations come from a PCG32 seeded by `--seed`, so a run replays exactly.
-- Each input runs inside `std::panic::catch_unwind`. A watchdog thread ends the run if one input
-  takes over 2 seconds, which counts as a hang.
-- A failing input goes to `fuzz/crashes/<target>/<panic|hang|error>-<hash>.bin`, which Git
-  ignores. Copying a minimized version into `fuzz/corpus/<target>/` keeps it as a regression
-  seed. Before each input, the driver overwrites `fuzz/crashes/<target>/last-input.bin`, so an
-  abort, such as running out of memory, still leaves the input that caused it.
+- Each target first runs every seed in `fuzz/corpus/<target>/` unchanged, in file-name order. A
+  target with no seeds stops the run with an error. Then each input is a random seed with 1–16
+  random mutations: bit flips; inserted bytes, random or copied from the input, and deleted ones;
+  splices of two seeds; changed length fields, where a varint or a fixed-width integer of 1, 2,
+  4, or 8 bytes moves up or down by 1–16; and boundary integers such as 0, 255, 65,535, and
+  `u64::MAX`, written over a fixed-width field or inserted as a varint or as decimal text. No
+  mutation makes an input longer than 64 KiB.
+- Mutations come from a PCG32 seeded by `--seed`, on a stream that the target's name picks, so a
+  run replays exactly, and `--target <t>` replays what `<t>` did in a run of every target. Without
+  `--seed`, the seed comes from the clock, and the first line of each target's output names it.
+- Each input runs on a worker thread inside `std::panic::catch_unwind`. The driver waits at most
+  2 seconds for its outcome; an input that takes longer counts as a hang. A hang ends the run,
+  because the worker is still running that input and a thread can't be stopped from outside; the
+  process ends it by exiting.
+- Each target stops at its first finding. The failing input goes to
+  `fuzz/crashes/<target>/<panic|hang|error>-<hash>.bin`, where `<hash>` is the input's FNV-1a
+  hash in 16 hex digits, and the output names the file. Git ignores `fuzz/crashes/`. Copying a
+  minimized version into `fuzz/corpus/<target>/` keeps it as a regression seed, which `--secs 0`
+  reruns with no mutations.
+- Before each input, the driver overwrites `fuzz/crashes/<target>/last-input.bin`, so an abort,
+  such as a stack overflow or running out of memory, still leaves the input that caused it. The
+  driver removes the file when the target's run ends, so it is there only after an abort.
 - The fuzzer can't count allocations: a counting allocator needs `unsafe impl GlobalAlloc`, which
   ADR-0003 forbids. `Limits` checks in every decoder (ADR-0017) bound allocations instead.
 - A target that can check its own answer does: a decoder re-encodes and compares, keycode checks
-  its order against the value comparison, and SLZ decompresses its own output.
-- `--secs` sets the time per target, 60 by default. Without `--target`, every target runs in
-  turn.
+  its order against the value comparison, and SLZ decompresses its own output. `json` and `jsonc`
+  read the input as UTF-8, with each invalid byte replaced by U+FFFD. Each parsed value must write
+  as compact JSON that reads back identical and writes the same text again. Tight limits (depth 4,
+  4,096 bytes, strings of 16 bytes, and 8 entries) may only turn a value into a limit error. And
+  `jsonc` must read every text that JSON accepts as the same value.
+- `--secs` sets the time each target spends on mutated inputs after its seeds: 60 by default, and
+  0 for the seeds alone. Without `--target`, every target runs in turn. The fuzzer exits with code
+  0 when nothing was found, 1 for a finding or a run that couldn't go on, and 2 for a command line
+  it doesn't understand, which `cargo xtask fuzz-smoke` passes on.
 
 | Target | Decoder | Task |
 | :- | :- | :- |
@@ -306,11 +326,11 @@ maintainer pushes a tag; `xtask` itself never publishes.
 | Invariant | Test | Task |
 | :- | :- | :- |
 | 1, 9 | `xtask/tests/checks.rs`: runs the built binary against one fixture workspace under `xtask/tests/fixtures/` per rule broken: a registry dependency, a forbidden layer edge, a missing header, a crate root without `#![forbid(unsafe_code)]`, `unsafe` in a doc example, and a ticked task with no feature. Each check must print its exact output, naming only the planted file, and `ci` on a fixture that breaks all five source checks must name each and still run the four cargo checks. The unit tests beside each check cover its other rules | M0.6 |
-| 2 | `every_cargo_call_is_offline`: a unit test over every cargo command `xtask` runs, the four cargo checks and `cargo metadata` | M0.6 |
+| 2 | `every_cargo_call_is_offline`: a unit test over every cargo command `xtask` runs: the four cargo checks, `cargo metadata`, and the `cargo run` of `fuzz-smoke` (M0.7) | M0.6 |
 | 3 | `check_leaves_directory_unchanged`: hashes every file before and after `softshell check` | M4.6 |
 | 4 | `crates/cli/tests/exit_codes.rs`: runs the built binary (`env!("CARGO_BIN_EXE_softshell")`) against a corrupted database, a locked one, a bad command line, and a bad import line | M4.6, extended by M6.7 |
 | 5 | `export_then_import_round_trips` | M6.7 |
-| 6 | `saved_finding_replays`, with a target that panics on one known input | M0.7 |
+| 6 | `saved_finding_replays` in `fuzz/src/driver.rs`, with a target that panics on one known input, the empty one: the input the fuzzer saves, kept as a seed, fails the same way with no mutations. `fuzz/tests/cli.rs` runs the built binary on copies of the real seeds | M0.7 |
 | 7 | `crash_runner_catches_lost_ack`: runs `crash-workload --ack-early`, a self-test mode that prints each `ack` before its commit runs, and requires a finding | M3.8 |
 | 8 | `budgets_match_overview`: compares `bench/src/budgets.rs` with the overview's Budgets table | M4.5 |
 

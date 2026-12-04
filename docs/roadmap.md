@@ -270,7 +270,33 @@ crates.io).
   - Verify: `cargo xtask ci` (expect `== ci: all 9 checks passed`);
     `cargo test -p xtask --offline --locked` (expect every result `ok`)
 
-- [ ] **M0.7 — fuzz + xtask: the fuzz smoke harness**
+- [x] **M0.7 — fuzz + xtask: the fuzz smoke harness**
+  - Note: 2026-12-03: built and verified on Linux x86_64 with rustc 1.100.1. With 60 s each and
+    no findings, `cargo xtask fuzz-smoke` ran 1,540,594 inputs through `json` in 71.8 s and 877,995
+    through `jsonc` in 63.7 s. Another program kept the disk busy during these runs: two 10 s runs
+    of `json` with the same seed ran 202,068 and 87,378 inputs. So treat these counts as low, not as
+    the fuzzer's speed. A run's time can pass `--secs` because the deadline is checked between
+    inputs, and the printed time includes the cleanup after the last one. `softshell-fuzz` has 43
+    unit tests and 5 integration tests, and `xtask` has 75 unit tests and 8 integration tests.
+  - Note: 2026-12-03: where the code settled what the spec left open, now described in
+    [`subsystems/cli-and-tools.md`](subsystems/cli-and-tools.md):
+    - The `--secs` budget is for mutated inputs and starts after the seeds; `--secs 0` runs the
+      seeds alone. Without `--seed`, the seed comes from the clock and is printed.
+    - Each input gets 1–16 mutations and is at most 64 KiB. Each target's PCG32 stream is the
+      FNV-1a hash of its name, so `--target <t>` replays what `<t>` did in a run of every target.
+    - Each target stops at its first finding. A hang ends the whole run, because the worker thread
+      still running the input can't be stopped. A target without seeds stops the run with an
+      error.
+    - `json` and `jsonc` check that each value writes as compact JSON that reads back identical,
+      that tight limits only add limit errors, and that JSONC reads a JSON text as JSON does.
+    - The fuzzer exits with 0 for no findings, 1 for a finding or a run that couldn't go on, and 2
+      for a command line it doesn't understand.
+  - Note: 2026-12-03: as the spec requires, the driver rewrites `last-input.bin` before every
+    input, which costs three file system calls per input. Under heavy disk writes on ext4, a trace
+    showed one `unlink` of that file blocked for 5.8 s. The 2 s hang timer covers only the
+    target's own run, so a stalled file call slows a run but isn't reported as a hang. A stall of
+    the worker thread itself longer than 2 s, such as a page fault under memory pressure, would
+    be.
   - Depends: M0.6
   - Do:
     - Build the fuzz driver and its target table in `softshell-fuzz`, and
@@ -299,6 +325,12 @@ crates.io).
     tests run Git and nested cargo commands in fixture workspaces, and expect `/` in the paths
     the checks print. A Windows checkout with `core.autocrlf` turns the fixtures' line endings
     into `\r\n`, which the source checks read, but which no run has tested yet.
+  - Note (from M0.7): 2026-12-03: `cargo xtask fuzz-smoke` builds `softshell-fuzz` with the
+    release profile, a build of its own beside `cargo xtask ci`'s, then runs the targets one after
+    another, each for `--secs` after its seeds. So `--secs 30` over `json` and `jsonc` takes a
+    little over a minute after the build. On a finding it exits with 1 and leaves the input in
+    `fuzz/crashes/<target>/`, which the workflow could upload as an artifact. Its tests have run
+    only on Linux; the paths it prints are built with `/` on every OS.
   - Depends: M0.7
   - Do:
     - Add `.github/workflows/ci.yml` as "CI" in [`04-quality.md`](04-quality.md) and

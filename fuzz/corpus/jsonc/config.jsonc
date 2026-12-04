@@ -1,0 +1,11 @@
+// softshellDB settings
+{
+  // where the data lives
+  "dir": "/var/lib/softshell",
+  "sync": "always", /* or "never" */
+  "limits": {
+    "max_depth": 64,
+    "max_entries": 1000000,
+  },
+  "tags": ["a", "b",],
+}
