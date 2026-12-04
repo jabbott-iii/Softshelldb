@@ -1,0 +1,12 @@
+// The roadmap ticks M0.1, but this list was written before it did.
+{
+  "features": [
+    {
+      "name": "Skeleton",
+      "area": "Foundation",
+      "summary": "The workspace will build.",
+      "tasks": ["M0.1"],
+      "ticked": []
+    }
+  ]
+}

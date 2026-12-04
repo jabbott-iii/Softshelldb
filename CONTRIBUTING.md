@@ -114,10 +114,9 @@ says how strict each one must be.
 
 ## Checks
 
-Run these before every pull request. None of them exists yet:
-`cargo xtask ci` comes with roadmap task M0.6, `fuzz-smoke` with M0.7,
-`crash` with M3.8, and `bench` with M4.5, and `cargo xtask help` will list
-what there is.
+Run these before every pull request. `fuzz-smoke` comes with roadmap task
+M0.7, `crash` with M3.8, and `bench` with M4.5; `cargo xtask help` lists
+the commands that exist.
 
 | Command | When |
 | :- | :- |
@@ -126,26 +125,20 @@ what there is.
 | `cargo xtask crash --exhaustive` | A change to `storage`, `txn` or `platform` |
 | `cargo xtask bench <filter>` | Performance work (paste before and after) |
 
-From M0.6, `cargo xtask ci` prints each check's result, and a passing run
-ends with this line:
+`cargo xtask ci` prints each check's result, and a passing run ends with
+this line:
 
 ```text
 == ci: all 9 checks passed
 ```
 
-Until M0.6, run the three commands that "Check commands" in
-[`.claude/rules/rust.md`](.claude/rules/rust.md) gives instead of
-`cargo xtask ci`. They need the workspace, which roadmap task M0.1
-creates:
+A failing run prints each problem with its file, and its line where there
+is one, and its last line names every check that failed. To rerun one
+check alone, name it:
 
 ```bash
-cargo fmt --all --check
-cargo clippy --workspace --all-targets --offline --locked -- -D warnings
-cargo test --workspace --offline --locked
+cargo xtask headers
 ```
-
-A change is ready when `cargo fmt` prints nothing, Clippy prints no
-warning, and every `test result:` line says `ok`.
 
 ## Commit messages
 
@@ -210,7 +203,7 @@ softshellDB is licensed under the Apache License, Version 2.0
 you submit is under the same license, with no further terms: there is no
 sign-off and no contributor license agreement. Every new source file starts
 with the license header that ADR-0004 (an Apache-2.0 header on every source
-file) specifies, which `cargo xtask headers` checks from roadmap task M0.6.
+file) specifies, which `cargo xtask headers` checks.
 
 ## Code of conduct
 

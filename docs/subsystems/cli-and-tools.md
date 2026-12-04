@@ -103,10 +103,12 @@ goes on; at the end of input it exits with code 0.
 
 `xtask` is the build automation, run as `cargo xtask <command>`. It depends only on
 `softshell-core` and `softshell-codec` (ADR-0005), and runs everything else through `cargo`. It
-never reaches the network, publishes, or reads a secret: every `cargo` command it runs passes
-`--offline`, and every one that resolves dependencies also passes `--locked`. It lists files with
-`git ls-files`, so it runs in a Git checkout, and reads `cargo metadata` with the project's own
-JSON parser.
+never reaches the network, publishes, or reads a secret: every `cargo` command it runs has
+`CARGO_NET_OFFLINE=true` in its environment, and every one but `cargo fmt`, which has no such
+flags, also passes `--offline` and `--locked`. It lists files with `git ls-files`, tracked files
+and untracked ones that aren't ignored, so it runs in a Git checkout. It reads the members'
+manifests with `cargo metadata --no-deps` and the project's own JSON parser, and reads
+`Cargo.lock` as written, so no check needs the registry cache.
 
 | Command | Purpose | Task |
 | :- | :- | :- |
@@ -122,19 +124,24 @@ Exit codes: 0 when every check passed, 1 when a check found a problem or couldn'
 a command line it doesn't understand. Cargo's own code 101 means `xtask` itself failed to build or
 panicked.
 
+M0.6 built `ci`, `help`, and the nine checks as this section and the next describe. The
+workspace `xtask` checks is the parent of `CARGO_MANIFEST_DIR`, which `cargo run` sets, so its
+tests point the built binary at a fixture workspace by setting that variable.
+
 ### `cargo xtask ci`
 
 `ci` runs the nine checks below, the quick ones first, and keeps going after a failure so one run
-reports everything. Each check prints a line `== <check>` before its output. A passing run ends
-with `== ci: all 9 checks passed`; a failing one ends with `== ci: <k> of 9 checks failed:
-<names>`.
+reports everything. Each check prints a line `== <check>`, then each problem it finds as
+`<file>: <message>` or `<file>:<line>: <message>`, then `<n> problem(s)` or `ok`. The cargo checks
+show cargo's own output instead of problems. A passing run ends with `== ci: all 9 checks
+passed`; a failing one ends with `== ci: <k> of 9 checks failed: <names>`.
 
 | Check | Fails when |
 | :- | :- |
-| `deps` | `Cargo.lock` holds a package whose source isn't a workspace path (a registry or a Git URL); a manifest declares such a dependency; a `Cargo.toml` or `Cargo.lock` exists outside the root and the members; the root uses `[patch]` or `[replace]`; `.cargo/config.toml` holds anything but the `xtask` alias; or a Git submodule exists. A crate the user approves later goes in `xtask/deps-allowlist.txt` with its exact version and the ADR that approved it; the file starts empty (ADR-0002) |
-| `layers` | A crate depends, as a normal, dev, or build dependency on any target, on a workspace crate its row of the dependency matrix doesn't list, or a member has no row. `xtask` reads the matrix from the table in `docs/01-architecture.md`, so the document is its only copy |
-| `headers` | A tracked `.rs` file, script, or workflow doesn't start with the Apache-2.0 header (ADR-0004), or has it changed. Markdown, TOML, JSON and JSONC data, fixtures, and fuzz seeds are exempt |
-| `unsafe` | `[workspace.lints]` doesn't set `unsafe_code = "forbid"`; a member lacks `[lints] workspace = true`; a crate root lacks `#![forbid(unsafe_code)]`; or the `unsafe` keyword, `asm!`, `global_asm!`, or a `#[path]` or `include!` that leaves the crate appears anywhere in a tracked `.rs` file, doc examples included, which the compiler's lint doesn't see |
+| `deps` | `Cargo.lock` holds a package that isn't a member (from a registry, a Git URL, or a path outside the members); a manifest declares a dependency that isn't a path dependency on a member; a `Cargo.toml` or `Cargo.lock` exists outside the root and the members; the root uses `[patch]` or `[replace]`; `.cargo/config.toml` holds anything but the `xtask` alias, or `.cargo/config` exists; or a Git submodule exists. A crate the user approves later goes in `xtask/deps-allowlist.txt` as `<name> <version> ADR-NNNN`, citing an `Accepted` ADR, and manifests must require it at exactly that version (`= x.y.z`); the file starts empty (ADR-0002) |
+| `layers` | A crate depends, as a normal, dev, or build dependency on any target, on a workspace crate its row of the dependency matrix doesn't list; a member has no row, or is in another directory than its row names; or a row names no member. `xtask` reads the matrix from the table in `docs/01-architecture.md`, so the document is its only copy |
+| `headers` | A `.rs` file, script (`.sh`, `.ps1`, `.py`, or a `Makefile`), or workflow doesn't start with the Apache-2.0 header (ADR-0004), after a shebang line if it has one, or has it changed. Markdown, TOML, JSON and JSONC data, fixtures, and fuzz seeds are exempt |
+| `unsafe` | `[workspace.lints]` doesn't set `unsafe_code = "forbid"`; a member lacks `[lints] workspace = true`, sets lints of its own, or isn't on edition 2024; a crate root (the root of any target but a test, benchmark, or example) lacks `#![forbid(unsafe_code)]`; the `unsafe` keyword, `asm!`, `global_asm!`, or `naked_asm!` appears anywhere in a `.rs` file, including doc examples and the Markdown a crate includes as docs with `include_str!`, which the compiler's lint doesn't see; the `unsafe_code` lint is named anywhere but in a `deny` or `forbid` list; or a `#[path]` or `include!` names anything but a relative `.rs` file inside the crate |
 | `features` | A ticked task in `docs/roadmap.md` belongs to no feature in `docs/features.jsonc`, a feature's `ticked` list disagrees with the roadmap, a feature names a task the roadmap lacks or misses a field, or a roadmap line looks like a task but doesn't parse |
 | `fmt` | `cargo fmt --all --check` finds unformatted code |
 | `clippy` | `cargo clippy --workspace --all-targets --offline --locked -- -D warnings` warns |
@@ -142,7 +149,15 @@ with `== ci: all 9 checks passed`; a failing one ends with `== ci: <k> of 9 chec
 | `test` | `cargo test --workspace --offline --locked` fails |
 
 `unsafe` uses a small Rust lexer of its own, so the word in a comment or a string doesn't count,
-and the word in a doc example does.
+and the word in a doc example does. Edition 2024 matters to it because that edition requires the
+`unsafe` keyword on `#[no_mangle]`, `#[export_name]`, `#[link_section]`, and extern blocks, which
+earlier editions accept without it. So that it reads what the compiler reads, `unsafe` also
+fails on a source file that is a symbolic link, a target whose root isn't a `.rs` file inside its
+package, and a macro that gives a module its attributes from a fragment or calls a macro it is
+given.
+
+The five source checks skip `tests/fixtures/`, `fuzz/corpus/`, and `xtask/tests/fixtures/`, which
+hold data. The fixture workspaces of `xtask`'s own tests break the rules on purpose.
 
 ## The fuzzer
 
@@ -274,7 +289,8 @@ maintainer pushes a tag; `xtask` itself never publishes.
 
 1. `cargo xtask ci` exits with code 0 only when all nine checks pass, and runs all nine even when
    one fails.
-2. `xtask` never reaches the network: every `cargo` command it runs passes `--offline`.
+2. `xtask` never reaches the network: every `cargo` command it runs has `CARGO_NET_OFFLINE=true`
+   in its environment, and passes `--offline` when the command has that flag.
 3. `softshell check` and `softshell stats` never change a file in the database directory.
 4. `softshell` exits with the code its error's kind maps to.
 5. Exporting a collection and importing the file into an empty collection gives the same
@@ -289,8 +305,8 @@ maintainer pushes a tag; `xtask` itself never publishes.
 
 | Invariant | Test | Task |
 | :- | :- | :- |
-| 1, 9 | `xtask/tests/checks.rs`: one fixture workspace under `xtask/tests/fixtures/` per rule broken, such as a registry dependency, a forbidden layer edge, a missing header, `unsafe` in a doc example, and a ticked task with no feature; each check must fail with its exact message, and `ci` must report every failure | M0.6 |
-| 2 | `every_cargo_call_is_offline`: a unit test over the table of commands `xtask` runs | M0.6 |
+| 1, 9 | `xtask/tests/checks.rs`: runs the built binary against one fixture workspace under `xtask/tests/fixtures/` per rule broken: a registry dependency, a forbidden layer edge, a missing header, a crate root without `#![forbid(unsafe_code)]`, `unsafe` in a doc example, and a ticked task with no feature. Each check must print its exact output, naming only the planted file, and `ci` on a fixture that breaks all five source checks must name each and still run the four cargo checks. The unit tests beside each check cover its other rules | M0.6 |
+| 2 | `every_cargo_call_is_offline`: a unit test over every cargo command `xtask` runs, the four cargo checks and `cargo metadata` | M0.6 |
 | 3 | `check_leaves_directory_unchanged`: hashes every file before and after `softshell check` | M4.6 |
 | 4 | `crates/cli/tests/exit_codes.rs`: runs the built binary (`env!("CARGO_BIN_EXE_softshell")`) against a corrupted database, a locked one, a bad command line, and a bad import line | M4.6, extended by M6.7 |
 | 5 | `export_then_import_round_trips` | M6.7 |

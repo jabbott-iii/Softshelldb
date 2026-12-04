@@ -3,9 +3,8 @@
 // Each feature names the roadmap tasks that build it (`docs/roadmap.md`). A
 // feature is shipped when all of its tasks are ticked, in progress when some
 // are, and planned when none are. Every task belongs to at least one feature.
-// `cargo xtask features` (roadmap task M0.6) will fail when a ticked task
-// belongs to no feature, or when a feature's `ticked` list disagrees with the
-// roadmap.
+// `cargo xtask features` fails when a ticked task belongs to no feature, or
+// when a feature's `ticked` list disagrees with the roadmap.
 //
 // - `name`: a few words.
 // - `area`: Foundation, Storage, Transactions, Key-value, Documents, Graph,
@@ -22,16 +21,16 @@
     {
       "name": "No third-party crates and no unsafe code",
       "area": "Quality",
-      "summary": "softshellDB builds from this workspace's 13 crates and the Rust standard library alone, and every crate forbids `unsafe` code, both through the workspace's lints and in its own crate root. `cargo xtask deps` will fail when a crate from outside the workspace appears, and `cargo xtask unsafe` will fail when a crate stops forbidding `unsafe` code.",
+      "summary": "softshellDB builds from this workspace's 13 crates and the Rust standard library alone, and every crate forbids `unsafe` code, both through the workspace's lints and in its own crate root. `cargo xtask deps` fails when a crate from outside the workspace appears in a manifest or in `Cargo.lock`, and `cargo xtask unsafe` fails when a crate stops forbidding `unsafe` code or contains it, doc examples included.",
       "tasks": ["M0.1", "M0.6"],
-      "ticked": ["M0.1"]
+      "ticked": ["M0.1", "M0.6"]
     },
     {
       "name": "Guardrails on every push",
       "area": "Quality",
-      "summary": "`cargo xtask ci` will format, lint, test, and document the workspace, and check its dependencies, layering, license headers, `unsafe` policy, and this feature list. CI will run it on Linux, macOS, and Windows for every push and pull request.",
+      "summary": "`cargo xtask ci` checks the workspace's formatting, lints, tests, docs, dependencies, layering, license headers, `unsafe` policy, and this feature list, and names every check that failed in one run. CI will run it on Linux, macOS, and Windows for every push and pull request.",
       "tasks": ["M0.6", "M0.8"],
-      "ticked": []
+      "ticked": ["M0.6"]
     },
     {
       "name": "Crate names on crates.io",

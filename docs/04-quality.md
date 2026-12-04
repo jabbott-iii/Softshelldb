@@ -69,14 +69,15 @@ even after one fails and names the failed ones at the end.
 | `fmt` | `cargo fmt --all --check` finds unformatted code | M0.6 |
 | `clippy` | `cargo clippy --workspace --all-targets --offline --locked -- -D warnings` warns | M0.6 |
 | `test` | `cargo test --workspace --offline --locked` fails | M0.6 |
-| `doc` | `cargo doc --workspace --no-deps` warns, with `RUSTDOCFLAGS="-D warnings"` | M0.6 |
+| `doc` | `cargo doc --workspace --no-deps --offline --locked` warns, with `RUSTDOCFLAGS="-D warnings"` | M0.6 |
 | `deps` | `Cargo.lock` or a manifest names a package from outside the workspace (ADR-0002) | M0.6 |
 | `layers` | A crate depends on a workspace crate its row of the dependency matrix doesn't allow (ADR-0005) | M0.6 |
 | `headers` | A source file lacks the Apache-2.0 header (ADR-0004) | M0.6 |
 | `unsafe` | A crate root lacks `#![forbid(unsafe_code)]`, a member lacks `[lints] workspace = true`, or the workspace's `unsafe_code` lint isn't `forbid` (ADR-0003) | M0.6 |
 | `features` | `docs/features.jsonc` disagrees with the roadmap's ticks | M0.6 |
 
-Until M0.6 builds `xtask`, run the commands in "Check commands" in `.claude/rules/rust.md`.
+`cargo xtask <check>` runs one check alone. "`cargo xtask ci`" in
+[`subsystems/cli-and-tools.md`](subsystems/cli-and-tools.md) says exactly what each check reports.
 
 ## CI
 

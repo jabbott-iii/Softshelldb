@@ -1,0 +1,12 @@
+// M0.2 is ticked in the roadmap but belongs to no feature.
+{
+  "features": [
+    {
+      "name": "Skeleton and hashes",
+      "area": "Foundation",
+      "summary": "The workspace builds. Hashes will come next.",
+      "tasks": ["M0.1", "M0.3"],
+      "ticked": ["M0.1"]
+    }
+  ]
+}

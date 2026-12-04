@@ -53,4 +53,5 @@ task named.
   table above in one change.
 - `cargo xtask layers`, from M0.6, fails when a crate depends on a workspace crate that its row of
   the dependency matrix in `docs/01-architecture.md` doesn't allow.
-- Until M0.6, read the `uses:` lines in `.github/workflows/` and run the tree command in the rule.
+- No check reads the `uses:` lines in `.github/workflows/`. Read them whenever a workflow changes,
+  as `.claude/rules/dependencies.md` says.

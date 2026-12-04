@@ -33,6 +33,7 @@ categories = ["database-implementations"]
 # each `version` equals [workspace.package].version and is bumped with it.
 [workspace.dependencies]
 softshell-core = { path = "crates/core", version = "0.1.0" }
+softshell-codec = { path = "crates/codec", version = "0.1.0" }
 
 [workspace.lints.rust]
 # `forbid` can't be overridden by an `allow` further down (ADR-0003).

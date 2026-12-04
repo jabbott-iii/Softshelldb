@@ -225,7 +225,36 @@ crates.io).
     - `value::tests::the_order_is_total` and `json_round_trips` pass.
   - Verify: `cargo test -p softshell-codec --offline --locked` (expect every result `ok`)
 
-- [ ] **M0.6 — xtask: guardrail checks and `cargo xtask ci`**
+- [x] **M0.6 — xtask: guardrail checks and `cargo xtask ci`**
+  - Note: 2026-12-03: built and verified on Linux x86_64 with rustc 1.100.1. `cargo xtask ci`
+    ran all nine checks in about 10 seconds with a warm build. `xtask` has 73 unit tests and 8
+    integration tests. The integration tests, in `xtask/tests/checks.rs`, run the built binary
+    against 7 fixture workspaces in `xtask/tests/fixtures/` and check its exact output. Each
+    fixture plants a problem beside files that pass; the `ci` fixture breaks all five source
+    checks and passes the four cargo checks.
+  - Note: 2026-12-03: where the code settled what the spec left open, now described in
+    [`subsystems/cli-and-tools.md`](subsystems/cli-and-tools.md):
+    - `deps` reads `Cargo.lock` as written, not `cargo metadata`'s resolve, so it needs neither
+      the network nor the registry cache. It also reports a path package outside the members,
+      and a `.cargo/config` file, the older name cargo still reads.
+    - `layers` also reports a matrix row with no member, and a member in another directory than
+      its row names.
+    - `unsafe` treats the root of every target but tests, benchmarks, and examples as a crate
+      root. It also requires edition 2024, where `#[no_mangle]` and extern blocks need the
+      `unsafe` keyword, and scans the Markdown a crate includes as docs with `include_str!`.
+    - `features` requires `ticked` on every feature (`[]` for none), and reads only task IDs
+      of the form `M<milestone>.<task>`.
+    - The source checks skip `tests/fixtures/`, `fuzz/corpus/`, and `xtask/tests/fixtures/`.
+  - Note: 2026-12-03: `cargo fmt` has no `--offline` flag, so `xtask` runs every cargo command
+    with `CARGO_NET_OFFLINE=true`; invariant 2 of the spec now says so. The root `Cargo.toml`'s
+    `[workspace.dependencies]` now holds `softshell-codec` too, for `xtask`.
+  - Note: 2026-12-03: the pre-reset `unsafe-audit` allowed `unsafe` in two crates, and three of
+    its tests checked those crates' rules (`// SAFETY:` comments, extern blocks, and exported
+    macros). ADR-0003 leaves no such crate, so those rules and tests aren't ported, and the
+    check's module is `no_unsafe.rs`, since a module named `unsafe_code` names the lint. The
+    pre-reset `release-no-dev` command isn't ported either: it isn't one of the nine checks,
+    and M8.5 owns that check. Fixed in passing: the ported TOML key scanner reported a string
+    that never ends one line late.
   - Depends: M0.5
   - Do:
     - Port `xtask` from commit `0460966` and build the nine checks of "Guardrail checks" in
@@ -266,6 +295,10 @@ crates.io).
     because Windows may refuse to rename an open file, and
     `clock::tests::system_times_convert_and_saturate` skips the times that a platform's
     `SystemTime` can't hold. This task's CI runs them on macOS and Windows for the first time.
+  - Note (from M0.6): 2026-12-03: `xtask` and its tests have run only on Linux. Its integration
+    tests run Git and nested cargo commands in fixture workspaces, and expect `/` in the paths
+    the checks print. A Windows checkout with `core.autocrlf` turns the fixtures' line endings
+    into `\r\n`, which the source checks read, but which no run has tested yet.
   - Depends: M0.7
   - Do:
     - Add `.github/workflows/ci.yml` as "CI" in [`04-quality.md`](04-quality.md) and
@@ -1047,6 +1080,10 @@ ADR-0018 (our own test tools).
     task adds `cargo xtask ci`, the binaries, `SHA256SUMS`, `CHANGELOG.md`, and the GitHub release
     to it. Its `crates` job publishes on any tag that names the workspace's version, so the dry
     run below needs a way to run the workflow without that job.
+  - Note (from M0.6): 2026-12-03: commit `0460966` has a pre-reset `cargo xtask release-no-dev`
+    (`xtask/src/release.rs`), which M0.6 didn't port. It uses `cargo tree` to check that a
+    release build of `softshelldb` or `softshell-cli` turns on neither the `dev` nor the
+    `fault-injection` feature.
   - Depends: M8.3, M8.4
   - Do:
     - Add `.github/workflows/release.yml` and `CHANGELOG.md`, as "Release process" in

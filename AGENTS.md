@@ -89,6 +89,6 @@ A crate depends only on the crates its row of the dependency matrix in
 
 ## Checks
 
-Until M0.6 builds `xtask`, run the commands in "Check commands" in `.claude/rules/rust.md`. After
-that, run `cargo xtask ci` before every pull request, and the other commands in "Checks" in
-[`CONTRIBUTING.md`](CONTRIBUTING.md) when your change calls for them.
+Run `cargo xtask ci` before every pull request, and the other commands in "Checks" in
+[`CONTRIBUTING.md`](CONTRIBUTING.md) when your change calls for them. `cargo xtask <check>`, such
+as `cargo xtask headers`, runs one check alone.
