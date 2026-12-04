@@ -43,9 +43,9 @@
     {
       "name": "Foundation library",
       "area": "Foundation",
-      "summary": "`softshell-core` provides what every other crate builds on: bounds-checked byte readers and writers, canonical varints, and the `Limits` that every decoder checks, with errors that name the byte offset. It will add CRC-32C, hashes, seeded random numbers, time-ordered IDs, a clock, logging, metrics, a command-line parser, and a property-test harness.",
+      "summary": "`softshell-core` provides what every other crate builds on: bounds-checked byte readers and writers, canonical varints, and the `Limits` that every decoder checks, with errors that name the byte offset. It computes CRC-32C checksums, stable and in-memory hashes, and seeded random numbers that are identical on every target. It will add time-ordered IDs, a clock, logging, metrics, a command-line parser, and a property-test harness.",
       "tasks": ["M0.2", "M0.3", "M0.4"],
-      "ticked": ["M0.2"]
+      "ticked": ["M0.2", "M0.3"]
     },
     {
       "name": "JSON and the value model",

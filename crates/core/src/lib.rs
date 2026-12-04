@@ -16,13 +16,13 @@
 
 //! `softshell-core` is the foundation that every other softshellDB crate builds on. It reads
 //! untrusted bytes without panicking, encodes and decodes variable-length integers (varints),
-//! and holds the limits that every decoder obeys.
+//! holds the limits that every decoder obeys, and computes checksums, hashes, and seeded random
+//! numbers that are identical on every target.
 //!
 //! It depends only on the standard library and contains no `unsafe` code. Applications aren't
 //! meant to use it directly: the `softshelldb` crate will build on it and re-export what callers
-//! need. Its design is in [`docs/subsystems/core.md`]. Roadmap tasks M0.3 and M0.4 will add checksums,
-//! hashes, seeded random numbers, IDs, time, logging, metrics, a command-line parser, and a
-//! property-test harness.
+//! need. Its design is in [`docs/subsystems/core.md`]. Roadmap task M0.4 will add IDs, time,
+//! logging, metrics, a command-line parser, and a property-test harness.
 //!
 //! [`docs/subsystems/core.md`]: https://github.com/jabbott-iii/softshellDB/blob/main/docs/subsystems/core.md
 //!
@@ -34,6 +34,13 @@
 //!   checks a declared size against a limit and the remaining input.
 //! - Limits: [`limits::Limits`], the sizes, depths, and counts that every decoder and query
 //!   checks.
+//! - Checksums: [`crc32c::crc32c`] and [`crc32c::extend`] compute CRC-32C, and
+//!   [`crc32c::mask`] and [`crc32c::unmask`] convert a checksum to and from the form stored on
+//!   disk.
+//! - Hashes: [`hash::fnv1a64`], whose output never changes, and [`hash::FastHashMap`] and
+//!   [`hash::FastHashSet`], deterministic in-memory maps for keys the engine chooses.
+//! - Random numbers: [`rng::Pcg32`], a seeded generator that gives the same sequence on every
+//!   target, for tests and sampling. It never produces secrets.
 //! - Errors: [`error::CoreError`] for failed reads, [`error::ErrorContext`] and
 //!   [`error::Context`] to say what was being done, and [`error::Chain`] to print an error with
 //!   its causes.
@@ -79,10 +86,16 @@
 //!   fixed-width count with [`bytes::ByteReader::check_count`].
 //! - [`limits::Limits`] may gain fields in any release, so start from [`Limits::default`] and
 //!   change the fields you need.
+//! - [`hash::FastHasher`] is predictable, so someone who chooses many keys can make them
+//!   collide. Key a map by values a caller controls in bulk with the standard library's
+//!   randomly seeded `HashMap`, or a `BTreeMap`.
 //!
 //! [`Limits::default`]: limits::Limits::default
 
 pub mod bytes;
+pub mod crc32c;
 pub mod error;
+pub mod hash;
 pub mod limits;
+pub mod rng;
 pub mod varint;

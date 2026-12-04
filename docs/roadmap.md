@@ -134,8 +134,19 @@ crates.io).
     `cargo clippy -p softshell-core --all-targets --offline --locked -- -D warnings` (expect no
     warnings)
 
-- [ ] **M0.3 — core: CRC-32C, hashes, and PCG32**
+- [x] **M0.3 — core: CRC-32C, hashes, and PCG32**
   - Note: 2026-12-02: SHA-256 isn't ported; no API tokens remain in scope (ADR-0001).
+  - Note: 2026-12-03: built and verified on Linux x86_64 with rustc 1.100.1. `crc32c.rs` is the
+    pre-reset file, unchanged. `hash.rs` and `rng.rs` differ only in their module docs: `hash`'s
+    advice on keys a caller controls now matches the spec (the standard library's randomly
+    seeded `HashMap`, or a `BTreeMap`), and `rng`'s no longer names hierarchical navigable small
+    world (HNSW) level assignment or API tokens, which ADR-0013 (the value model, without the
+    pre-reset vector type) and ADR-0001 (scope) leave out. The 20 ported tests keep their names;
+    with M0.2's, 50 unit tests and 9 doc tests pass.
+  - Note: 2026-12-03: the ported `Pcg32` also has `next_f64` and `shuffle`, and `next_u32` and
+    `next_u64` are `const fn`. "Checksums, hashes, and random numbers" in
+    [`subsystems/core.md`](subsystems/core.md) now sketches the API as built. M0.4's `id` and
+    `testing` use `Pcg32` as it is.
   - Depends: M0.2
   - Do:
     - Port `crc32c`, `hash`, and `rng` with their tests from commit `0460966`, as "Checksums,

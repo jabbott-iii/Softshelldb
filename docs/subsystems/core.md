@@ -143,22 +143,31 @@ files" in [`storage-engine.md`](storage-engine.md) describes, that test changes 
 
 ## Checksums, hashes, and random numbers
 
-M0.3 builds this, ported from commit `0460966`.
+Built in M0.3, ported from commit `0460966`.
 
 ```rust
-pub fn crc32c(bytes: &[u8]) -> u32;
-pub fn extend(crc: u32, bytes: &[u8]) -> u32;
-pub fn mask(crc: u32) -> u32;
-pub fn unmask(masked: u32) -> u32;
+// crc32c
+pub fn crc32c(data: &[u8]) -> u32;
+pub fn extend(crc: u32, data: &[u8]) -> u32;
+pub const fn mask(crc: u32) -> u32;
+pub const fn unmask(masked: u32) -> u32;
 
-pub const fn fnv1a64(bytes: &[u8]) -> u64;
+// hash
+pub const fn fnv1a64(data: &[u8]) -> u64;
+pub struct FastHasher { /* one u64 of state */ }
+pub type FastBuildHasher = BuildHasherDefault<FastHasher>;
+pub type FastHashMap<K, V> = HashMap<K, V, FastBuildHasher>;
+pub type FastHashSet<T> = HashSet<T, FastBuildHasher>;
 
+// rng
 pub struct Pcg32 { /* state and stream */ }
 impl Pcg32 {
     pub const fn new(seed: u64, stream: u64) -> Self;
-    pub fn next_u32(&mut self) -> u32;
-    pub fn next_u64(&mut self) -> u64;
+    pub const fn next_u32(&mut self) -> u32;
+    pub const fn next_u64(&mut self) -> u64;
+    pub fn next_f64(&mut self) -> f64;
     pub fn range(&mut self, range: std::ops::Range<u64>) -> u64;
+    pub fn shuffle<T>(&mut self, items: &mut [T]);
 }
 ```
 
@@ -174,6 +183,11 @@ impl Pcg32 {
 - `Pcg32` (a permuted congruential generator, PCG-XSH-RR) gives the same output on every target
   for the same seed. It is for tests, sampling, and the random part of IDs in tests. It is not
   cryptographically secure and never protects a secret.
+- The port settled what the sketch above left open. `range` draws without bias (Lemire's
+  multiply-and-reject method), returns `range.start` for an empty range, and consumes at least
+  one draw even then. `next_f64` returns one of the 2^53 evenly spaced values in `[0, 1)`.
+  `shuffle` is a Fisher–Yates shuffle. Two streams with the same seed give correlated output, so
+  generators that must be independent take different seeds, not only different streams.
 
 ## IDs and time
 
