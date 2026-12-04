@@ -56,9 +56,9 @@
     {
       "name": "Binary formats",
       "area": "Foundation",
-      "summary": "Stored data will use formats this project defines and versions: SDOC for documents, keycode for keys that sort in value order, SLZ for block compression, and checksummed record framing for logs.",
+      "summary": "Stored data uses formats this project defines and versions. SDOC stores a document in binary with one encoding per value, reads one top-level field without decoding the rest, and has version-1 fixtures and a fuzz target. Keycode for keys that sort in value order, SLZ for block compression, and checksummed record framing for logs will follow.",
       "tasks": ["M2.1", "M2.2", "M2.3", "M2.4"],
-      "ticked": []
+      "ticked": ["M2.1"]
     },
     {
       "name": "Fuzzed decoders",

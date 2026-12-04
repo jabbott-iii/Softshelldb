@@ -197,7 +197,10 @@ target for at least an hour. The `softshell-fuzz` crate in `fuzz/` is a binary w
   read the input as UTF-8, with each invalid byte replaced by U+FFFD. Each parsed value must write
   as compact JSON that reads back identical and writes the same text again. Tight limits (depth 4,
   4,096 bytes, strings of 16 bytes, and 8 entries) may only turn a value into a limit error. And
-  `jsonc` must read every text that JSON accepts as the same value.
+  `jsonc` must read every text that JSON accepts as the same value. `sdoc` decodes the bytes as
+  they are. Whatever decodes must encode to the same bytes, the same tight limits may only turn a
+  value into a limit error, and `sdoc::field` must give each top-level field of a decoded object
+  as `decode` read it, and no field the object lacks.
 - `--secs` sets the time each target spends on mutated inputs after its seeds: 60 by default, and
   0 for the seeds alone. Without `--target`, every target runs in turn. The fuzzer exits with code
   0 when nothing was found, 1 for a finding or a run that couldn't go on, and 2 for a command line
@@ -206,7 +209,7 @@ target for at least an hour. The `softshell-fuzz` crate in `fuzz/` is a binary w
 | Target | Decoder | Task |
 | :- | :- | :- |
 | `json`, `jsonc` | JSON and JSONC parsing | M0.7 |
-| `sdoc` | SDOC decoding | M2.1 |
+| `sdoc` | SDOC decoding, and `sdoc::field` | M2.1 |
 | `keycode` | keycode decoding | M2.2 |
 | `slz` | SLZ decompression | M2.3 |
 | `framing` | Record framing in WAL and manifest files | M2.4 |

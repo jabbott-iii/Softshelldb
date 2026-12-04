@@ -1,0 +1,110 @@
+// Copyright 2026 Joseph Anthony Abbott III
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Every version of every format stays readable (ADR-0016): the fixtures in
+//! the workspace's `tests/fixtures/<format>/v<N>/` decode to the values
+//! stored beside them, through the public API only. They are kept forever,
+//! so a test here that fails means the code broke an old format, never
+//! that a fixture needs regenerating.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use softshell_codec::json;
+use softshell_codec::sdoc;
+use softshell_codec::value::Value;
+use softshell_core::limits::Limits;
+
+/// The fixture folder of `format` at `version`.
+fn folder(format: &str, version: u32) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures")
+        .join(format)
+        .join(format!("v{version}"))
+}
+
+/// One SDOC fixture: `<name>.sdoc`, and the value in `<name>.json`.
+struct SdocFixture {
+    name: String,
+    bytes: Vec<u8>,
+    value: Value,
+}
+
+/// The SDOC fixtures of `version`, by name. Every file is half of a pair.
+fn sdoc_fixtures(version: u32) -> Vec<SdocFixture> {
+    let dir = folder("sdoc", version);
+    let mut names: Vec<String> = fs::read_dir(&dir)
+        .unwrap_or_else(|e| panic!("{}: {e}", dir.display()))
+        .map(|entry| {
+            let entry = entry.expect("the fixture folder can be listed");
+            entry
+                .file_name()
+                .into_string()
+                .expect("fixture names are UTF-8")
+        })
+        .collect();
+    names.sort();
+    let mut fixtures = Vec::new();
+    for file in &names {
+        let Some(name) = file.strip_suffix(".sdoc") else {
+            let name = file
+                .strip_suffix(".json")
+                .unwrap_or_else(|| panic!("{file}: a fixture is a `.sdoc` file or a `.json` file"));
+            assert!(
+                names.contains(&format!("{name}.sdoc")),
+                "{file} has no `.sdoc` beside it"
+            );
+            continue;
+        };
+        let text = fs::read_to_string(dir.join(format!("{name}.json")))
+            .unwrap_or_else(|e| panic!("{name}.json, beside {file}: {e}"));
+        fixtures.push(SdocFixture {
+            name: name.to_owned(),
+            bytes: fs::read(dir.join(file)).unwrap_or_else(|e| panic!("{file}: {e}")),
+            value: json::parse(&text, Limits::default())
+                .unwrap_or_else(|e| panic!("{name}.json: {e}")),
+        });
+    }
+    fixtures
+}
+
+#[test]
+fn sdoc_v1_fixtures_decode_to_the_values_beside_them() {
+    let fixtures = sdoc_fixtures(1);
+    assert_eq!(fixtures.len(), 13);
+    for fixture in &fixtures {
+        let decoded = sdoc::decode(&fixture.bytes, Limits::default())
+            .unwrap_or_else(|e| panic!("{}: {e}", fixture.name));
+        assert!(
+            decoded.identical(&fixture.value),
+            "{}: decoded {decoded:?}",
+            fixture.name
+        );
+    }
+}
+
+#[test]
+fn sdoc_writes_version_1_byte_for_byte() {
+    // Version 1 is the version `encode` writes. When a later version
+    // replaces it, this test moves to that version's fixtures, and version
+    // 1 keeps only the test above.
+    for fixture in sdoc_fixtures(1) {
+        assert_eq!(
+            sdoc::encode(&fixture.value),
+            fixture.bytes,
+            "{}",
+            fixture.name
+        );
+    }
+}

@@ -15,10 +15,10 @@
 #![forbid(unsafe_code)]
 
 //! `softshell-codec` holds the byte and text formats that softshellDB reads and writes. Today
-//! that is the [`Value`](value::Value) model, JSON, and JSONC. SDOC documents, keycode (keys whose
-//! byte order is their value order), SLZ block compression, record framing, and conversions
-//! between Rust types and `Value` land in roadmap tasks M2.1–M2.5. It does no I/O: every function
-//! works on strings and byte slices.
+//! that is the [`Value`](value::Value) model, JSON, JSONC, and SDOC, the binary encoding of stored
+//! documents. Keycode (keys whose byte order is their value order), SLZ block compression, record
+//! framing, and conversions between Rust types and `Value` land in roadmap tasks M2.2–M2.5. It
+//! does no I/O: every function works on strings and byte slices.
 //!
 //! It depends only on `softshell-core` and the standard library, and contains no `unsafe` code.
 //! Applications aren't meant to use it directly: the `softshelldb` crate will build on it and
@@ -36,15 +36,19 @@
 //!   and non-finite floats, and [`json::to_string_compact`] and [`json::to_string_pretty`] write
 //!   it, one text per value. [`json::JsonError`] says what was wrong and where.
 //! - JSONC: [`jsonc::parse`] reads the same text with comments and trailing commas.
+//! - SDOC: [`sdoc::encode`] writes a `Value` as a versioned binary document, with one encoding
+//!   per value, and [`sdoc::decode`] reads it back. [`sdoc::field`] finds one top-level field
+//!   without decoding the others, and [`sdoc::decode_value`] decodes it. [`sdoc::SdocError`]
+//!   says what was wrong and at which byte.
 //! - Base64: [`base64::encode`] and [`base64::decode`], the strict padded form that extended
 //!   JSON uses for bytes.
 //!
 //! # Example
 //!
-//! Reading a document with an ID in it, and writing it back:
+//! Reading a document with an ID in it, writing it back, and storing it as SDOC:
 //!
 //! ```
-//! use softshell_codec::json;
+//! use softshell_codec::{json, sdoc};
 //! use softshell_codec::value::{Value, value};
 //! use softshell_core::id::Id;
 //! use softshell_core::limits::Limits;
@@ -60,6 +64,10 @@
 //!     r#"{"_id":{"$id":"01ARZ3NDEKTSV4RRFFQ69G5FAV"},"tags":["ocean"],"depth":2.5}"#,
 //! );
 //!
+//! // SDOC is the form a document is stored in: one encoding per value.
+//! let stored = sdoc::encode(&doc);
+//! assert!(sdoc::decode(&stored, Limits::default())?.identical(&doc));
+//!
 //! // Hostile text is an error with a position, never a panic.
 //! let err = json::parse("[1, 2", Limits::default()).unwrap_err();
 //! assert_eq!((err.line(), err.column()), (1, 6));
@@ -68,20 +76,22 @@
 //!
 //! # Using it safely
 //!
-//! - [`json::parse`] and [`jsonc::parse`] check every size against the
+//! - [`json::parse`], [`jsonc::parse`], and the SDOC readers check every size against the
 //!   [`Limits`](softshell_core::limits::Limits) they are given before allocating, and never
-//!   panic on any text. A value takes more memory than its text, and the parser and every
-//!   operation that walks a value recurse once per level of nesting, so keep `max_depth` at its
-//!   default of 64 unless the thread's stack is known to be large enough.
+//!   panic on any input. A value takes more memory than its text or its SDOC bytes. The
+//!   parsers, the SDOC encoder and decoder, and every operation that walks a value recurse once
+//!   per level of nesting, so keep `max_depth` at its default of 64 unless the thread's stack is
+//!   known to be large enough.
 //! - `==`, `Ord`, and `Hash` on [`value::Value`] follow the value order, not the variant:
 //!   `Int(5) == Float(5.0)`, and every NaN equals every other. Compare with
 //!   [`value::Value::identical`] to tell variants and signed zeros apart.
 //! - [`json::JsonError`]'s `Display` shows at most one escaped character of the text and never
-//!   a key, so it is safe to log.
+//!   a key, and [`sdoc::SdocError`]'s shows no byte of the input, so both are safe to log.
 
 pub mod base64;
 pub mod json;
 pub mod jsonc;
+pub mod sdoc;
 pub mod value;
 
 mod macros;

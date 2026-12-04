@@ -24,6 +24,7 @@ use std::borrow::Cow;
 
 use softshell_codec::json::{self, JsonError, JsonErrorKind};
 use softshell_codec::jsonc;
+use softshell_codec::sdoc::{self, SdocError, SdocErrorKind};
 use softshell_codec::value::Value;
 use softshell_core::limits::Limits;
 
@@ -41,7 +42,7 @@ pub(crate) struct Target {
 }
 
 /// Every target, in the order a run without `--target` runs them.
-pub(crate) static TARGETS: [Target; 2] = [
+pub(crate) static TARGETS: [Target; 3] = [
     Target {
         name: "json",
         about: "JSON text, `softshell_codec::json::parse`",
@@ -51,6 +52,11 @@ pub(crate) static TARGETS: [Target; 2] = [
         name: "jsonc",
         about: "JSONC text, `softshell_codec::jsonc::parse`",
         run: jsonc_target,
+    },
+    Target {
+        name: "sdoc",
+        about: "SDOC documents, `softshell_codec::sdoc::decode` and `field`",
+        run: sdoc_target,
     },
 ];
 
@@ -168,6 +174,119 @@ fn round_trip(value: &Value, parse: Parse, write: fn(&Value) -> String) -> Resul
     Ok(())
 }
 
+/// The type of `sdoc::decode` and `sdoc::decode_value`.
+type Decode = fn(&[u8], Limits) -> Result<Value, SdocError>;
+
+/// The type of `sdoc::field`.
+type Field = for<'a> fn(&'a [u8], &str, Limits) -> Result<Option<&'a [u8]>, SdocError>;
+
+/// SDOC: what decodes must survive tight limits as [`check_sdoc_limits`]
+/// says, encode back to the input byte for byte, since each value has one
+/// encoding, and give each of its top-level fields through `field`.
+fn sdoc_target(input: &[u8]) -> Result<(), String> {
+    let decoded = sdoc::decode(input, Limits::default());
+    check_sdoc_limits(sdoc::decode, input, decoded.as_ref())?;
+    let Ok(value) = decoded else {
+        // `field` reads less than `decode`, so it may find a field in an
+        // input that `decode` rejects. Either answer is right here; the
+        // driver catches a panic or a hang.
+        let _ = sdoc::field(input, "a", Limits::default());
+        return Ok(());
+    };
+    check_reencodes(&value, input, sdoc::encode)?;
+    check_fields(input, &value, sdoc::field, sdoc::decode_value)
+}
+
+/// Whether `kind` is a limit error, the only error tight limits may add.
+fn is_sdoc_limit(kind: &SdocErrorKind) -> bool {
+    matches!(
+        kind,
+        SdocErrorKind::TooLarge { .. }
+            | SdocErrorKind::TooDeep { .. }
+            | SdocErrorKind::StringTooLong { .. }
+            | SdocErrorKind::TooManyEntries { .. }
+    )
+}
+
+/// [`check_limits`] for SDOC: an input that `decode` accepts under
+/// [`tight_limits`] must give the same value under the defaults, whose
+/// result is `default`, and one it accepts under the defaults may fail
+/// under tight limits only with a limit error.
+fn check_sdoc_limits(
+    decode: Decode,
+    input: &[u8],
+    default: Result<&Value, &SdocError>,
+) -> Result<(), String> {
+    match (decode(input, tight_limits()), default) {
+        (Ok(tight), Ok(value)) if tight.identical(value) => Ok(()),
+        (Ok(_), Ok(_)) => Err("tight limits change the value decoded".to_owned()),
+        (Ok(_), Err(err)) => Err(format!(
+            "tight limits accept an input the defaults reject: {err}"
+        )),
+        (Err(err), Ok(_)) if !is_sdoc_limit(err.kind()) => Err(format!(
+            "tight limits reject an input the defaults accept, with an error that is not a limit: {err}"
+        )),
+        (Err(_), _) => Ok(()),
+    }
+}
+
+/// Checks that `encode` turns `value`, decoded from `input`, back into
+/// `input`.
+fn check_reencodes(
+    value: &Value,
+    input: &[u8],
+    encode: fn(&Value) -> Vec<u8>,
+) -> Result<(), String> {
+    if encode(value) == input {
+        Ok(())
+    } else {
+        Err("the decoded value encodes to other bytes than the input".to_owned())
+    }
+}
+
+/// Checks that `field` finds each top-level field of `value`, decoded from
+/// `input`, with bytes that `decode_value` reads as `decode` read the
+/// field, and finds nothing else.
+fn check_fields(
+    input: &[u8],
+    value: &Value,
+    field: Field,
+    decode_value: Decode,
+) -> Result<(), String> {
+    let limits = Limits::default();
+    let rejects = |err: SdocError| format!("`field` rejects a document `decode` accepts: {err}");
+    let Some(object) = value.as_object() else {
+        return match field(input, "", limits) {
+            Ok(None) => Ok(()),
+            Ok(Some(_)) => {
+                Err("`field` finds a field in a document that isn't an object".to_owned())
+            }
+            Err(err) => Err(rejects(err)),
+        };
+    };
+    for (key, expected) in object {
+        let found = match field(input, key, limits) {
+            Ok(Some(found)) => found,
+            Ok(None) => return Err("`field` misses a field `decode` read".to_owned()),
+            Err(err) => return Err(rejects(err)),
+        };
+        let found = decode_value(found, limits)
+            .map_err(|err| format!("the bytes `field` returns don't decode: {err}"))?;
+        if !found.identical(expected) {
+            return Err("`field` returns another value than `decode` read".to_owned());
+        }
+    }
+    let mut missing = String::from("\u{0}");
+    while object.contains_key(&missing) {
+        missing.push('\u{0}');
+    }
+    match field(input, &missing, limits) {
+        Ok(None) => Ok(()),
+        Ok(Some(_)) => Err("`field` finds a field the object doesn't have".to_owned()),
+        Err(err) => Err(rejects(err)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::Path;
@@ -208,7 +327,7 @@ mod tests {
     #[test]
     fn find_knows_every_target_by_name() {
         let names: Vec<_> = TARGETS.iter().map(|target| target.name).collect();
-        assert_eq!(names, ["json", "jsonc"]);
+        assert_eq!(names, ["json", "jsonc", "sdoc"]);
         for target in TARGETS {
             assert_eq!(find(target.name).map(|found| found.name), Some(target.name));
         }
@@ -385,5 +504,206 @@ mod tests {
             ),
             Err("the writer gives two texts for one value".to_owned())
         );
+    }
+
+    fn sdoc_error() -> SdocError {
+        sdoc::decode(&[0x01, 0x0B], Limits::default()).unwrap_err()
+    }
+
+    fn decodes_null(_: &[u8], _: Limits) -> Result<Value, SdocError> {
+        Ok(Value::Null)
+    }
+
+    fn rejects_tag(_: &[u8], _: Limits) -> Result<Value, SdocError> {
+        Err(sdoc_error())
+    }
+
+    fn finds_nothing<'a>(_: &'a [u8], _: &str, _: Limits) -> Result<Option<&'a [u8]>, SdocError> {
+        Ok(None)
+    }
+
+    fn finds_null<'a>(_: &'a [u8], _: &str, _: Limits) -> Result<Option<&'a [u8]>, SdocError> {
+        Ok(Some(&[0x00]))
+    }
+
+    fn finds_unknown_tag<'a>(
+        _: &'a [u8],
+        _: &str,
+        _: Limits,
+    ) -> Result<Option<&'a [u8]>, SdocError> {
+        Ok(Some(&[0x0B]))
+    }
+
+    fn fails<'a>(_: &'a [u8], _: &str, _: Limits) -> Result<Option<&'a [u8]>, SdocError> {
+        Err(sdoc_error())
+    }
+
+    /// `sdoc::field`, except that it fails for a name that starts with
+    /// U+0000, as `check_fields` makes for a field no object has.
+    fn fails_when_missing<'a>(
+        input: &'a [u8],
+        name: &str,
+        limits: Limits,
+    ) -> Result<Option<&'a [u8]>, SdocError> {
+        if name.starts_with('\u{0}') {
+            return Err(sdoc_error());
+        }
+        sdoc::field(input, name, limits)
+    }
+
+    #[test]
+    fn sdoc_tight_limits_add_only_limit_errors() {
+        let deep = json::parse("[[[[[1]]]]]", Limits::default()).unwrap();
+        let bytes = sdoc::encode(&deep);
+        assert_eq!(check_sdoc_limits(sdoc::decode, &bytes, Ok(&deep)), Ok(()));
+        let shallow = json::parse("[[[[1]]]]", Limits::default()).unwrap();
+        let bytes = sdoc::encode(&shallow);
+        assert_eq!(
+            check_sdoc_limits(sdoc::decode, &bytes, Ok(&shallow)),
+            Ok(())
+        );
+        assert_eq!(
+            check_sdoc_limits(rejects_tag, &[], Err(&sdoc_error())),
+            Ok(())
+        );
+        assert_eq!(
+            check_sdoc_limits(decodes_null, &[], Ok(&Value::Null)),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn sdoc_tight_limits_that_change_an_answer_are_reported() {
+        assert_eq!(
+            check_sdoc_limits(decodes_null, &[], Ok(&Value::Int(1))),
+            Err("tight limits change the value decoded".to_owned())
+        );
+        assert_eq!(
+            check_sdoc_limits(decodes_null, &[], Err(&sdoc_error())),
+            Err(format!(
+                "tight limits accept an input the defaults reject: {}",
+                sdoc_error()
+            ))
+        );
+        assert_eq!(
+            check_sdoc_limits(rejects_tag, &[], Ok(&Value::Null)),
+            Err(format!(
+                "tight limits reject an input the defaults accept, with an error that is not a limit: {}",
+                sdoc_error()
+            ))
+        );
+    }
+
+    #[test]
+    fn the_sdoc_limit_errors_are_the_four_limit_kinds() {
+        let limits = tight_limits();
+        let inputs = [
+            json::parse("[[[[[1]]]]]", Limits::default()).unwrap(),
+            json::parse("[1,2,3,4,5,6,7,8,9]", Limits::default()).unwrap(),
+            json::parse("\"aaaaaaaaaaaaaaaaa\"", Limits::default()).unwrap(),
+            Value::Bytes(vec![0; 4096]),
+        ];
+        let kinds: Vec<SdocErrorKind> = inputs
+            .iter()
+            .map(|value| {
+                let err = sdoc::decode(&sdoc::encode(value), limits).unwrap_err();
+                assert!(is_sdoc_limit(err.kind()), "{err}");
+                err.kind().clone()
+            })
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                SdocErrorKind::TooDeep { max: 4 },
+                SdocErrorKind::TooManyEntries { max: 8, found: 9 },
+                SdocErrorKind::StringTooLong { max: 16, found: 17 },
+                SdocErrorKind::TooLarge {
+                    max: 4096,
+                    found: 4100
+                },
+            ]
+        );
+        assert!(!is_sdoc_limit(sdoc_error().kind()));
+        let trailing = sdoc::decode(&[0x01, 0x00, 0x00], Limits::default()).unwrap_err();
+        assert!(!is_sdoc_limit(trailing.kind()));
+    }
+
+    #[test]
+    fn sdoc_reencoding_to_other_bytes_is_reported() {
+        assert_eq!(
+            check_reencodes(&Value::Null, &[0x01, 0x00], sdoc::encode),
+            Ok(())
+        );
+        assert_eq!(
+            check_reencodes(&Value::Null, &[0x01, 0x01], sdoc::encode),
+            Err("the decoded value encodes to other bytes than the input".to_owned())
+        );
+    }
+
+    #[test]
+    fn sdoc_fields_must_be_what_decode_read() {
+        let object = json::parse(r#"{"a": 1, "b": "x"}"#, Limits::default()).unwrap();
+        let bytes = sdoc::encode(&object);
+        let check = |field: Field| check_fields(&bytes, &object, field, sdoc::decode_value);
+        assert_eq!(check(sdoc::field), Ok(()));
+        assert_eq!(
+            check(finds_nothing),
+            Err("`field` misses a field `decode` read".to_owned())
+        );
+        assert_eq!(
+            check(finds_null),
+            Err("`field` returns another value than `decode` read".to_owned())
+        );
+        assert_eq!(
+            check(finds_unknown_tag),
+            Err(
+                "the bytes `field` returns don't decode: SDOC at offset 0: tag 0x0B names no type"
+                    .to_owned()
+            )
+        );
+        let rejects = format!(
+            "`field` rejects a document `decode` accepts: {}",
+            sdoc_error()
+        );
+        assert_eq!(check(fails), Err(rejects.clone()));
+        assert_eq!(check(fails_when_missing), Err(rejects.clone()));
+
+        // A field that finds every name finds one the object lacks.
+        let nulls = json::parse(r#"{"a": null}"#, Limits::default()).unwrap();
+        assert_eq!(
+            check_fields(
+                &sdoc::encode(&nulls),
+                &nulls,
+                finds_null,
+                sdoc::decode_value
+            ),
+            Err("`field` finds a field the object doesn't have".to_owned())
+        );
+
+        // A document that isn't an object has no fields.
+        let null = sdoc::encode(&Value::Null);
+        let check = |field: Field| check_fields(&null, &Value::Null, field, sdoc::decode_value);
+        assert_eq!(check(sdoc::field), Ok(()));
+        assert_eq!(
+            check(finds_null),
+            Err("`field` finds a field in a document that isn't an object".to_owned())
+        );
+        assert_eq!(check(fails), Err(rejects));
+    }
+
+    #[test]
+    fn sdoc_input_that_decode_rejects_is_not_a_finding() {
+        for input in [
+            &[][..],
+            &[0x01],
+            &[0x01, 0x0B],
+            &[0x02, 0x00],
+            &[0x01, 0x00, 0x00],
+        ] {
+            assert_eq!(sdoc_target(input), Ok(()), "{input:02X?}");
+        }
+        let document =
+            json::parse(r#"{"a": [1, {"b": null}], "c": 2.5}"#, Limits::default()).unwrap();
+        assert_eq!(sdoc_target(&sdoc::encode(&document)), Ok(()));
     }
 }

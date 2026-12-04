@@ -67,8 +67,8 @@ The models test against a real engine without new edges: `softshell-txn` offers
 ## Workspace layout
 
 Built in M0.1 as shown, except `[workspace.dependencies]`, which M0.5 added for the first edge
-between crates, and `tests/fixtures/`, which each format's task adds, starting with M2.1 (SDOC
-binary documents):
+between crates, and `tests/fixtures/`, which M2.1 (SDOC binary documents) added and each later
+format's task adds to:
 
 ```text
 .

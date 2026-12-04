@@ -577,7 +577,24 @@ conversions between Rust types and `Value`.
 **Decisions:** ADR-0013 (the value model and its encodings), ADR-0016 (checksums and versioned
 formats), and ADR-0017 (limits on every input).
 
-- [ ] **M2.1 — codec: SDOC binary documents**
+- [x] **M2.1 — codec: SDOC binary documents**
+  - Note: 2026-12-04: built and verified on Linux x86_64 with rustc 1.100.1. `sdoc::field`
+    returns a field's value as its tag and payload, so the task added `sdoc::decode_value` to
+    decode those bytes. "SDOC" in [`subsystems/codec.md`](subsystems/codec.md) now records
+    `decode_value`, what `field` checks, and the exact error and offset of each `SdocErrorKind`. A
+    tag of `0x0B` or above is `SdocErrorKind::UnknownTag { tag }`, at the tag's offset.
+  - Note: 2026-12-04: a separate encoder in Python, written from the spec alone and not kept in
+    the repository, wrote the 13 fixtures in `tests/fixtures/sdoc/v1/`. The Rust encoder writes
+    the same bytes for all 13, which `sdoc_writes_version_1_byte_for_byte` checks. The 28 seeds in
+    `fuzz/corpus/sdoc/` are those 13, plus 15 that the decoder must reject.
+  - Note: 2026-12-04: `cargo xtask fuzz-smoke --target sdoc --secs 60` ran 6,069,073 inputs in
+    60.0 s from `--seed 1796415843800243356`, with no findings.
+  - Note: 2026-12-04: the project has no mutation tool, because `cargo mutants` is third party,
+    so 19 small bugs were put in by hand, such as an off-by-one depth check, accepting any NaN, or
+    `field` returning the key instead of the value. Each one failed a test.
+  - Note: 2026-12-04: the new `.gitattributes` marks `*.sdoc` as `binary`. Without it, a Windows
+    checkout with `core.autocrlf` would turn each `0x0A` byte (the Object tag) into `0x0D 0x0A` in
+    any `.sdoc` file that has no NUL byte. Later binary fixtures need a line of their own there.
   - Depends: M0.7
   - Do:
     - Build `sdoc::encode`, `sdoc::decode`, and `sdoc::field`, as "SDOC: binary documents

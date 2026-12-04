@@ -1,0 +1,4 @@
+# SDOC fixtures and fuzz seeds are bytes, not text. Git must never change their line endings,
+# even on a Windows checkout with `core.autocrlf`, where a 0x0A byte (the Object tag) would
+# otherwise become 0x0D 0x0A in any file without a NUL byte.
+*.sdoc binary

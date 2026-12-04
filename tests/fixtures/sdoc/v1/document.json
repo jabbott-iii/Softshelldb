@@ -1,0 +1,12 @@
+{
+  "_id": {"$id": "01JBX7C9V5Q2T3W4X5Y6Z7A8B9"},
+  "title": "Tide tables",
+  "pages": 212,
+  "price": 4.5,
+  "tags": ["ocean", "moon"],
+  "published": {"$ts": "2026-12-02T09:30:00Z"},
+  "cover": {"$bytes": "iVBORw0KGgo="},
+  "draft": false,
+  "notes": null,
+  "author": {"name": "Ana", "born": 1971, "links": []}
+}

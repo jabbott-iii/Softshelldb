@@ -10,7 +10,7 @@ every decoder rejects malformed or oversized input with an error before allocati
 keycode's byte order equals value order. ADR-0013 (the value model, SDOC, and keycode, with one
 canonical NaN) defines its formats, ADR-0016 (CRC-32C on every record and block; every format
 versioned) versions them, and ADR-0017 (limits on every input) bounds every decoder. M0.5 ported
-`Value` and JSON from commit `0460966`; M2.1–M2.5 build the rest.
+`Value` and JSON from commit `0460966`, M2.1 built SDOC, and M2.2–M2.5 build the rest.
 
 ## Why one codec crate, with formats of our own
 
@@ -103,8 +103,8 @@ pub fn parse(text: &str, limits: Limits) -> Result<Value, JsonError>;
 
 ## SDOC: binary documents (format version 1)
 
-M2.1 builds this. A stored document is one version byte, `0x01`, followed by one value: a tag
-byte and a payload.
+Built in M2.1 as described here. A stored document is one version byte, `0x01`, followed by one
+value: a tag byte and a payload.
 
 | Tag | Type | Payload |
 | :- | :- | :- |
@@ -125,14 +125,47 @@ pub fn encode(value: &Value) -> Vec<u8>;
 pub fn decode(bytes: &[u8], limits: Limits) -> Result<Value, SdocError>;
 pub fn field<'a>(bytes: &'a [u8], name: &str, limits: Limits)
     -> Result<Option<&'a [u8]>, SdocError>;
+pub fn decode_value(bytes: &[u8], limits: Limits) -> Result<Value, SdocError>;
 ```
 
 - Containers carry their byte length, so `sdoc::field` can skip to one top-level field without
-  decoding the others; projections and index maintenance use it.
+  decoding the others; projections and index maintenance use it. The byte length counts every
+  byte after the length varint: the count and the entries.
 - Each value has one encoding: minimal varints, no unused tags (`0x0B` and above are errors, so
   the pre-reset `F32Vec` tag can't be read), and one NaN.
 - The decoder checks depth, total size, and every declared length against `Limits` and the
   remaining input before allocating.
+
+The code settles what the design above left open:
+
+- `field` returns the field's value as its tag and payload, with no version byte, and
+  `decode_value`, which M2.1 added for the purpose, decodes those bytes. `field` steps over each
+  earlier field by its framing and stops at the one it returns, so it checks less than `decode`
+  does. A document that `decode` rejects can still give a field, and one that `decode` accepts
+  gives each of its fields as `decode` reads them. A document whose value isn't an object has no
+  fields. Given a repeated key, which `decode` rejects, `field` returns the first.
+- **Limits:** the input against `max_document_bytes`, before anything else; nesting against
+  `max_depth`, counted as JSON counts it, so 64 nested arrays decode at the default and 65 don't;
+  each string, byte string, and key against `max_string_bytes`; and each count against
+  `max_entries`. Each limit is checked before the input, so a string length of 2^64 − 1 in a
+  short document is `StringTooLong`, not a truncation. A container's byte length is checked
+  against the input only. Because each level of nesting counts against the same bytes, a
+  container reserves room for at most 1,024 entries before they decode.
+- **Errors:** an `SdocError` has a byte offset and one of these kinds. Its `Display` shows the
+  offset and the kind, never a byte, string, or key of the input.
+
+  | Kind | When | Offset |
+  | :- | :- | :- |
+  | `TooLarge { max, found }` | The input is over `max_document_bytes` | 0 |
+  | `UnsupportedVersion { found }` | The first byte isn't `0x01` | 0 |
+  | `UnknownTag { tag }` | A tag of `0x0B` or above | The tag |
+  | `NonCanonicalNan { bits }` | A NaN other than `0x7ff8000000000000` | The float's tag |
+  | `InvalidUtf8(Utf8Error)` | A string or key that isn't UTF-8 | The first byte that isn't |
+  | `DuplicateKey { key }` | A key repeats an earlier key of its object; found when the object ends | The repeated key's length |
+  | `TooDeep { max }` | A container nested past `max_depth` | Its tag |
+  | `StringTooLong { max, found }` | A string, byte string, or key over `max_string_bytes` | Its length |
+  | `TooManyEntries { max, found }` | A count over `max_entries` | The count |
+  | `Malformed(Context<CoreError>)` | The input ends early, a varint isn't canonical, a length or count needs more bytes than hold it, or bytes are left after a value or inside a container | Where the `CoreError` says |
 
 ## Keycode: order-preserving keys
 
@@ -240,9 +273,13 @@ record! {
 | 6 | `framing::tests::torn_tail_only_at_the_end_of_the_last_file`, and a test that flips every byte of a framed file | M2.4 |
 | 7 | The fuzz targets `json`, `jsonc`, `sdoc`, `keycode`, `slz`, and `framing` in `fuzz/`, with seeds in `fuzz/corpus/<target>/` | M0.7, M2.1–M2.4 |
 | 8 | `sdoc::tests::only_the_canonical_nan_decodes`, and the keycode NaN case | M2.1, M2.2 |
-| 9 | Fixture tests reading `tests/fixtures/sdoc/v1/`, `tests/fixtures/keycode/v1/`, `tests/fixtures/slz/v1/`, and `tests/fixtures/framing/v1/` | M2.1–M2.4 |
+| 9 | `crates/codec/tests/fixtures.rs`, reading `tests/fixtures/sdoc/v1/`, where each `.sdoc` file has its value beside it as extended JSON, and `tests/fixtures/keycode/v1/`, `tests/fixtures/slz/v1/`, and `tests/fixtures/framing/v1/` | M2.1–M2.4 |
 
 - Each fuzz target also asserts the round trip: whatever decodes must re-encode to the same bytes.
+- `sdoc::tests` also feeds the decoder empty, truncated, oversized, and deeply nested input,
+  every unknown tag, non-canonical varints, and each limit at its value and one past it, and
+  checks the exact error and offset of each. `sdoc_round_trips` also checks that `field` finds
+  every top-level field of an object as `decode` reads it.
 - The ported JSON tests include the RFC 8259 examples and the base64 vectors of RFC 4648;
   `base64` is fuzzed through the `json` target's `$bytes` form.
 - `crates/codec/tests/downstream.rs`, ported in M0.5, uses the crate only through its public API,
