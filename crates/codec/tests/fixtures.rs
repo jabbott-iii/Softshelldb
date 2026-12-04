@@ -13,8 +13,9 @@
 // limitations under the License.
 
 //! Every version of every format stays readable (ADR-0016): the fixtures in
-//! the workspace's `tests/fixtures/<format>/v<N>/` decode to the values
-//! stored beside them, through the public API only. They are kept forever,
+//! the workspace's `tests/fixtures/<format>/v<N>/` decode to the values,
+//! or for SLZ the bytes, stored beside them, through the public API only.
+//! They are kept forever,
 //! so a test here that fails means the code broke an old format, never
 //! that a fixture needs regenerating.
 
@@ -24,6 +25,7 @@ use std::path::{Path, PathBuf};
 use softshell_codec::json;
 use softshell_codec::keycode::{self, KeyPart, Order};
 use softshell_codec::sdoc;
+use softshell_codec::slz;
 use softshell_codec::value::Value;
 use softshell_core::limits::Limits;
 
@@ -193,5 +195,77 @@ fn keycode_writes_version_1_byte_for_byte() {
             })
             .collect();
         assert_eq!(keycode::encode(&parts), bytes, "{name}");
+    }
+}
+
+/// One SLZ fixture: `<name>.slz`, and beside it `<name>.raw`.
+struct SlzFixture {
+    name: String,
+    stream: Vec<u8>,
+    raw: Vec<u8>,
+}
+
+/// The SLZ fixtures of `version`: each stream in `<name>.slz`, and the
+/// bytes it decompresses to in `<name>.raw`. Those bytes aren't a value,
+/// so they sit beside the stream as they are, not as JSON. Every file is
+/// half of a pair.
+fn slz_fixtures(version: u32) -> Vec<SlzFixture> {
+    let dir = folder("slz", version);
+    let mut names: Vec<String> = fs::read_dir(&dir)
+        .unwrap_or_else(|e| panic!("{}: {e}", dir.display()))
+        .map(|entry| {
+            let entry = entry.expect("the fixture folder can be listed");
+            entry
+                .file_name()
+                .into_string()
+                .expect("fixture names are UTF-8")
+        })
+        .collect();
+    names.sort();
+    let mut fixtures = Vec::new();
+    for file in &names {
+        let Some(name) = file.strip_suffix(".slz") else {
+            let name = file
+                .strip_suffix(".raw")
+                .unwrap_or_else(|| panic!("{file}: a fixture is a `.slz` file or a `.raw` file"));
+            assert!(
+                names.contains(&format!("{name}.slz")),
+                "{file} has no `.slz` beside it"
+            );
+            continue;
+        };
+        let read = |file: &str| fs::read(dir.join(file)).unwrap_or_else(|e| panic!("{file}: {e}"));
+        fixtures.push(SlzFixture {
+            name: name.to_owned(),
+            stream: read(file),
+            raw: read(&format!("{name}.raw")),
+        });
+    }
+    fixtures
+}
+
+#[test]
+fn slz_v1_fixtures_decompress_to_the_bytes_beside_them() {
+    let fixtures = slz_fixtures(1);
+    assert_eq!(fixtures.len(), 9);
+    for SlzFixture { name, stream, raw } in &fixtures {
+        let decompressed =
+            slz::decompress(stream, Limits::default()).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(&decompressed, raw, "{name}");
+    }
+}
+
+#[test]
+fn slz_compresses_the_bytes_of_every_v1_fixture_and_back() {
+    // Unlike SDOC and keycode, SLZ has many streams for one input, so
+    // `compress` needn't write the fixtures' streams; a later encoder may
+    // choose other matches within version 1. What it writes must
+    // decompress, under a limit of exactly the input's length.
+    for SlzFixture { name, raw, .. } in slz_fixtures(1) {
+        let mut limits = Limits::default();
+        limits.max_decompressed_bytes = raw.len();
+        let back =
+            slz::decompress(&slz::compress(&raw), limits).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(back, raw, "{name}");
     }
 }

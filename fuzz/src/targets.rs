@@ -26,6 +26,7 @@ use softshell_codec::json::{self, JsonError, JsonErrorKind};
 use softshell_codec::jsonc;
 use softshell_codec::keycode::{self, KeyPart, KeycodeError, KeycodeErrorKind, Order};
 use softshell_codec::sdoc::{self, SdocError, SdocErrorKind};
+use softshell_codec::slz::{self, SlzError, SlzErrorKind};
 use softshell_codec::value::{Object, Value};
 use softshell_core::clock::Timestamp;
 use softshell_core::id::Id;
@@ -45,7 +46,7 @@ pub(crate) struct Target {
 }
 
 /// Every target, in the order a run without `--target` runs them.
-pub(crate) static TARGETS: [Target; 4] = [
+pub(crate) static TARGETS: [Target; 5] = [
     Target {
         name: "json",
         about: "JSON text, `softshell_codec::json::parse`",
@@ -65,6 +66,11 @@ pub(crate) static TARGETS: [Target; 4] = [
         name: "keycode",
         about: "keycode keys, `softshell_codec::keycode::decode`",
         run: keycode_target,
+    },
+    Target {
+        name: "slz",
+        about: "SLZ streams, `softshell_codec::slz::decompress`",
+        run: slz_target,
     },
 ];
 
@@ -115,6 +121,7 @@ fn tight_limits() -> Limits {
     limits.max_string_bytes = 16;
     limits.max_entries = 8;
     limits.max_key_bytes = 256;
+    limits.max_decompressed_bytes = 4096;
     limits
 }
 
@@ -438,6 +445,82 @@ fn check_key_order(parts: &[(Value, Order)], encode: EncodeKey) -> Result<(), St
     Ok(())
 }
 
+/// The type of `slz::decompress`.
+type Decompress = fn(&[u8], Limits) -> Result<Vec<u8>, SlzError>;
+
+/// SLZ: what decompresses must survive tight limits as
+/// [`check_slz_limits`] says, and compress to a stream that decompresses
+/// back to it. Many streams decompress to the same bytes, so that stream
+/// needn't be the input. The input itself, as bytes to compress, must
+/// round-trip too, which tries the encoder on every input.
+fn slz_target(input: &[u8]) -> Result<(), String> {
+    let decompressed = slz::decompress(input, Limits::default());
+    check_slz_limits(slz::decompress, input, decompressed.as_ref())?;
+    if let Ok(output) = &decompressed {
+        check_compresses(output, slz::compress, slz::decompress)?;
+    }
+    check_compresses(input, slz::compress, slz::decompress)
+}
+
+/// Whether `kind` is a limit error, the only error tight limits may add.
+fn is_slz_limit(kind: &SlzErrorKind) -> bool {
+    matches!(kind, SlzErrorKind::TooLarge { .. })
+}
+
+/// [`check_limits`] for SLZ: an input that `decompress` accepts under
+/// [`tight_limits`] must give the same bytes under the defaults, whose
+/// result is `default`, and one it accepts under the defaults may fail
+/// under tight limits only with a limit error.
+fn check_slz_limits(
+    decompress: Decompress,
+    input: &[u8],
+    default: Result<&Vec<u8>, &SlzError>,
+) -> Result<(), String> {
+    match (decompress(input, tight_limits()), default) {
+        (Ok(tight), Ok(output)) if tight == *output => Ok(()),
+        (Ok(_), Ok(_)) => Err("tight limits change the bytes decompressed".to_owned()),
+        (Ok(_), Err(err)) => Err(format!(
+            "tight limits accept an input the defaults reject: {err}"
+        )),
+        (Err(err), Ok(_)) if !is_slz_limit(err.kind()) => Err(format!(
+            "tight limits reject an input the defaults accept, with an error that is not a limit: {err}"
+        )),
+        (Err(_), _) => Ok(()),
+    }
+}
+
+/// The most bytes `slz::compress` writes for `n` bytes, as its
+/// documentation promises.
+fn slz_bound(n: usize) -> usize {
+    n.saturating_add(n / 128).saturating_add(12)
+}
+
+/// Checks that `compress` turns `data` into a stream no longer than
+/// [`slz_bound`] allows, which `decompress` turns back into `data` under a
+/// limit of exactly its length.
+fn check_compresses(
+    data: &[u8],
+    compress: fn(&[u8]) -> Vec<u8>,
+    decompress: Decompress,
+) -> Result<(), String> {
+    let stream = compress(data);
+    if stream.len() > slz_bound(data.len()) {
+        return Err(format!(
+            "{} bytes compress to {}, over the bound of {}",
+            data.len(),
+            stream.len(),
+            slz_bound(data.len())
+        ));
+    }
+    let mut limits = Limits::default();
+    limits.max_decompressed_bytes = data.len();
+    match decompress(&stream, limits) {
+        Ok(back) if back == data => Ok(()),
+        Ok(_) => Err("the compressed stream decompresses to other bytes".to_owned()),
+        Err(err) => Err(format!("the compressed stream doesn't decompress: {err}")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::Path;
@@ -478,7 +561,7 @@ mod tests {
     #[test]
     fn find_knows_every_target_by_name() {
         let names: Vec<_> = TARGETS.iter().map(|target| target.name).collect();
-        assert_eq!(names, ["json", "jsonc", "sdoc", "keycode"]);
+        assert_eq!(names, ["json", "jsonc", "sdoc", "keycode", "slz"]);
         for target in TARGETS {
             assert_eq!(find(target.name).map(|found| found.name), Some(target.name));
         }
@@ -1010,5 +1093,140 @@ mod tests {
             json::parse(r#"{"a": [1, {"b": null}], "c": 2.5}"#, Limits::default()).unwrap();
         let key = keycode::encode(&[KeyPart::desc(&document), KeyPart::asc(&document)]);
         assert_eq!(keycode_target(&key), Ok(()));
+    }
+
+    fn slz_error() -> SlzError {
+        slz::decompress(&[], Limits::default()).unwrap_err()
+    }
+
+    fn decompresses_nothing(_: &[u8], _: Limits) -> Result<Vec<u8>, SlzError> {
+        Ok(Vec::new())
+    }
+
+    fn rejects_stream(_: &[u8], _: Limits) -> Result<Vec<u8>, SlzError> {
+        Err(slz_error())
+    }
+
+    /// A compressor that writes one byte more than the bound allows.
+    fn expands(data: &[u8]) -> Vec<u8> {
+        vec![0; slz_bound(data.len()) + 1]
+    }
+
+    #[test]
+    fn slz_tight_limits_add_only_limit_errors() {
+        let small = slz::compress(&[b'a'; 4096]);
+        let output = vec![b'a'; 4096];
+        assert_eq!(
+            check_slz_limits(slz::decompress, &small, Ok(&output)),
+            Ok(())
+        );
+        let large = slz::compress(&[b'a'; 4097]);
+        let output = vec![b'a'; 4097];
+        assert_eq!(
+            check_slz_limits(slz::decompress, &large, Ok(&output)),
+            Ok(())
+        );
+        assert_eq!(
+            check_slz_limits(rejects_stream, &[], Err(&slz_error())),
+            Ok(())
+        );
+        assert_eq!(
+            check_slz_limits(decompresses_nothing, &[], Ok(&Vec::new())),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn slz_tight_limits_that_change_an_answer_are_reported() {
+        assert_eq!(
+            check_slz_limits(decompresses_nothing, &[], Ok(&vec![1])),
+            Err("tight limits change the bytes decompressed".to_owned())
+        );
+        assert_eq!(
+            check_slz_limits(decompresses_nothing, &[], Err(&slz_error())),
+            Err(format!(
+                "tight limits accept an input the defaults reject: {}",
+                slz_error()
+            ))
+        );
+        assert_eq!(
+            check_slz_limits(rejects_stream, &[], Ok(&Vec::new())),
+            Err(format!(
+                "tight limits reject an input the defaults accept, with an error that is not a limit: {}",
+                slz_error()
+            ))
+        );
+    }
+
+    #[test]
+    fn the_slz_limit_error_is_too_large() {
+        let err = slz::decompress(&slz::compress(&[0; 4097]), tight_limits()).unwrap_err();
+        assert_eq!(
+            err.kind(),
+            &SlzErrorKind::TooLarge {
+                max: 4096,
+                found: 4097
+            }
+        );
+        assert!(is_slz_limit(err.kind()));
+        assert!(!is_slz_limit(slz_error().kind()));
+        let past_end =
+            slz::decompress(&[0x02, 0x30, b'a', b'b', b'c'], tight_limits()).unwrap_err();
+        assert!(!is_slz_limit(past_end.kind()));
+    }
+
+    #[test]
+    fn slz_compressing_must_round_trip_within_the_bound() {
+        let data = b"tide tables, tide tables";
+        assert_eq!(
+            check_compresses(data, slz::compress, slz::decompress),
+            Ok(())
+        );
+        assert_eq!(
+            check_compresses(&[], slz::compress, slz::decompress),
+            Ok(())
+        );
+        assert_eq!(
+            check_compresses(data, slz::compress, decompresses_nothing),
+            Err("the compressed stream decompresses to other bytes".to_owned())
+        );
+        assert_eq!(
+            check_compresses(data, slz::compress, rejects_stream),
+            Err(format!(
+                "the compressed stream doesn't decompress: {}",
+                slz_error()
+            ))
+        );
+        assert_eq!(
+            check_compresses(data, expands, slz::decompress),
+            Err("24 bytes compress to 37, over the bound of 36".to_owned())
+        );
+        // The limit is exactly the input's length, so a stream that
+        // declares one byte more fails.
+        let one_more = |data: &[u8]| slz::compress(&[data, b"!"].concat());
+        let err = slz::decompress(&one_more(data), {
+            let mut limits = Limits::default();
+            limits.max_decompressed_bytes = data.len();
+            limits
+        })
+        .unwrap_err();
+        assert_eq!(
+            check_compresses(data, one_more, slz::decompress),
+            Err(format!("the compressed stream doesn't decompress: {err}"))
+        );
+    }
+
+    #[test]
+    fn slz_input_that_decompress_rejects_is_not_a_finding() {
+        for input in [
+            &[][..],
+            &[0x05, 0x10, b'a', 0x02, 0x00, 0x00],
+            &[0x02, 0x30, b'a', b'b', b'c'],
+            &[0x01, 0x11, b'a'],
+            &[0xFF; 11],
+        ] {
+            assert_eq!(slz_target(input), Ok(()), "{input:02X?}");
+        }
+        assert_eq!(slz_target(&slz::compress(&[b'x'; 5000])), Ok(()));
     }
 }

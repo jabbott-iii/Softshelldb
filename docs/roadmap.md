@@ -643,7 +643,33 @@ formats), and ADR-0017 (limits on every input).
   - Verify: `cargo test -p softshell-codec --offline --locked` (expect every result `ok`);
     `cargo xtask fuzz-smoke --target keycode --secs 60` (expect no findings)
 
-- [ ] **M2.3 — codec: SLZ block compression**
+- [x] **M2.3 — codec: SLZ block compression**
+  - Note: 2026-12-04: built and verified on Linux x86_64 with rustc 1.100.1. "SLZ: block
+    compression" in [`subsystems/codec.md`](subsystems/codec.md) now records how the code settles
+    what the spec left open. A literal length of 15 or more puts a varint of the rest right after
+    the token, and a match length of 19 or more puts one right after the offset, as LZ4 lays out a
+    sequence. The sequence whose literals complete the output is the last: its token's low four
+    bits must be zero, so every stream ends with a literals-only sequence, and the empty input is
+    `00 00`. It also records the encoder's hash, the size bound of `n + n / 128 + 12` bytes, and
+    the exact error and offset of each `SlzErrorKind`.
+  - Note: 2026-12-04: a declared length over `max_decompressed_bytes` is
+    `SlzErrorKind::TooLarge { max, found }` at offset 0. An offset of 0, or one greater than the
+    bytes produced so far, is `SlzErrorKind::OffsetOutOfRange { offset, produced }`, at the
+    offset's first byte. `decompress` reserves at most 64 KiB before the stream's bytes produce
+    more.
+  - Note: 2026-12-04: many streams decompress to the same bytes, so unlike SDOC and keycode, the
+    fixtures test the decoder only, and a later encoder may choose other matches within version 1.
+    A separate program in Python, written from the spec alone and not kept in the repository,
+    built the 9 fixtures in `tests/fixtures/slz/v1/` from explicit lists of sequences, with the
+    bytes each decompresses to beside it in a `.raw` file. They include a match at offset 65,535,
+    whose `.raw` file is 65,539 bytes. The 20 seeds in `fuzz/corpus/slz/` are those 9 streams,
+    plus 11 that the decoder must reject. `.gitattributes` marks `*.slz` and `*.raw` as `binary`.
+  - Note: 2026-12-04: `cargo xtask fuzz-smoke --target slz --secs 60` ran 2,372,171 inputs in
+    60.0 s from `--seed 1796419243319932021`, with no findings.
+  - Note: 2026-12-04: the project has no mutation tool, because `cargo mutants` is third party,
+    so 22 small bugs were put in by hand, such as accepting an offset of 0, checking the limit off
+    by one, or swapping a token's two fields. Each one failed a test. The two that let a match
+    copy from 0 bytes back made a test hang instead of fail, which the run also counts as caught.
   - Depends: M0.7
   - Do:
     - Build `slz::compress` and `slz::decompress`, as "SLZ: block compression (format version
@@ -747,6 +773,10 @@ durable), ADR-0016 (checksums and versioned formats), and ADR-0018 (our own test
     three varints of at most 10 bytes, one restart offset and a `u32` restart count, and the
     5-byte block trailer. If the block built here has more framing, or a wider restart count,
     update that test and "Limits" in `subsystems/core.md` in the same change.
+  - Note (from M2.3): 2026-12-04: `slz::compress` can't fail and writes at most
+    `n + n / 128 + 12` bytes for `n` bytes of input, so it can grow a block a little. Storing a
+    block compressed only when SLZ saves at least 12.5% is this task's job: compare the stream's
+    length with the block's before choosing compression type 1.
   - Depends: M1.1, M2.3
   - Do:
     - Build the SST writer and reader, the block format, and the bloom filter, as "SST files" in

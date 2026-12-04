@@ -10,7 +10,8 @@ decoder rejects malformed or oversized input with an error before allocating, an
 byte order equals value order. ADR-0013 (the value model, SDOC, and keycode, with one canonical
 NaN) defines its formats, ADR-0016 (CRC-32C on every record and block; every format versioned)
 versions them, and ADR-0017 (limits on every input) bounds every decoder. M0.5 ported `Value` and
-JSON from commit `0460966`, M2.1 built SDOC, M2.2 built keycode, and M2.3–M2.5 build the rest.
+JSON from commit `0460966`, M2.1 built SDOC, M2.2 built keycode, M2.3 built SLZ, and M2.4 and
+M2.5 build the rest.
 
 ## Why one codec crate, with formats of our own
 
@@ -245,8 +246,8 @@ The code settles what the design above left open:
 
 ## SLZ: block compression (format version 1)
 
-M2.3 builds this. SLZ is an LZ77 format (one that replaces repeated byte runs with a back
-reference to an earlier copy) for SST blocks, designed for fast decoding.
+Built in M2.3 as described here. SLZ is an LZ77 format (one that replaces repeated byte runs with
+a back reference to an earlier copy) for SST blocks, designed for fast decoding.
 
 - A stream is a varint decompressed length, then sequences until that many bytes are produced.
 - A sequence is a token byte (literal length in the high four bits, match length minus four in
@@ -258,6 +259,70 @@ reference to an earlier copy) for SST blocks, designed for fast decoding.
   the bytes already produced, and every length against the output that remains.
 - A caller stores SLZ only when it saves at least 12.5%; the storage engine records which form a
   block uses.
+
+```rust
+// softshell_codec::slz
+pub fn compress(input: &[u8]) -> Vec<u8>;
+pub fn decompress(input: &[u8], limits: Limits) -> Result<Vec<u8>, SlzError>;
+```
+
+The code settles what the design above left open:
+
+- **Where the extra lengths go:** a literal length of 15 or more is 15 in the token and a varint
+  of the rest right after the token, before the literals. A match length of 19 or more is 15 in
+  the token and a varint of the rest right after the offset. So a sequence is laid out as LZ4's
+  is, with varints in place of LZ4's runs of `0xFF` bytes:
+
+  ```text
+  token | [literal length - 15] | literals | offset (u16 LE) | [match length - 19]
+  ```
+
+- **How a stream ends:** after each sequence's literals, the decoder compares the output with
+  the declared length. When they are equal, that sequence is the last: its token's low four bits
+  must be zero, it has no offset or match, and the input must end after it. So every stream ends
+  with a literals-only sequence, which holds no literals when a match completed the output, and
+  the empty input is `00 00`. The output length alone decides where a stream ends, so a reader
+  never mistakes a cut-off stream for a complete one.
+- **Matches may overlap their output:** an offset smaller than the match length copies bytes the
+  match itself is producing, so offset 1 repeats the last byte: `aaaaa` is
+  `05 10 61 01 00 00`. The decoder copies such a match in rounds, each as long as the bytes from
+  its start that already exist, so the copied span doubles each round.
+- **No version byte:** a stream carries none. The compression type in each SST block's trailer,
+  and the SST format version, say which version a block uses (`docs/05-release.md`).
+- **Many streams per input:** unlike SDOC and keycode, SLZ doesn't give each input one encoding,
+  and `decompress` accepts every valid stream. The fixtures test the decoder only, so a later
+  encoder may choose other matches within version 1.
+- **The encoder:** at each position with four bytes left, it hashes those four bytes (read as a
+  little-endian `u32`, multiplied by 2,654,435,761, keeping the top 12 bits of the 32-bit
+  product) and swaps the current position into that slot of the table. "Reused" means each slot
+  holds only the latest position, with no chains. If the slot's earlier position is 1 to 65,535
+  bytes back and holds the same four bytes, the encoder extends the match as far as the bytes
+  agree, writes a sequence, and continues after the match, without recording the positions
+  inside it; otherwise it moves on one byte. The table is a stack array of 4,096 `usize`s (32 KiB
+  on 64-bit targets), zeroed on each call, so the output is the only heap allocation.
+- **Size:** a stream is at most `n + n / 128 + 12` bytes for `n` bytes of input. A match produces
+  at least one byte more than its token, offset, and extra length take, which pays for the first
+  byte of its sequence's literal-length varint. Each further byte of a varint counts at least 128
+  literals. The declared length, at most 10 bytes, and the last sequence's token and the first
+  byte of its varint make up the 12. `slz_round_trips` and `growth_stays_within_the_bound` check
+  the bound.
+- **Limits:** `decompress` checks the declared length against `max_decompressed_bytes`, inclusive,
+  before it reserves anything, then reserves at most 64 KiB, and grows the output as sequences
+  produce it. Any length up to the limit takes only a few bytes to declare, so reserving it all
+  would let a corrupt stream reserve the whole limit. No other limit applies: the declared length
+  bounds the output, and each sequence but the last produces at least four bytes, which bounds
+  the work.
+- **Errors:** an `SlzError` has a byte offset and one of these kinds. Its `Display` shows the
+  offset and the kind, never a byte of the input. A length in a varint saturates at `u64::MAX`.
+
+  | Kind | When | Offset |
+  | :- | :- | :- |
+  | `TooLarge { max, found }` | The declared length is over `max_decompressed_bytes` | 0 |
+  | `LiteralsPastEnd { found, remaining }` | A literal length is more than the output still needs, checked before the literals are read | The sequence's token |
+  | `OffsetOutOfRange { offset, produced }` | An offset of 0, or one greater than the bytes produced so far, which reaches before the start of the output | The offset's first byte |
+  | `MatchPastEnd { found, remaining }` | A match length is more than the output still needs | The sequence's token |
+  | `MatchInLastSequence` | The sequence whose literals complete the output has a token with low bits that aren't zero | Its token |
+  | `Malformed(Context<CoreError>)` | The input ends early, a varint isn't canonical, or bytes follow the last sequence | Where the read that failed began |
 
 ## Record framing (format version 1)
 
@@ -318,11 +383,11 @@ record! {
 | 2 | `json::tests::writers_have_one_text_per_value`, `extended_json_round_trips_every_variant`, ported, and the property test `json::tests::json_round_trips`, which also checks that each limit one below what a value's text needs fails with that limit's error | M0.5 |
 | 3 | The property tests `sdoc_round_trips` and `sdoc_reencodes_identically` | M2.1 |
 | 4 | The property test `keycode_order_matches_value_order`, with integers and floats near ±2^53 and ±2^63, and `keycode::tests::numbers_near_2_53_and_2_63_sort_exactly`, which compares every pair of 96 such numbers, ascending and descending | M2.2 |
-| 5 | The property test `slz_round_trips`, over random and highly repetitive inputs | M2.3 |
+| 5 | The property test `slz_round_trips`, over random bytes, short patterns repeated, small alphabets, words, and copies of earlier slices from up to 70,000 bytes back, which also checks the size bound and that a limit one below the input's length fails with `TooLarge`; and `slz::tests::matches_reach_back_at_most_65_535_bytes` | M2.3 |
 | 6 | `framing::tests::torn_tail_only_at_the_end_of_the_last_file`, and a test that flips every byte of a framed file | M2.4 |
 | 7 | The fuzz targets `json`, `jsonc`, `sdoc`, `keycode`, `slz`, and `framing` in `fuzz/`, with seeds in `fuzz/corpus/<target>/` | M0.7, M2.1–M2.4 |
 | 8 | `sdoc::tests::only_the_canonical_nan_decodes`, and `keycode::tests::only_the_canonical_numbers_decode` | M2.1, M2.2 |
-| 9 | `crates/codec/tests/fixtures.rs`, reading `tests/fixtures/sdoc/v1/`, where each `.sdoc` file has its value beside it as extended JSON; `tests/fixtures/keycode/v1/`, where each `.keycode` file has beside it a JSON array of its parts, each `{"asc": value}` or `{"desc": value}`; and `tests/fixtures/slz/v1/` and `tests/fixtures/framing/v1/` | M2.1–M2.4 |
+| 9 | `crates/codec/tests/fixtures.rs`, reading `tests/fixtures/sdoc/v1/`, where each `.sdoc` file has its value beside it as extended JSON; `tests/fixtures/keycode/v1/`, where each `.keycode` file has beside it a JSON array of its parts, each `{"asc": value}` or `{"desc": value}`; `tests/fixtures/slz/v1/`, where each `.slz` stream has beside it, in a `.raw` file, the bytes it decompresses to; and `tests/fixtures/framing/v1/` | M2.1–M2.4 |
 
 - Each fuzz target also asserts the round trip: whatever decodes must re-encode to the same bytes.
 - `sdoc::tests` also feeds the decoder empty, truncated, oversized, and deeply nested input,
@@ -333,6 +398,11 @@ record! {
   element, every invalid escape, every non-canonical number it lists, every cut through a key,
   and each limit at its value and one past it, in both orders. `keycode_round_trips` checks that
   each key decodes to its values, with whole floats as `Int`, and encodes back to the same bytes.
+- `slz::tests` checks the exact stream `compress` writes for each kind of sequence, and the exact
+  error and offset of each `SlzErrorKind`: a declared length at the limit and one past it, offsets
+  of 0, one past the output, and 65,535, lengths past the end with and without a varint, a match
+  in the last sequence for each of the 15 nonzero low bits, trailing bytes, every cut through a
+  stream, and non-canonical varints in each of the three places a varint goes.
 - The ported JSON tests include the RFC 8259 examples and the base64 vectors of RFC 4648;
   `base64` is fuzzed through the `json` target's `$bytes` form.
 - `crates/codec/tests/downstream.rs`, ported in M0.5, uses the crate only through its public API,

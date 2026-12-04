@@ -196,14 +196,19 @@ target for at least an hour. The `softshell-fuzz` crate in `fuzz/` is a binary w
   its order against the value comparison, and SLZ decompresses its own output. `json` and `jsonc`
   read the input as UTF-8, with each invalid byte replaced by U+FFFD. Each parsed value must write
   as compact JSON that reads back identical and writes the same text again. Tight limits (depth 4,
-  4,096 bytes, strings of 16 bytes, 8 entries, and keys of 256 bytes) may only turn a value into a
-  limit error. And `jsonc` must read every text that JSON accepts as the same value. `sdoc` decodes
+  4,096 bytes, strings of 16 bytes, 8 entries, keys of 256 bytes, and 4,096 decompressed bytes)
+  may only turn a value into a limit error. And `jsonc` must read every text that JSON accepts as the same value. `sdoc` decodes
   the bytes as they are. Whatever decodes must encode to the same bytes, the same tight limits may
   only turn a value into a limit error, and `sdoc::field` must give each top-level field of a
   decoded object as `decode` read it, and no field the object lacks. `keycode` decodes the bytes as
   a key. A key that decodes must encode to the same bytes, and the same tight limits may only turn
   it into a limit error. Each of its first 16 values, encoded alone in its order, must compare with
-  the others of that order, and with one value of each type, as the values compare.
+  the others of that order, and with one value of each type, as the values compare. `slz`
+  decompresses the bytes as a stream, and the tight limits may only turn its output into
+  `TooLarge`. What decompresses must compress to a stream that decompresses back to it, and so
+  must the input itself, read as bytes to compress, which tries the encoder on every input. Each
+  stream `compress` writes must be within the size bound it documents, and must decompress under
+  a limit of exactly its input's length.
 - `--secs` sets the time each target spends on mutated inputs after its seeds: 60 by default, and
   0 for the seeds alone. Without `--target`, every target runs in turn. The fuzzer exits with code
   0 when nothing was found, 1 for a finding or a run that couldn't go on, and 2 for a command line

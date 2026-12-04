@@ -97,7 +97,7 @@ fn clean_target(lines: &[&str], target: &str, secs: u64, seed: u64) -> (String, 
 
 #[test]
 fn the_seeds_alone_pass_every_target_and_leave_no_files() {
-    let dir = scratch("seeds", &["json", "jsonc", "sdoc", "keycode"]);
+    let dir = scratch("seeds", &["json", "jsonc", "sdoc", "keycode", "slz"]);
     let run = fuzz(&dir, &["--secs", "0", "--seed", "5"]);
     assert_eq!(
         (run.code, run.stderr.as_str()),
@@ -106,8 +106,8 @@ fn the_seeds_alone_pass_every_target_and_leave_no_files() {
         run.stdout
     );
     let lines: Vec<&str> = run.stdout.lines().collect();
-    assert_eq!(lines.len(), 9, "{lines:?}");
-    for target in ["json", "jsonc", "sdoc", "keycode"] {
+    assert_eq!(lines.len(), 11, "{lines:?}");
+    for target in ["json", "jsonc", "sdoc", "keycode", "slz"] {
         let (_, done) = clean_target(&lines, target, 0, 5);
         assert_eq!(
             done,
@@ -116,7 +116,7 @@ fn the_seeds_alone_pass_every_target_and_leave_no_files() {
         let crashes = dir.join("crashes").join(target);
         assert_eq!(fs::read_dir(crashes).unwrap().count(), 0);
     }
-    assert_eq!(lines[8], "fuzz: no findings");
+    assert_eq!(lines[10], "fuzz: no findings");
 }
 
 #[test]
@@ -143,7 +143,7 @@ fn an_unknown_target_is_a_command_line_error() {
     assert_eq!((run.code, run.stdout.as_str()), (Some(2), ""));
     assert!(
         run.stderr.starts_with(
-            "error: invalid value `xml` for `--target`: no such target; the targets are json, jsonc, sdoc, keycode\n\nusage: softshell-fuzz "
+            "error: invalid value `xml` for `--target`: no such target; the targets are json, jsonc, sdoc, keycode, slz\n\nusage: softshell-fuzz "
         ),
         "{}",
         run.stderr
@@ -163,6 +163,7 @@ fn help_prints_the_usage_and_the_targets() {
     assert!(run.stdout.contains("\n  jsonc   "), "{}", run.stdout);
     assert!(run.stdout.contains("\n  sdoc    "), "{}", run.stdout);
     assert!(run.stdout.contains("\n  keycode "), "{}", run.stdout);
+    assert!(run.stdout.contains("\n  slz     "), "{}", run.stdout);
 }
 
 #[test]
