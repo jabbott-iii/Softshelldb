@@ -184,11 +184,36 @@ crates.io).
     `SOFTSHELL_SEED=42 cargo test -p softshell-core --offline --locked` (expect every result
     `ok`)
 
-- [ ] **M0.5 — codec: `Value`, JSON, and JSONC**
+- [x] **M0.5 — codec: `Value`, JSON, and JSONC**
   - Note: 2026-12-02: `Value::F32Vec` and the `$f32vec` JSON form aren't ported (ADR-0013).
   - Note (from M0.1): the ported `crates/codec/Cargo.toml` names its edge to `core` as
     `softshell-core.workspace = true`, which needs a `softshell-core` entry in a
     `[workspace.dependencies]` table in the root `Cargo.toml`. That table doesn't exist yet.
+  - Note: 2026-12-03: built and verified on Linux x86_64 with rustc 1.100.1. The root
+    `Cargo.toml` now has `[workspace.dependencies]`, holding only `softshell-core`, with
+    `version = "0.1.0"` because crates.io needs a version on a path dependency. A release bumps
+    it with `[workspace.package]` ("Release process" in [`05-release.md`](05-release.md)).
+  - Note: 2026-12-03: apart from dropping `F32Vec`, `$f32vec`, and the `TooManyDimensions` error
+    (whose limit, `max_vector_dims`, M0.2 dropped), the ported files differ only in comments and
+    lint attributes. The comments cite ADR-0013 (one canonical NaN) where they cited the
+    pre-reset ADR-0022, and no longer name series, the protocol, or the server, which ADR-0001
+    (scope) leaves out. Each `#[allow]` is now `#[expect]`, which showed that
+    `arithmetic_side_effects` was never needed in `base64`'s decode table or tests, or in
+    `value`'s tests.
+  - Note: 2026-12-03: `JsonErrorKind::NumberOutOfRange` is now a unit variant. Its `ty` field
+    said `"f32"` only for an `$f32vec` element, so it would always have been `"f64"`. `$f32vec`
+    is now an ordinary key, which `json::tests::accepts_rfc_8259` checks.
+  - Note: 2026-12-03: 49 of the 50 pre-reset tests keep their names and lose only their `F32Vec`
+    cases; `f32_text_matches_the_reference`, which tested only `$f32vec` text, isn't ported.
+    Every pinned `f64` aggregate is unchanged. `macros::tests::the_architecture_example_builds`
+    and `the_architecture_examples_build` in `tests/downstream.rs` now build the `value!` calls
+    that `docs/01-architecture.md` and `README.md` show today.
+  - Note: 2026-12-03: `json::tests::json_round_trips` checks invariant 2 of
+    [`subsystems/codec.md`](subsystems/codec.md) at the tightest `Limits` each generated value
+    fits. It also checks that one less on `max_depth`, `max_entries`, `max_string_bytes`, or
+    `max_document_bytes` fails with that limit's error. It failed on each of three off-by-one
+    bugs planted in the parser's depth, entries, and string checks. With it, 46 unit tests, 4
+    integration tests, and 6 doc tests pass, with `SOFTSHELL_SEED` unset and set to 42.
   - Depends: M0.4
   - Do:
     - Port `value`, `json`, `jsonc`, `macros`, `base64`, `test_values`, and

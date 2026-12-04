@@ -80,8 +80,9 @@ The maintainer makes every release; a coding agent never tags, publishes, or pus
 
 1. `main` passes CI on every target, and the per-OS checklist in `docs/03-platforms.md` ran on
    each OS for this commit.
-2. The maintainer updates the version in `[workspace.package]` and `CHANGELOG.md` in an ordinary
-   pull request.
+2. The maintainer updates the version in `[workspace.package]`, in each entry of
+   `[workspace.dependencies]` (crates.io needs a version on a path dependency), and in
+   `CHANGELOG.md`, in an ordinary pull request.
 3. On the merged commit, the maintainer runs `make release VERSION=v<version>`. The root
    `Makefile` checks that the version is `[workspace.package]`'s and that `HEAD` is on the
    remote's `main`, then tags `HEAD` and pushes only that tag. With `DRY_RUN=1` it prints the tag

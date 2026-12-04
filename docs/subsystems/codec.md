@@ -9,7 +9,7 @@ and strings. It guarantees that each value has exactly one encoding in each bina
 every decoder rejects malformed or oversized input with an error before allocating, and that
 keycode's byte order equals value order. ADR-0013 (the value model, SDOC, and keycode, with one
 canonical NaN) defines its formats, ADR-0016 (CRC-32C on every record and block; every format
-versioned) versions them, and ADR-0017 (limits on every input) bounds every decoder. M0.5 ports
+versioned) versions them, and ADR-0017 (limits on every input) bounds every decoder. M0.5 ported
 `Value` and JSON from commit `0460966`; M2.1–M2.5 build the rest.
 
 ## Why one codec crate, with formats of our own
@@ -26,8 +26,8 @@ when someone else's crate changes. `nadir-codec`'s KLZ compression was rejected 
 
 ## The value model
 
-M0.5 builds this, ported from commit `0460966` without the `F32Vec` variant, which existed for
-vector search (ADR-0001 moves vector search to the backlog).
+Built in M0.5 as described here, ported from commit `0460966` without the `F32Vec` variant, which
+existed for vector search (ADR-0001 moves vector search to the backlog).
 
 ```rust
 pub enum Value {
@@ -63,7 +63,7 @@ pub enum Value {
 
 ## JSON and JSONC
 
-M0.5 builds this, ported from commit `0460966`.
+Built in M0.5 as described here, ported from commit `0460966`.
 
 ```rust
 // softshell_codec::json
@@ -90,13 +90,16 @@ pub fn parse(text: &str, limits: Limits) -> Result<Value, JsonError>;
   | Non-finite `Float` | `{"$float": "NaN" \| "Infinity" \| "-Infinity"}` |
 
   These four keys are reserved: an object whose first key is one of them must have no other, and
-  one of them anywhere else is an error. The pre-reset `$f32vec` form isn't ported.
+  one of them anywhere else is an error. The pre-reset `$f32vec` form isn't ported, so
+  `$f32vec` is an ordinary key, like an operator such as `$in`.
 - **Limits:** the text against `max_document_bytes`, each unescaped string against
   `max_string_bytes`, each container against `max_entries`, and nesting against `max_depth`.
 - **Writers** give one text per value: floats in the shortest form that reads back to the same
   bits, always with a `.` or an exponent, so they read back as `Float`.
 - `JsonError` carries the kind, byte offset, line, and column. Its `Display` shows at most one
-  escaped character of the input and never a key, so it is safe to log.
+  escaped character of the input and never a key, so it is safe to log. A number outside the
+  `f64` range is `JsonErrorKind::NumberOutOfRange`, which names no type, because the pre-reset
+  `"f32"` case was for `$f32vec` elements.
 
 ## SDOC: binary documents (format version 1)
 
@@ -230,7 +233,7 @@ record! {
 | Invariant | Test | Task |
 | :- | :- | :- |
 | 1 | `value::tests::the_order_is_total`, `numbers_compare_like_exact_rationals`, ported | M0.5 |
-| 2 | `json::tests::writers_have_one_text_per_value`, plus the property test `json_round_trips` | M0.5 |
+| 2 | `json::tests::writers_have_one_text_per_value`, `extended_json_round_trips_every_variant`, ported, and the property test `json::tests::json_round_trips`, which also checks that each limit one below what a value's text needs fails with that limit's error | M0.5 |
 | 3 | The property tests `sdoc_round_trips` and `sdoc_reencodes_identically` | M2.1 |
 | 4 | The property test `keycode_order_matches_value_order`, with integers and floats near ±2^53 and ±2^63 | M2.2 |
 | 5 | The property test `slz_round_trips`, over random and highly repetitive inputs | M2.3 |

@@ -66,12 +66,14 @@ The models test against a real engine without new edges: `softshell-txn` offers
 
 ## Workspace layout
 
-Built in M0.1 as shown, except `tests/fixtures/`, which each format's task adds, starting with
-M2.1 (SDOC binary documents):
+Built in M0.1 as shown, except `[workspace.dependencies]`, which M0.5 added for the first edge
+between crates, and `tests/fixtures/`, which each format's task adds, starting with M2.1 (SDOC
+binary documents):
 
 ```text
 .
-├── Cargo.toml              # [workspace], [workspace.package], [workspace.lints], profiles
+├── Cargo.toml              # [workspace], [workspace.package], [workspace.dependencies],
+│                           # [workspace.lints], profiles
 ├── rust-toolchain.toml     # 1.100.1, with rustfmt and clippy
 ├── clippy.toml             # allow-unwrap-in-tests, allow-expect-in-tests
 ├── .cargo/config.toml      # the `xtask` alias

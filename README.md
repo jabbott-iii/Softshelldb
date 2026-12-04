@@ -15,15 +15,17 @@ Rust's standard library.
 
 **Milestone M0, foundation and guardrails.** The design and the plan were
 written again on December 2, 2026, after the earlier code was removed.
-Roadmap tasks M0.1 through M0.4 are ticked: the workspace's 13 crates
+Roadmap tasks M0.1 through M0.5 are ticked: the workspace's 13 crates
 build, pinned to Rust 1.100.1, with no third-party crates and no `unsafe`
 code. The foundation crate, `softshell-core`, has every module its spec
 plans: checked byte readers, varints, errors, limits, CRC-32C checksums,
 hashes, a seeded random number generator, time-ordered IDs, time,
 logging, metrics, a command-line parser, and a property-test harness. The
-other crates are still stubs. The next task is M0.5, which ports the
-value model and the JSON and JSONC parsers to `softshell-codec`. M0.9,
-which publishes the crate names on crates.io, waits on the maintainer.
+codec crate, `softshell-codec`, has the value model and the JSON and
+JSONC parsers and writers. The other crates are still stubs. The next
+task is M0.6, which builds the guardrail checks behind `cargo xtask ci`.
+M0.9, which publishes the crate names on crates.io, waits on the
+maintainer.
 The design, the decisions behind it, and the task-by-task plan are in
 [`docs/`](docs):
 

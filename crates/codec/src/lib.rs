@@ -14,10 +14,76 @@
 
 #![forbid(unsafe_code)]
 
-//! `softshell-codec` will hold the byte and text formats the engine reads and writes: the `Value`
-//! model, JSON and JSONC, SDOC documents, keycode (keys whose byte order is their value order),
-//! SLZ block compression, record framing, and conversions between Rust types and `Value`. It will
-//! do no I/O.
+//! `softshell-codec` holds the byte and text formats that softshellDB reads and writes. Today
+//! that is the [`Value`](value::Value) model, JSON, and JSONC. SDOC documents, keycode (keys whose
+//! byte order is their value order), SLZ block compression, record framing, and conversions
+//! between Rust types and `Value` land in roadmap tasks M2.1–M2.5. It does no I/O: every function
+//! works on strings and byte slices.
 //!
-//! Its design is in `docs/subsystems/codec.md`. Roadmap task M0.5 will port the value model and
-//! JSON, and tasks M2.1–M2.5 will build the binary formats and the conversions.
+//! It depends only on `softshell-core` and the standard library, and contains no `unsafe` code.
+//! Applications aren't meant to use it directly: the `softshelldb` crate will build on it and
+//! re-export what callers need. Its design is in [`docs/subsystems/codec.md`].
+//!
+//! [`docs/subsystems/codec.md`]: https://github.com/jabbott-iii/softshellDB/blob/main/docs/subsystems/codec.md
+//!
+//! # The parts
+//!
+//! - Values: [`value::Value`], the one value type that documents, graph properties, and query
+//!   documents carry, with a total order across types; [`value::Object`], its insertion-ordered
+//!   map with no repeated key; and the [`value::value!`] macro, which builds a `Value` with
+//!   JSON-like syntax.
+//! - JSON: [`json::parse`] reads RFC 8259 JSON, with extended JSON for IDs, timestamps, bytes,
+//!   and non-finite floats, and [`json::to_string_compact`] and [`json::to_string_pretty`] write
+//!   it, one text per value. [`json::JsonError`] says what was wrong and where.
+//! - JSONC: [`jsonc::parse`] reads the same text with comments and trailing commas.
+//! - Base64: [`base64::encode`] and [`base64::decode`], the strict padded form that extended
+//!   JSON uses for bytes.
+//!
+//! # Example
+//!
+//! Reading a document with an ID in it, and writing it back:
+//!
+//! ```
+//! use softshell_codec::json;
+//! use softshell_codec::value::{Value, value};
+//! use softshell_core::id::Id;
+//! use softshell_core::limits::Limits;
+//!
+//! let text = r#"{"_id": {"$id": "01ARZ3NDEKTSV4RRFFQ69G5FAV"}, "tags": ["ocean"], "depth": 2.5}"#;
+//! let doc = json::parse(text, Limits::default())?;
+//!
+//! let id: Id = "01ARZ3NDEKTSV4RRFFQ69G5FAV".parse()?;
+//! let expected = value!({ "_id": id, "tags": ["ocean"], "depth": 2.5 });
+//! assert!(doc.identical(&expected));
+//! assert_eq!(
+//!     json::to_string_compact(&doc),
+//!     r#"{"_id":{"$id":"01ARZ3NDEKTSV4RRFFQ69G5FAV"},"tags":["ocean"],"depth":2.5}"#,
+//! );
+//!
+//! // Hostile text is an error with a position, never a panic.
+//! let err = json::parse("[1, 2", Limits::default()).unwrap_err();
+//! assert_eq!((err.line(), err.column()), (1, 6));
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
+//!
+//! # Using it safely
+//!
+//! - [`json::parse`] and [`jsonc::parse`] check every size against the
+//!   [`Limits`](softshell_core::limits::Limits) they are given before allocating, and never
+//!   panic on any text. A value takes more memory than its text, and the parser and every
+//!   operation that walks a value recurse once per level of nesting, so keep `max_depth` at its
+//!   default of 64 unless the thread's stack is known to be large enough.
+//! - `==`, `Ord`, and `Hash` on [`value::Value`] follow the value order, not the variant:
+//!   `Int(5) == Float(5.0)`, and every NaN equals every other. Compare with
+//!   [`value::Value::identical`] to tell variants and signed zeros apart.
+//! - [`json::JsonError`]'s `Display` shows at most one escaped character of the text and never
+//!   a key, so it is safe to log.
+
+pub mod base64;
+pub mod json;
+pub mod jsonc;
+pub mod value;
+
+mod macros;
+#[cfg(test)]
+mod test_values;

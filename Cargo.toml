@@ -28,6 +28,12 @@ rust-version = "1.100.1"
 keywords = ["database", "embedded", "nosql", "key-value", "graph"]
 categories = ["database-implementations"]
 
+# The workspace crates that other members depend on, each added by the task
+# that first needs it. crates.io needs a version on a path dependency, so
+# each `version` equals [workspace.package].version and is bumped with it.
+[workspace.dependencies]
+softshell-core = { path = "crates/core", version = "0.1.0" }
+
 [workspace.lints.rust]
 # `forbid` can't be overridden by an `allow` further down (ADR-0003).
 unsafe_code = "forbid"

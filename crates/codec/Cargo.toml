@@ -12,3 +12,6 @@ categories.workspace = true
 
 [lints]
 workspace = true
+
+[dependencies]
+softshell-core.workspace = true
