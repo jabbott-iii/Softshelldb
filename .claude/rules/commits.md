@@ -16,9 +16,8 @@ so they can fill them in. Until **Git access** is filled in, treat it as "read-o
   too ("Commit messages" in `CONTRIBUTING.md`).
 - **Done checks:** the "Before finishing" steps of every rule that applies to the files changed,
   such as `writing.md` for prose and `rust.md` for Rust; a roadmap task's `Verify` commands; and the
-  commands in "Checks" in `CONTRIBUTING.md` that apply to the change. `cargo xtask fuzz-smoke` and
-  `cargo xtask crash` come with roadmap tasks M0.7 and M3.8, so until they are built, say which of
-  their checks couldn't run.
+  commands in "Checks" in `CONTRIBUTING.md` that apply to the change. `cargo xtask crash` comes with
+  roadmap task M3.8, so until it is built, say which of its checks couldn't run.
 - **Never commit:** `target/`, `debug/`, `fuzz/crashes/`, `mutants.out*/`, `*.rs.bk`, `*.pdb`,
   `rustc-ice-*.txt`, `.env` files other than `.env.example`, `.claude/settings.local.json`, and
   `CLAUDE.local.md`.

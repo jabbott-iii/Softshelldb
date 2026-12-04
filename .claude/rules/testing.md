@@ -36,8 +36,9 @@ branches".
   user's choice on 2026-12-02). The workloads and `cargo xtask bench` come with roadmap task M4.5.
 - **Security checks:** `cargo xtask fuzz-smoke --target <t> --secs 60` over every decoder, with
   seeds in `fuzz/corpus/<target>/`; `cargo xtask crash --exhaustive` for a change to `storage`,
-  `txn`, or `platform`; and CodeQL on `main`. Only CodeQL runs today; `cargo xtask fuzz-smoke`
-  comes with roadmap task M0.7 and `cargo xtask crash` with M3.8.
+  `txn`, or `platform`; and CodeQL on `main`. CodeQL is the only one CI runs today.
+  `cargo xtask fuzz-smoke` runs locally from roadmap task M0.7, and CI runs it from M0.8;
+  `cargo xtask crash` comes with M3.8.
 - **CI:** today only `.github/workflows/codeql.yml` runs on pushes and pull requests, and
   `.github/workflows/release.yml` runs `cargo fmt`, Clippy, and the tests on a `v*` tag before it
   publishes. Roadmap task M0.8 adds a CI workflow that
