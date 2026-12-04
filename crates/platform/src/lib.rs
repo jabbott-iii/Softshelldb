@@ -14,10 +14,81 @@
 
 #![forbid(unsafe_code)]
 
-//! `softshell-platform` will be the only crate that touches files and the operating system: the
-//! `Vfs` trait (a virtual filesystem: the file operations the storage engine needs), its
-//! implementations over the real filesystem, in memory, and with injected faults, and OS-seeded
-//! randomness. All of the workspace's OS-specific code will live here.
+//! `softshell-platform` is the only softshellDB crate that touches files and the operating system.
+//! It defines the [`Vfs`](vfs::Vfs) trait (a virtual filesystem: the file operations the storage
+//! engine needs, and no others), so the engine has one meaning per operation on every OS. Today it
+//! has the trait and [`MemVfs`](mem::MemVfs), which keeps files in memory. `OsVfs`, over the real
+//! filesystem, lands in roadmap tasks M1.2–M1.4, one OS at a time; `FaultVfs`, which simulates
+//! crashes and I/O errors, in M1.5; and `OsEntropy`, OS-seeded randomness for IDs, in M1.2 and
+//! M1.4.
 //!
-//! Its design is in `docs/subsystems/platform.md`, and what each OS guarantees in
-//! `docs/03-platforms.md`. Roadmap tasks M1.1–M1.5 will build it.
+//! It depends only on the standard library and contains no `unsafe` code. Applications aren't
+//! meant to use it directly: the `softshelldb` crate will build on it and re-export what callers
+//! need. Its design is in [`docs/subsystems/platform.md`], and what each operation means on each
+//! OS in [`docs/03-platforms.md`].
+//!
+//! [`docs/subsystems/platform.md`]: https://github.com/jabbott-iii/softshellDB/blob/main/docs/subsystems/platform.md
+//! [`docs/03-platforms.md`]: https://github.com/jabbott-iii/softshellDB/blob/main/docs/03-platforms.md
+//!
+//! # The parts
+//!
+//! - The interface: [`vfs::Vfs`], with the handles it opens, [`vfs::WritableFile`] for appending
+//!   and [`vfs::RandomAccessFile`] for reading at offsets, and [`vfs::FileLock`], an exclusive
+//!   lock released on drop.
+//! - Errors: [`error::VfsError`], which names the [`vfs::OpKind`] that failed and its path, and
+//!   keeps the OS's error as its source, and [`error::VfsErrorKind`] to match on.
+//! - In memory: [`mem::MemVfs`], with the same meaning for each operation as the OS and no
+//!   durability model.
+//!
+//! # Example
+//!
+//! Writing a file, making it durable, and reading part of it back, then taking a lock:
+//!
+//! ```
+//! use std::path::Path;
+//!
+//! use softshell_platform::error::VfsErrorKind;
+//! use softshell_platform::mem::MemVfs;
+//! use softshell_platform::vfs::Vfs;
+//!
+//! let vfs = MemVfs::new();
+//! let dir = Path::new("db");
+//! vfs.create_dir_all(dir)?;
+//!
+//! let path = dir.join("000001.wal");
+//! let mut file = vfs.create_new(&path)?;
+//! file.append(b"hello, world")?;
+//! file.sync_data()?; // the bytes are durable
+//! vfs.sync_dir(dir)?; // and so is the new file's name
+//!
+//! let reader = vfs.open_read(&path)?;
+//! let mut buf = [0; 5];
+//! reader.read_exact_at(7, &mut buf)?;
+//! assert_eq!(&buf, b"world");
+//!
+//! // One handle at a time holds a lock, and a second attempt fails at once.
+//! let lock = vfs.lock_exclusive(&dir.join("LOCK"))?;
+//! let err = vfs.lock_exclusive(&dir.join("LOCK")).unwrap_err();
+//! assert_eq!(err.kind(), VfsErrorKind::Locked);
+//! drop(lock);
+//! vfs.lock_exclusive(&dir.join("LOCK"))?;
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
+//!
+//! # Using it safely
+//!
+//! - Appended bytes are durable only after [`WritableFile::sync_data`](vfs::WritableFile::sync_data),
+//!   and a created or removed file only after [`Vfs::sync_dir`](vfs::Vfs::sync_dir) on its
+//!   directory. [`Vfs::rename_durable`](vfs::Vfs::rename_durable) is durable when it returns.
+//! - Never retry a failed sync. The OS may have dropped the data it was syncing, so a retry can
+//!   succeed without it reaching the disk; halt writes instead (ADR-0011, a failed sync halts
+//!   writes).
+//! - [`RandomAccessFile::read_exact_at`](vfs::RandomAccessFile::read_exact_at) has no shared
+//!   file position, so any number of threads may read through one handle at once.
+//! - A [`vfs::FileLock`] is held until it is dropped, and it also excludes other handles in the
+//!   same process.
+//! - [`mem::MemVfs`] refuses a path with a `..` component, and it renames files only.
+
+pub mod error;
+pub mod mem;
+pub mod vfs;

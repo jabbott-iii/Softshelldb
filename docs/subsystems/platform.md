@@ -33,7 +33,8 @@ what the standard library does on macOS and Windows before the engine relies on 
 
 ## The `Vfs` trait
 
-M1.1 builds this.
+Built in M1.1 as described here, in the modules `vfs` (the traits, `FileLock`, and `OpKind`) and
+`error` (`VfsError`). The code adds a provided `is_empty` to both handle traits.
 
 ```rust
 pub trait Vfs: Send + Sync + 'static {
@@ -67,9 +68,19 @@ pub trait RandomAccessFile: Send + Sync {
 - Nothing is durable until `sync_data`. A created, renamed, or removed file is durable only
   after `sync_dir` on its directory. On NTFS the metadata journal may make it durable sooner;
   `FaultVfs`'s `Ntfs` profile models that, and the engine never relies on it.
-- `VfsError` keeps the operation, the path, and the OS error's `io::ErrorKind`. A lock already
-  held is its own kind, `Locked`, which the facade reports as the Locked error.
-- `FileLock` releases the lock when dropped.
+- `VfsError` names the operation that failed, as an `OpKind`, and its path, plus the target of a
+  rename. It keeps the OS's `io::Error` as its source, so the OS error code isn't lost, and
+  `kind()` returns `VfsErrorKind::Io` with the `io::ErrorKind`. A lock already held is its own
+  kind, `VfsErrorKind::Locked`, which the facade reports as the Locked error.
+- `lock_exclusive` creates the file, empty, if it doesn't exist, because a new database has no
+  `LOCK` file yet. It fails at once if any other handle holds the lock, in another process or in
+  this one. `FileLock` releases the lock when dropped.
+- `WritableFile::len` is the file's size when the handle opened it plus what that handle
+  appended. `RandomAccessFile::len` is the size when the file was opened for reading; reads past
+  it still succeed if the file has grown, as on the OS, but the engine opens a file for reading
+  only after it has finished writing it.
+- `read_exact_at` fails with `UnexpectedEof` when the file ends before the buffer is full, and
+  an empty buffer succeeds at any offset, as the standard library's `read_exact_at` does.
 
 ## `OsVfs`: the real filesystem
 
@@ -103,11 +114,16 @@ the durability contract per OS; this table names the standard-library call behin
 
 ## `MemVfs` and `FaultVfs`
 
-M1.1 builds `MemVfs`, and M1.5 builds `FaultVfs`.
+M1.1 built `MemVfs`, in the module `mem`, and M1.5 builds `FaultVfs`.
 
 - `MemVfs` keeps files in memory with the same semantics as `OsVfs` and no durability model:
   everything is durable at once. `TxnDb::open_in_memory()` and `Database::open_in_memory()` use
-  it, and so do most unit tests.
+  it, and so do most unit tests. A removed or replaced file stays readable and writable through
+  the handles that have it open, as on Unix, and a lock belongs to the file, so it moves with a
+  rename. It differs from the OS only where the engine never goes: it refuses a path with a `..`
+  component (`InvalidInput`), renames files but not directories (`Unsupported`), gives the error
+  Linux gives where the OSes disagree (`IsADirectory`, `NotADirectory`), and refuses a directory
+  where a file is needed, or a file where a directory is needed, even where the OS would allow it.
 - `FaultVfs` wraps another `Vfs` and keeps, for each file, a durable image and the writes made
   since the last sync. It is compiled for tests, and outside them only with the
   `fault-injection` feature, for `cargo xtask crash` and the fuzz targets.
@@ -172,7 +188,7 @@ impl softshell_core::id::Entropy for OsEntropy { /* fill(&mut self, buf) */ }
 
 | Invariant | Test | Task |
 | :- | :- | :- |
-| 1 | `crates/platform/tests/conformance.rs`, run over `MemVfs` (M1.1), `OsVfs` in a temporary directory under `target/` (M1.2–M1.4), and `FaultVfs` without crashes (M1.5) | M1.1–M1.5 |
+| 1 | `crates/platform/tests/conformance.rs`, run over `MemVfs` (M1.1), `OsVfs` in a temporary directory under `target/` (M1.2–M1.4), and `FaultVfs` without crashes (M1.5). `conformance_suite!(module, setup)` runs every case over one implementation, as one test each | M1.1–M1.5 |
 | 2 | `fault::tests::crash_drops_exactly_the_unsynced_writes`, `crash_keeps_an_aligned_torn_prefix` | M1.5 |
 | 3 | `fault::tests::directory_operations_follow_the_profile` | M1.5 |
 | 4 | `fault::tests::scheduled_failures_fire_on_the_nth_call` | M1.5 |
@@ -181,6 +197,10 @@ impl softshell_core::id::Entropy for OsEntropy { /* fill(&mut self, buf) */ }
 | 7 | `cargo xtask unsafe`, and the `forbid` lint at compile time | M0.6 |
 
 - CI (M0.8) runs the conformance suite on every runner, so each OS's `OsVfs` is tested on that OS.
+- The suite checks only what every supported OS does the same way. `mem::tests` checks the rest of
+  `MemVfs`'s behavior, and `mem::tests::random_steps_match_a_model` runs random creates, appends,
+  removes, renames, and reads against a map of file names to contents, with
+  `softshell_core::testing::check_sized`.
 - What a test can't observe, such as whether a sync reached the drive's stable storage, M1.3 and
   M1.4 check by reading the standard library's source for the pinned toolchain and by
   power-cutting a virtual machine; each task records how in its notes.

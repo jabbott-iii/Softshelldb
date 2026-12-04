@@ -70,9 +70,9 @@
     {
       "name": "Durable files on three OSes",
       "area": "Storage",
-      "summary": "All file access will go through one interface whose sync, rename, and lock operations mean the same thing on Linux, macOS, and Windows, verified on each OS and built on the standard library alone.",
+      "summary": "One file interface, built on the standard library alone, has an in-memory implementation and a conformance suite that every implementation must pass. Its implementation over the real filesystem will make sync, rename, and lock mean the same thing on Linux, macOS, and Windows, verified on each OS.",
       "tasks": ["M1.1", "M1.2", "M1.3", "M1.4"],
-      "ticked": []
+      "ticked": ["M1.1"]
     },
     {
       "name": "Crash testing",

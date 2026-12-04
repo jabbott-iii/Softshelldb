@@ -387,7 +387,25 @@ fault-injecting implementation for tests.
 **Decisions:** ADR-0003 (no `unsafe` code), ADR-0006 (targets), ADR-0011 (visible only when
 durable), and ADR-0018 (our own test tools).
 
-- [ ] **M1.1 — platform: the `Vfs` trait, `MemVfs`, and the conformance suite**
+- [x] **M1.1 — platform: the `Vfs` trait, `MemVfs`, and the conformance suite**
+  - Note: 2026-12-04: built and verified on Linux x86_64 with rustc 1.100.1, in the modules `vfs`
+    (the three traits, `FileLock`, and `OpKind`), `error` (`VfsError` and `VfsErrorKind`), and
+    `mem` (`MemVfs`). `VfsError` keeps the OS's `io::Error` as its source, not only its kind, so
+    the OS error code reaches the logs. `OpKind`, which M1.5's `FaultVfs::fail_at` takes, names
+    each operation of the three traits.
+  - Note: 2026-12-04: `lock_exclusive` creates the lock file, empty, if it doesn't exist, because
+    a new database has no `LOCK` yet. `WritableFile::len` is the size at open plus that handle's
+    appends, and `RandomAccessFile::len` is the size at open, so `OsVfs` can cache both instead of
+    asking the OS. Both handle traits gained a provided `is_empty`.
+  - Note: 2026-12-04: the suite has 20 cases, each run as its own test by
+    `conformance_suite!(module, setup)`, where `setup(case)` returns the `Vfs` and an empty
+    directory. The cases check only what Linux, macOS, and Windows do alike; for example, the
+    listing case uses no two names that differ only in case, because APFS and NTFS ignore case by
+    default. `mem::tests` covers the rest of `MemVfs`, including a model test of 200 random
+    sequences of creates, appends, removes, renames, and reads.
+  - Note: 2026-12-04: `softshell-platform` has `softshell-core` as a dev-dependency, for
+    `testing::check_sized` in the model test. The dependency matrix allows the edge, and M1.2
+    makes it a normal dependency for `OsEntropy`.
   - Depends: M0.6
   - Do:
     - Build the `Vfs`, `WritableFile`, and `RandomAccessFile` traits, `VfsError`, `FileLock`, and
@@ -401,6 +419,14 @@ durable), and ADR-0018 (our own test tools).
     `cargo xtask ci` (expect `== ci: all 9 checks passed`)
 
 - [ ] **M1.2 — platform: `OsVfs` on Linux, and OS-seeded randomness**
+  - Note (from M1.1): 2026-12-04: add `conformance_suite!(os_vfs, os_vfs_setup)` to
+    `tests/conformance.rs`, with `os_vfs_setup` making a fresh directory for each case under
+    `CARGO_TARGET_TMPDIR`, as `crates/core/tests/log_file.rs` does. The suite expects
+    `read_exact_at` to fail with `UnexpectedEof` past the end and to succeed on an empty buffer at
+    any offset. The standard library's Unix `read_exact_at` does both in 1.100.1
+    (`library/std/src/os/unix/fs.rs`, lines 120–134). `VfsError::io` and `VfsError::rename` build
+    the errors, and `FileLock::new(path, held)` holds whatever value keeps the lock, such as the
+    open `File`.
   - Depends: M1.1
   - Do:
     - Build `OsVfs` for Linux with the standard-library calls in "`OsVfs`: the real filesystem"
@@ -436,6 +462,8 @@ durable), and ADR-0018 (our own test tools).
 - [ ] **M1.4 — platform: `OsVfs` on Windows, with directory flushes and renames verified**
   - ⏳ needs Windows: the conformance suite and `lock_across_processes` on the Windows CI runner,
     and a power-cut test in a virtual machine
+  - Note (from M1.1): 2026-12-04: the conformance case `remove_keeps_open_readers_working` removes
+    a file a reader has open, so it passes on Windows only with read, write, and delete sharing.
   - Depends: M1.2, M0.8
   - Decide first: if `FlushFileBuffers` on a directory opened with `FILE_FLAG_BACKUP_SEMANTICS`
     fails or doesn't make a rename durable, should `sync_dir` rely on NTFS's journal, or should

@@ -1,9 +1,10 @@
 # softshell-platform
 
-`softshell-platform` will be the only softshellDB crate that touches files and the operating system:
-the `Vfs` trait (a virtual filesystem: the file operations the storage engine needs), its
-implementations over the real filesystem, in memory, and with injected faults, and OS-seeded
-randomness.
+`softshell-platform` is the only softshellDB crate that touches files and the operating system. It
+defines the `Vfs` trait (a virtual filesystem: the file operations the storage engine needs), whose
+operations are specified to mean the same thing on Linux, macOS, and Windows. Today it has the
+trait and `MemVfs`, which keeps files in memory. Implementations over the real filesystem and with
+injected faults, and OS-seeded randomness, are planned.
 
 It is part of [softshellDB](https://github.com/jabbott-iii/softshellDB), an embedded NoSQL database
 engine in Rust for key-value, document, and graph data, built with no third-party crates and no
@@ -14,7 +15,10 @@ callers need.
 ## Status
 
 Version 0.1.0 is an empty placeholder that holds this name on crates.io. It contains no code.
-Roadmap tasks M1.1–M1.5 will build it, and a later version will be the first with code. The
+The repository is ahead of it: it has the `Vfs` trait, its file handles and errors, `MemVfs`, and
+a conformance suite that every implementation must pass (roadmap task M1.1). Roadmap tasks
+M1.2–M1.4 will build `OsVfs` over the real filesystem, one OS at a time, M1.5 will build
+`FaultVfs`, and a later version will be the first published with code. The
 [roadmap](https://github.com/jabbott-iii/softshellDB/blob/main/docs/roadmap.md) tracks the work.
 
 ## Usage

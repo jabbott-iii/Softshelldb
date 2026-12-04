@@ -44,6 +44,9 @@ version = "0.1.0"
 [[package]]
 name = "softshell-platform"
 version = "0.1.0"
+dependencies = [
+ "softshell-core",
+]
 
 [[package]]
 name = "softshell-storage"
