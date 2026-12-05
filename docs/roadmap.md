@@ -789,7 +789,7 @@ crash tests at every sync point.
 copy-on-write memtable), ADR-0010 (one writer, snapshot readers), ADR-0011 (visible only when
 durable), ADR-0016 (checksums and versioned formats), and ADR-0018 (our own test tools).
 
-- [ ] **M3.1 — storage: write batches and the WAL**
+- [x] **M3.1 — storage: write batches and the WAL**
   - Note (from M2.4): `framing::Reader` takes a whole file's bytes, because `softshell-codec` does
     no I/O, so replay reads each segment into memory first. Read the newest segment with
     `FilePosition::Last` and every older one with `FilePosition::Earlier`. After a `TornTail`,
@@ -800,6 +800,40 @@ durable), ADR-0016 (checksums and versioned formats), and ADR-0018 (our own test
     error there drops synced records with only a warning. And damage that starts before the last
     block is `Corruption`, even when a crash caused it: for example, a filesystem that shows
     zeros for more than a block of lost appended bytes, which `FaultVfs`'s `Tear` never produces.
+  - Note: 2026-12-05: built and verified on Linux x86_64 with rustc 1.100.1, in the `key`,
+    `error`, `batch`, and `wal` modules. "Internal keys and sequence numbers" and "Write batches
+    and the WAL" in [`subsystems/storage-engine.md`](subsystems/storage-engine.md) now record how
+    the code settles what the spec left open, with a table of the exact error for each segment
+    that doesn't belong. `Sequence::MAX` is 2^56 − 1, and no operation gets `Sequence::ZERO`.
+    Internal keys compare by user key and then by trailer, not byte by byte, which would sort `a`
+    after `ab`. The reader checks a header's magic, then its version, then its length, so a
+    longer header of a later version reports its version. A segment of another version is
+    `Corruption` with `UnsupportedVersion`, since `StorageError` has no kind of its own for it.
+  - Note: 2026-12-05: both sides refuse an empty batch, a first sequence number of 0, and a last
+    one past `Sequence::MAX`. A `WriteBatch` holds its operations encoded, so a decoded batch
+    takes as much memory as its record. Replay starts after `after`, and each batch must start
+    right after the one before it, across segments too, or replay stops with `SequenceGap`. An
+    empty newest segment is a torn tail of 0 bytes, and an empty earlier one is `MissingHeader`.
+    A key or value over the replayer's limits is `StorageError::Limit` with the file and offset,
+    not corruption. `SegmentWriter::create` syncs the directory, which a `FaultVfs` crash test
+    checks: storage's tests reach `FaultVfs` through a dev-dependency on `softshell-platform` with
+    the `fault-injection` feature.
+  - Note: 2026-12-05: a separate encoder in Python, written from the specs and not kept in the
+    repository, wrote the 12 fixtures in `tests/fixtures/wal/v1/`. Beside each `.wal` file, a
+    JSON file gives its database, segment number, `after`, and batches. The largest,
+    `crosses-a-block`, is 40,131 bytes. `fixtures_v1` reads all 12 as the newest segment and as an
+    earlier one, rejects each as another database's, and checks that `SegmentWriter` writes the
+    same bytes for all 12. The 26 seeds in `fuzz/corpus/wal_segment/` are the fixtures and 14
+    more, and the 18 in `fuzz/corpus/wal_batch/` are 8 valid records and 10 invalid ones.
+    `.gitattributes` marks `*.wal` and `*.batch` as `binary`. The fuzzer's usage text now lines
+    its descriptions up after the longest target name, `wal_segment`.
+  - Note: 2026-12-05: `cargo xtask fuzz-smoke --target wal_segment --secs 60` ran 2,111,558
+    inputs in 60.0 s from `--seed 1796498167644666639`, and `--target wal_batch` ran 1,154,047
+    in 60.0 s from `--seed 1796498227812023606`, both with no findings. The storage crate has 67
+    unit tests, 3 in `fixtures_v1`, and 5 doc tests. By hand, 24 mutations of the checks in
+    `batch.rs`, `wal.rs`, and `key.rs` each made a test fail, once
+    `a_batch_fits_its_bound_exactly_at_every_varint_width` covered the one the first pass missed:
+    `WriteBatch`'s size estimate for a length of exactly 7, 14, or 21 bits.
   - Depends: M1.5, M2.4
   - Do:
     - Build `WriteBatch`, WAL segments, and WAL replay, as "Internal keys and sequence numbers"
@@ -831,6 +865,12 @@ durable), ADR-0016 (checksums and versioned formats), and ADR-0018 (our own test
     state lock for the whole of every operation but `read_exact_at`. A held sync must release
     that lock while it waits, or every other writer blocks behind it, which M5.3's
     `pipelining_order` can't allow.
+  - Note (from M3.1): 2026-12-05: `SegmentWriter` doesn't halt itself after a failed `append` or
+    `sync`; the commit path must. When the memtable fills and a new segment starts, sync the old
+    segment before `SegmentWriter::create` makes the new one, under every sync policy. Once a
+    newer segment exists, replay reads the old one as an earlier segment, where a torn tail is
+    `Corruption`, so the database wouldn't open. `WriteBatch::new` clamps its bound to
+    `MAX_BATCH_BYTES`, 64 MiB.
   - Depends: M3.1, M3.2
   - Decide first: should `SyncPolicy::Interval` have a default interval, or must every caller
     pass one?
@@ -855,6 +895,9 @@ durable), ADR-0016 (checksums and versioned formats), and ADR-0018 (our own test
     `n + n / 128 + 12` bytes for `n` bytes of input, so it can grow a block a little. Storing a
     block compressed only when SLZ saves at least 12.5% is this task's job: compare the stream's
     length with the block's before choosing compression type 1.
+  - Note (from M3.1): 2026-12-05: `InternalKey` has no parser yet. Reading one back from an SST
+    block, with checks for its 8-byte trailer and a known kind, is this task's, and so is its
+    fuzz coverage through the SST targets.
   - Depends: M1.1, M2.3
   - Do:
     - Build the SST writer and reader, the block format, and the bloom filter, as "SST files" in
@@ -873,6 +916,12 @@ durable), ADR-0016 (checksums and versioned formats), and ADR-0018 (our own test
     Damage that a cut-short write leaves, in its last 32 KiB block, is then a `TornTail`, the torn
     last record that "Recovery" in [`subsystems/storage-engine.md`](subsystems/storage-engine.md)
     drops, and any other damage is `Corruption`.
+  - Note (from M3.1): 2026-12-05: pass the manifest's `last_sequence` to `Replayer::new` as
+    `after`. Listing the segments in the directory and parsing their names is this task's:
+    `segment_name` writes the number in at least six digits. When replay returns a `TornTail`,
+    stop replaying that segment, for example by flushing what it replayed and recording a
+    `log_number` past it, before the new segment exists. A newer segment makes it an earlier one,
+    and its torn tail `Corruption`.
   - Depends: M3.3, M3.4
   - Do:
     - Build the manifest, `CURRENT`, `IDENTITY`, `LOCK`, flushing, and recovery on open, as

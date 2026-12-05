@@ -12,3 +12,13 @@ categories.workspace = true
 
 [lints]
 workspace = true
+
+[dependencies]
+softshell-core.workspace = true
+softshell-platform.workspace = true
+softshell-codec.workspace = true
+
+[dev-dependencies]
+# `FaultVfs`, to check what a crash leaves of a WAL segment ("Feature flags"
+# in docs/01-architecture.md: a feature only through a dev-dependency).
+softshell-platform = { workspace = true, features = ["fault-injection"] }

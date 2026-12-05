@@ -13,7 +13,14 @@ callers need.
 ## Status
 
 Version 0.1.0 is an empty placeholder that holds this name on crates.io. It contains no code.
-Roadmap milestones M3 and M4 will build it, and a later version will be the first with code. The
+The repository is ahead of it: it has the engine's first layer (roadmap task M3.1). Sequence
+numbers and internal keys sort the versions of each user key newest first. A `WriteBatch` holds
+puts and deletes that commit together, bounded in size. The write-ahead log (WAL) is a series of
+segment files of checksummed records: `SegmentWriter` appends batches to a segment, and `Replayer`
+reads the segments back in order after a crash. It refuses a segment from another database or of
+another format version, and tells a torn tail, which a crash leaves at the end of the newest
+segment, apart from corruption. The memtable, the write path, sorted files, and recovery come with
+the rest of milestones M3 and M4, and a later version will be the first published with code. The
 [roadmap](https://github.com/jabbott-iii/softshellDB/blob/main/docs/roadmap.md) tracks the work.
 
 ## Usage

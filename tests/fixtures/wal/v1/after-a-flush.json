@@ -1,0 +1,13 @@
+{
+  "database": {"$id": "01JXFAAKGHF8YSRATFC20X5RX4"},
+  "segment": 7,
+  "after": 41,
+  "batches": [
+    {"first": 42, "ops": [
+      ["put", {"$bytes": "aw=="}, {"$bytes": "dg=="}]
+    ]},
+    {"first": 43, "ops": [
+      ["delete", {"$bytes": "aw=="}]
+    ]}
+  ]
+}

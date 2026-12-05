@@ -21,6 +21,7 @@
 //! a panic or a hang.
 
 use std::borrow::Cow;
+use std::path::Path;
 
 use softshell_codec::framing::{
     self, BLOCK_BYTES, FilePosition, FramingError, FramingErrorKind, RecordTooLarge,
@@ -34,6 +35,10 @@ use softshell_codec::value::{Object, Value};
 use softshell_core::clock::Timestamp;
 use softshell_core::id::Id;
 use softshell_core::limits::Limits;
+use softshell_storage::batch::{BatchError, MAX_BATCH_BYTES, Op, WriteBatch};
+use softshell_storage::error::{CorruptionDetail, StorageError};
+use softshell_storage::key::Sequence;
+use softshell_storage::wal::{Replayer, SegmentHeader, TornTail};
 
 /// One decoder to fuzz.
 #[derive(Clone, Copy, Debug)]
@@ -49,7 +54,7 @@ pub(crate) struct Target {
 }
 
 /// Every target, in the order a run without `--target` runs them.
-pub(crate) static TARGETS: [Target; 6] = [
+pub(crate) static TARGETS: [Target; 8] = [
     Target {
         name: "json",
         about: "JSON text, `softshell_codec::json::parse`",
@@ -79,6 +84,16 @@ pub(crate) static TARGETS: [Target; 6] = [
         name: "framing",
         about: "framed log files, `softshell_codec::framing::Reader`",
         run: framing_target,
+    },
+    Target {
+        name: "wal_segment",
+        about: "WAL segments, `softshell_storage::wal::Replayer::read_segment`",
+        run: wal_segment_target,
+    },
+    Target {
+        name: "wal_batch",
+        about: "WAL batch records, `softshell_storage::batch::WriteBatch::decode`",
+        run: wal_batch_target,
     },
 ];
 
@@ -670,6 +685,327 @@ fn check_frames(data: &[u8], frame: Frame) -> Result<(), String> {
     Ok(())
 }
 
+/// The database a `wal_segment` input is read as when its first record
+/// isn't a header that names one.
+const FUZZ_DATABASE: Id = Id::from_u128(0x5EA5);
+
+/// The path a `wal_segment` input is read from, for its errors.
+const SEGMENT_PATH: &str = "fuzz.wal";
+
+/// What replaying a `wal_segment` input gives: how it ended, the batches it
+/// applied, and its last sequence number then.
+#[derive(Debug)]
+struct Replay {
+    result: Result<Option<TornTail>, StorageError>,
+    batches: Vec<(Sequence, WriteBatch)>,
+    last: Sequence,
+}
+
+/// WAL segments: the input is a segment file, read as the segment its
+/// header says it is, after the sequence number right before its first
+/// batch, as [`segment_expectations`] works out, so a valid segment gets
+/// past those checks to its batches. Read as the newest segment and as an
+/// earlier one, it must replay the same batches and stop at the same
+/// problem, as [`check_segment_positions`] says. Tight limits may only stop
+/// it sooner with a limit error, and the header and batches it replays must
+/// frame to the file's bytes up to where it stopped.
+fn wal_segment_target(input: &[u8]) -> Result<(), String> {
+    let (header, after) = segment_expectations(input);
+    let read = |limits, position| replay_segment(input, header, after, limits, position);
+    let last = read(Limits::default(), FilePosition::Last);
+    let earlier = read(Limits::default(), FilePosition::Earlier);
+    check_segment_positions(&last, &earlier, input.len())?;
+    check_segment_limits(&last, &read(tight_limits(), FilePosition::Last))?;
+    check_segment_reframes(&last, header, input)
+}
+
+/// The header a `wal_segment` input is read as, from its first record when
+/// that is a header, and the sequence number replay starts after: one
+/// before the first sequence number its second record gives, when that is
+/// in range.
+fn segment_expectations(input: &[u8]) -> (SegmentHeader, Sequence) {
+    let mut records = framing::Reader::new(input, FilePosition::Last);
+    let header = records
+        .next()
+        .and_then(Result::ok)
+        .and_then(|record| SegmentHeader::decode(&record).ok())
+        .unwrap_or(SegmentHeader {
+            database: FUZZ_DATABASE,
+            number: 1,
+        });
+    let after = records
+        .next()
+        .and_then(Result::ok)
+        .and_then(|record| {
+            record
+                .get(..8)
+                .and_then(|first| <[u8; 8]>::try_from(first).ok())
+        })
+        .map(u64::from_le_bytes)
+        .and_then(|first| first.checked_sub(1))
+        .and_then(Sequence::new)
+        .unwrap_or(Sequence::ZERO);
+    (header, after)
+}
+
+/// Replays `input` as segment `header` at `position`, after `after`, under
+/// `limits`.
+fn replay_segment(
+    input: &[u8],
+    header: SegmentHeader,
+    after: Sequence,
+    limits: Limits,
+    position: FilePosition,
+) -> Replay {
+    let mut replayer = Replayer::new(header.database, after, limits);
+    let mut batches = Vec::new();
+    let result = replayer.read_segment(
+        Path::new(SEGMENT_PATH),
+        header.number,
+        input,
+        position,
+        |first, batch| {
+            batches.push((first, batch));
+            Ok(())
+        },
+    );
+    Replay {
+        result,
+        batches,
+        last: replayer.last_sequence(),
+    }
+}
+
+/// How a replay ended, for a finding's message.
+fn describe(result: &Result<Option<TornTail>, StorageError>) -> String {
+    match result {
+        Ok(None) => "its end".to_owned(),
+        Ok(Some(torn)) => format!(
+            "a torn tail of {} bytes at offset {}",
+            torn.bytes, torn.offset
+        ),
+        Err(err) => format!("\"{err}\""),
+    }
+}
+
+/// Checks that one segment of `len` bytes replayed as the newest, `last`,
+/// and as an earlier one, `earlier`, applies the same batches and stops at
+/// the same problem: the same error, or in the newest a torn tail that runs
+/// to the end of the file where the earlier one finds corruption in the
+/// framing at or after the torn tail's offset, or no header in an empty
+/// file.
+fn check_segment_positions(last: &Replay, earlier: &Replay, len: usize) -> Result<(), String> {
+    if last.batches != earlier.batches || last.last != earlier.last {
+        return Err("the newest segment and an earlier one replay different batches".to_owned());
+    }
+    let len = u64::try_from(len).unwrap_or(u64::MAX);
+    let agree = match (&last.result, &earlier.result) {
+        (Ok(None), Ok(None)) => true,
+        (Ok(Some(torn)), Err(StorageError::Corruption { offset, detail, .. })) => {
+            let to_the_end = torn.offset.checked_add(torn.bytes) == Some(len);
+            to_the_end
+                && match detail {
+                    CorruptionDetail::Framing(_) => (torn.offset..=len).contains(offset),
+                    CorruptionDetail::MissingHeader => len == 0,
+                    _ => false,
+                }
+        }
+        (Err(at_last), Err(at_earlier)) => at_last.to_string() == at_earlier.to_string(),
+        _ => false,
+    };
+    if agree {
+        Ok(())
+    } else {
+        Err(format!(
+            "the newest segment ends with {}, but an earlier one with {}",
+            describe(&last.result),
+            describe(&earlier.result)
+        ))
+    }
+}
+
+/// Checks that tight limits, under which the same segment replayed as
+/// `tight`, only ever stop the replay sooner, with a limit error: otherwise
+/// it must replay exactly as under the defaults, as `default`.
+fn check_segment_limits(default: &Replay, tight: &Replay) -> Result<(), String> {
+    match &tight.result {
+        Err(StorageError::Limit { .. }) if default.batches.starts_with(&tight.batches) => Ok(()),
+        Err(StorageError::Limit { .. }) => {
+            Err("tight limits replay batches the defaults don't".to_owned())
+        }
+        result
+            if tight.batches == default.batches
+                && describe(result) == describe(&default.result) =>
+        {
+            Ok(())
+        }
+        result => Err(format!(
+            "tight limits change the replay: it ends with {}, not {}",
+            describe(result),
+            describe(&default.result)
+        )),
+    }
+}
+
+/// Checks that `header` and the batches `replay` applied, framed again, are
+/// the bytes of `input` up to where the replay stopped: its end, a torn
+/// tail, or a batch record that doesn't decode, doesn't follow on, or is
+/// over a limit. Damage to the framing or the header is left to the
+/// `framing` target and the replay's own checks.
+fn check_segment_reframes(
+    replay: &Replay,
+    header: SegmentHeader,
+    input: &[u8],
+) -> Result<(), String> {
+    let end = match &replay.result {
+        Ok(None) => u64::try_from(input.len()).unwrap_or(u64::MAX),
+        Ok(Some(torn)) => torn.offset,
+        Err(StorageError::Corruption {
+            offset,
+            detail: CorruptionDetail::Batch(_) | CorruptionDetail::SequenceGap { .. },
+            ..
+        }) => *offset,
+        Err(StorageError::Limit {
+            location: Some(location),
+            ..
+        }) => location.offset,
+        Err(_) => return Ok(()),
+    };
+    let mut records = Vec::new();
+    if end > 0 {
+        records.push(header.encode().to_vec());
+    }
+    for (first, batch) in &replay.batches {
+        let record = batch
+            .encode(*first)
+            .map_err(|err| format!("a replayed batch doesn't encode: {err}"))?;
+        records.push(record);
+    }
+    let records: Vec<&[u8]> = records.iter().map(Vec::as_slice).collect();
+    let framed = frame_records(&records)
+        .map_err(|err| format!("the records replayed don't frame: {err}"))?;
+    match usize::try_from(end).ok().and_then(|end| input.get(..end)) {
+        Some(prefix) if prefix == framed.as_slice() => Ok(()),
+        Some(_) => Err(
+            "the header and batches replayed frame to other bytes than the segment holds"
+                .to_owned(),
+        ),
+        None => Err(format!(
+            "replay stopped at offset {end}, past the segment's end"
+        )),
+    }
+}
+
+/// The type of `WriteBatch::decode`.
+type DecodeBatch = fn(&[u8], &Limits) -> Result<(Sequence, WriteBatch), BatchError>;
+
+/// WAL batches: the input is one batch record. What decodes must survive
+/// tight limits as [`check_batch_limits`] says, and encode and rebuild as
+/// [`check_batch_reencodes`] says. And a batch built from the input's two
+/// halves must encode and decode back, which tries the writer on every
+/// input.
+fn wal_batch_target(input: &[u8]) -> Result<(), String> {
+    let decoded = WriteBatch::decode(input, &Limits::default());
+    check_batch_limits(WriteBatch::decode, input, decoded.as_ref())?;
+    if let Ok((first, batch)) = &decoded {
+        check_batch_reencodes(*first, batch, input)?;
+    }
+    check_batch_builds(WriteBatch::decode, input)
+}
+
+/// Checks that tight limits only ever turn a batch into a limit error: a
+/// record that `decode` accepts under [`tight_limits`] must give the same
+/// batch under the defaults, whose result is `default`, and a record may
+/// fail under tight limits only with the defaults' error or a limit error.
+fn check_batch_limits(
+    decode: DecodeBatch,
+    input: &[u8],
+    default: Result<&(Sequence, WriteBatch), &BatchError>,
+) -> Result<(), String> {
+    match (decode(input, &tight_limits()), default) {
+        (Ok(tight), Ok(read)) if tight == *read => Ok(()),
+        (Ok(_), Ok(_)) => Err("tight limits change the batch decoded".to_owned()),
+        (Ok(_), Err(err)) => Err(format!(
+            "tight limits accept a batch the defaults reject: {err}"
+        )),
+        (Err(err), Ok(_)) if !err.is_limit() => Err(format!(
+            "tight limits reject a batch the defaults accept, with an error that is not a limit: {err}"
+        )),
+        (Err(err), Err(default)) if !err.is_limit() && err != *default => Err(format!(
+            "tight limits reject a batch with another error that is not a limit: {err}, not {default}"
+        )),
+        (Err(_), _) => Ok(()),
+    }
+}
+
+/// Checks that `batch`, which decoded from `input` with `first`, encodes
+/// back to `input` exactly, and that its operations, read back, rebuild an
+/// equal batch.
+fn check_batch_reencodes(first: Sequence, batch: &WriteBatch, input: &[u8]) -> Result<(), String> {
+    let encoded = batch
+        .encode(first)
+        .map_err(|err| format!("a decoded batch doesn't encode: {err}"))?;
+    if encoded != input || batch.encoded_len() != input.len() {
+        return Err("the batch doesn't encode back to its record".to_owned());
+    }
+    let mut rebuilt = WriteBatch::new(MAX_BATCH_BYTES, &Limits::default());
+    for op in batch {
+        rebuilt
+            .push(op)
+            .map_err(|err| format!("an operation read doesn't fit a new batch: {err}"))?;
+    }
+    if rebuilt != *batch || batch.iter().count() != batch.len() {
+        return Err("the operations read rebuild another batch".to_owned());
+    }
+    Ok(())
+}
+
+/// Checks that a batch built from `input`'s two halves, a put of the front
+/// to the back, a delete of the front, and a put of the back to nothing,
+/// numbered from a first sequence number taken from the input, encodes and
+/// decodes back with `decode` as the same batch.
+fn check_batch_builds(decode: DecodeBatch, input: &[u8]) -> Result<(), String> {
+    let (front, back) = input.split_at(input.len() / 2);
+    let mut limits = Limits::default();
+    limits.max_key_bytes = limits.max_key_bytes.max(input.len());
+    limits.max_document_bytes = limits.max_document_bytes.max(input.len());
+    let ops = [
+        Op::Put {
+            key: front,
+            value: back,
+        },
+        Op::Delete { key: front },
+        Op::Put {
+            key: back,
+            value: b"",
+        },
+    ];
+    let mut batch = WriteBatch::new(MAX_BATCH_BYTES, &limits);
+    for op in ops {
+        batch
+            .push(op)
+            .map_err(|err| format!("the input's halves don't make a batch: {err}"))?;
+    }
+    // The first 8 bytes, as a number from 1 to the largest first sequence
+    // number of a batch of 3, so every input tries another one.
+    let raw = input
+        .iter()
+        .take(8)
+        .fold(0_u64, |n, &byte| (n << 8) | u64::from(byte));
+    let firsts = Sequence::MAX.get() - 2;
+    let first = Sequence::new(raw % firsts + 1).ok_or("a first sequence number out of range")?;
+    let record = batch
+        .encode(first)
+        .map_err(|err| format!("a built batch doesn't encode: {err}"))?;
+    match decode(&record, &limits) {
+        Ok((read_first, read)) if read_first == first && read == batch && read.iter().eq(ops) => {
+            Ok(())
+        }
+        Ok(_) => Err("a built batch decodes as another batch".to_owned()),
+        Err(err) => Err(format!("a built batch doesn't decode: {err}")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::Path;
@@ -712,7 +1048,16 @@ mod tests {
         let names: Vec<_> = TARGETS.iter().map(|target| target.name).collect();
         assert_eq!(
             names,
-            ["json", "jsonc", "sdoc", "keycode", "slz", "framing"]
+            [
+                "json",
+                "jsonc",
+                "sdoc",
+                "keycode",
+                "slz",
+                "framing",
+                "wal_segment",
+                "wal_batch"
+            ]
         );
         for target in TARGETS {
             assert_eq!(find(target.name).map(|found| found.name), Some(target.name));
@@ -1513,5 +1858,408 @@ mod tests {
             assert_eq!(framing_target(input), Ok(()), "{} bytes", input.len());
         }
         assert_eq!(framing_target(&file), Ok(()));
+    }
+
+    /// A batch record of one put, `k` = `v`, numbered from 1: 17 bytes.
+    fn one_put_record() -> Vec<u8> {
+        let mut batch = WriteBatch::new(MAX_BATCH_BYTES, &Limits::default());
+        batch.put(b"k", b"v").unwrap();
+        batch.encode(Sequence::new(1).unwrap()).unwrap()
+    }
+
+    /// A batch record of one delete of `k`, numbered from `first`: 15
+    /// bytes.
+    fn delete_record(first: u64) -> Vec<u8> {
+        let mut batch = WriteBatch::new(MAX_BATCH_BYTES, &Limits::default());
+        batch.delete(b"k").unwrap();
+        batch.encode(Sequence::new(first).unwrap()).unwrap()
+    }
+
+    fn decodes_one_delete(_: &[u8], _: &Limits) -> Result<(Sequence, WriteBatch), BatchError> {
+        WriteBatch::decode(&delete_record(1), &Limits::default())
+    }
+
+    fn rejects_as_empty(_: &[u8], _: &Limits) -> Result<(Sequence, WriteBatch), BatchError> {
+        Err(BatchError::Empty)
+    }
+
+    #[test]
+    fn wal_batch_tight_limits_add_only_limit_errors() {
+        let mut batch = WriteBatch::new(MAX_BATCH_BYTES, &Limits::default());
+        batch.put(&[b'K'; 300], b"").unwrap();
+        let over_tight = batch.encode(Sequence::new(1).unwrap()).unwrap();
+        let tight = WriteBatch::decode(&over_tight, &tight_limits());
+        assert!(tight.as_ref().is_err_and(BatchError::is_limit), "{tight:?}");
+        for input in [over_tight, one_put_record(), Vec::new(), vec![0; 12]] {
+            let default = WriteBatch::decode(&input, &Limits::default());
+            assert_eq!(
+                check_batch_limits(WriteBatch::decode, &input, default.as_ref()),
+                Ok(()),
+                "{input:02X?}"
+            );
+        }
+    }
+
+    #[test]
+    fn wal_batch_tight_limits_that_change_an_answer_are_reported() {
+        let record = one_put_record();
+        let read = WriteBatch::decode(&record, &Limits::default()).unwrap();
+        let empty = BatchError::Empty;
+        assert_eq!(
+            check_batch_limits(decodes_one_delete, &record, Ok(&read)),
+            Err("tight limits change the batch decoded".to_owned())
+        );
+        assert_eq!(
+            check_batch_limits(decodes_one_delete, &record, Err(&empty)),
+            Err(
+                "tight limits accept a batch the defaults reject: the batch has no operations"
+                    .to_owned()
+            )
+        );
+        assert_eq!(
+            check_batch_limits(rejects_as_empty, &record, Ok(&read)),
+            Err("tight limits reject a batch the defaults accept, with an error that is not a limit: the batch has no operations".to_owned())
+        );
+        let unknown = BatchError::UnknownKind {
+            offset: 12,
+            found: 7,
+        };
+        assert_eq!(
+            check_batch_limits(rejects_as_empty, &record, Err(&unknown)),
+            Err(format!(
+                "tight limits reject a batch with another error that is not a limit: the batch has no operations, not {unknown}"
+            ))
+        );
+        assert_eq!(
+            check_batch_limits(rejects_as_empty, &record, Err(&empty)),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn wal_batch_reencoding_to_other_bytes_is_reported() {
+        let record = one_put_record();
+        let (first, batch) = WriteBatch::decode(&record, &Limits::default()).unwrap();
+        assert_eq!(check_batch_reencodes(first, &batch, &record), Ok(()));
+        let message = Err("the batch doesn't encode back to its record".to_owned());
+        let longer = [record.as_slice(), b"x"].concat();
+        assert_eq!(check_batch_reencodes(first, &batch, &longer), message);
+        let next = Sequence::new(2).unwrap();
+        assert_eq!(check_batch_reencodes(next, &batch, &record), message);
+    }
+
+    #[test]
+    fn wal_batch_built_batches_must_decode_back() {
+        for input in [&b""[..], b"x", b"ab", &[0xFF; 40_000], &one_put_record()] {
+            assert_eq!(check_batch_builds(WriteBatch::decode, input), Ok(()));
+        }
+        assert_eq!(
+            check_batch_builds(decodes_one_delete, b"input"),
+            Err("a built batch decodes as another batch".to_owned())
+        );
+        assert_eq!(
+            check_batch_builds(rejects_as_empty, b"input"),
+            Err("a built batch doesn't decode: the batch has no operations".to_owned())
+        );
+    }
+
+    #[test]
+    fn wal_batch_input_that_decode_rejects_is_not_a_finding() {
+        let record = one_put_record();
+        for input in [
+            &[][..],
+            &record[..11],
+            &record[..16],
+            &[record.as_slice(), &[0]].concat(),
+            &[0xFF; 30],
+            &[1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 2, 0],
+        ] {
+            assert_eq!(wal_batch_target(input), Ok(()), "{input:02X?}");
+        }
+        assert_eq!(wal_batch_target(&record), Ok(()));
+    }
+
+    /// The header of [`two_batch_segment`].
+    fn segment_header() -> SegmentHeader {
+        SegmentHeader {
+            database: Id::from_u128(7),
+            number: 3,
+        }
+    }
+
+    /// A segment holding a put numbered 1 and a delete numbered 2: its
+    /// header ends at 39 bytes, the put at 63, and the delete at 85.
+    fn two_batch_segment() -> Vec<u8> {
+        framed(&[
+            &segment_header().encode(),
+            &one_put_record(),
+            &delete_record(2),
+        ])
+    }
+
+    /// `input`, replayed as `wal_segment_target` replays it, as the newest
+    /// segment and as an earlier one.
+    fn replay_both(input: &[u8]) -> (Replay, Replay) {
+        let (header, after) = segment_expectations(input);
+        let read = |position| replay_segment(input, header, after, Limits::default(), position);
+        (read(FilePosition::Last), read(FilePosition::Earlier))
+    }
+
+    /// A replay that ended with `result` after the batches of `like`.
+    fn replay_like(like: &Replay, result: Result<Option<TornTail>, StorageError>) -> Replay {
+        Replay {
+            result,
+            batches: like.batches.clone(),
+            last: like.last,
+        }
+    }
+
+    #[test]
+    fn a_segment_is_read_as_what_its_header_and_first_batch_say() {
+        let header = segment_header();
+        let default = SegmentHeader {
+            database: FUZZ_DATABASE,
+            number: 1,
+        };
+        let seq = |n| Sequence::new(n).unwrap();
+        let cases = [
+            (two_batch_segment(), (header, Sequence::ZERO)),
+            (
+                framed(&[&header.encode(), &delete_record(42)]),
+                (header, seq(41)),
+            ),
+            (framed(&[&header.encode()]), (header, Sequence::ZERO)),
+            (
+                framed(&[&header.encode(), &[0; 8]]),
+                (header, Sequence::ZERO),
+            ),
+            (
+                framed(&[&header.encode(), &(1_u64 << 56).to_le_bytes()]),
+                (header, Sequence::MAX),
+            ),
+            (
+                framed(&[&header.encode(), &u64::MAX.to_le_bytes()]),
+                (header, Sequence::ZERO),
+            ),
+            (
+                framed(&[&header.encode(), &[5; 7]]),
+                (header, Sequence::ZERO),
+            ),
+            (Vec::new(), (default, Sequence::ZERO)),
+            (framed(&[b"not a header"]), (default, Sequence::ZERO)),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(segment_expectations(&input), expected, "{input:02X?}");
+        }
+    }
+
+    #[test]
+    fn wal_segment_positions_that_agree_pass() {
+        let file = two_batch_segment();
+        let corrupt = [file.as_slice(), &[0; 40_000]].concat();
+        let mut bad_magic = file.clone();
+        bad_magic[7] = b'X';
+        for input in [
+            &file[..],
+            &file[..83],
+            &file[..63],
+            &file[..39],
+            &file[..20],
+            &[],
+            &corrupt[..],
+            &bad_magic[..],
+        ] {
+            let (last, earlier) = replay_both(input);
+            assert_eq!(
+                check_segment_positions(&last, &earlier, input.len()),
+                Ok(()),
+                "{} bytes",
+                input.len()
+            );
+        }
+    }
+
+    #[test]
+    fn wal_segment_positions_that_disagree_are_reported() {
+        let file = two_batch_segment();
+        let (whole, _) = replay_both(&file);
+        let (torn, corrupt) = replay_both(&file[..83]);
+        assert_eq!(
+            check_segment_positions(&whole, &corrupt, file.len()),
+            Err("the newest segment and an earlier one replay different batches".to_owned())
+        );
+        let torn_text = "a torn tail of 20 bytes at offset 63";
+        assert_eq!(
+            check_segment_positions(&torn, &torn, 83),
+            Err(format!(
+                "the newest segment ends with {torn_text}, but an earlier one with {torn_text}"
+            ))
+        );
+        assert_eq!(check_segment_positions(&torn, &corrupt, 83), Ok(()));
+        // The torn tail must run to the end of the file.
+        assert_eq!(
+            check_segment_positions(&torn, &corrupt, 84),
+            Err(format!(
+                "the newest segment ends with {torn_text}, but an earlier one with {}",
+                describe(&corrupt.result)
+            ))
+        );
+        let missing = replay_like(
+            &torn,
+            Err(StorageError::Corruption {
+                file: SEGMENT_PATH.into(),
+                offset: 63,
+                detail: CorruptionDetail::MissingHeader,
+            }),
+        );
+        assert_eq!(
+            check_segment_positions(&torn, &missing, 83),
+            Err(format!(
+                "the newest segment ends with {torn_text}, but an earlier one with \"corruption in fuzz.wal at offset 63: {}\"",
+                CorruptionDetail::MissingHeader
+            ))
+        );
+        let at_the_end = replay_like(&torn, Ok(None));
+        assert_eq!(
+            check_segment_positions(&torn, &at_the_end, 83),
+            Err(format!(
+                "the newest segment ends with {torn_text}, but an earlier one with its end"
+            ))
+        );
+    }
+
+    #[test]
+    fn wal_segment_tight_limits_add_only_limit_errors() {
+        let mut big = WriteBatch::new(MAX_BATCH_BYTES, &Limits::default());
+        big.put(&[b'K'; 300], b"").unwrap();
+        let big = big.encode(Sequence::new(2).unwrap()).unwrap();
+        let over_tight = framed(&[&segment_header().encode(), &one_put_record(), &big]);
+        for input in [over_tight, two_batch_segment(), Vec::new()] {
+            let (header, after) = segment_expectations(&input);
+            let read = |limits| replay_segment(&input, header, after, limits, FilePosition::Last);
+            assert_eq!(
+                check_segment_limits(&read(Limits::default()), &read(tight_limits())),
+                Ok(()),
+                "{} bytes",
+                input.len()
+            );
+        }
+    }
+
+    #[test]
+    fn wal_segment_tight_limits_that_change_an_answer_are_reported() {
+        let file = two_batch_segment();
+        let (whole, _) = replay_both(&file);
+        let (torn, _) = replay_both(&file[..83]);
+        assert_eq!(
+            check_segment_limits(&whole, &torn),
+            Err(
+                "tight limits change the replay: it ends with a torn tail of 20 bytes at offset 63, not its end"
+                    .to_owned()
+            )
+        );
+        let limit = || StorageError::Limit {
+            what: softshell_storage::error::Measure::Key,
+            max: 1,
+            found: 2,
+            location: None,
+        };
+        assert_eq!(
+            check_segment_limits(&whole, &replay_like(&torn, Err(limit()))),
+            Ok(())
+        );
+        assert_eq!(
+            check_segment_limits(&torn, &replay_like(&whole, Err(limit()))),
+            Err("tight limits replay batches the defaults don't".to_owned())
+        );
+    }
+
+    #[test]
+    fn wal_segment_reframing_to_other_bytes_is_reported() {
+        let file = two_batch_segment();
+        let header = segment_header();
+        let (whole, _) = replay_both(&file);
+        let (torn, corrupt) = replay_both(&file[..83]);
+        assert_eq!(check_segment_reframes(&whole, header, &file), Ok(()));
+        assert_eq!(check_segment_reframes(&torn, header, &file[..83]), Ok(()));
+        // Damage to the framing is the `framing` target's to check.
+        assert_eq!(check_segment_reframes(&corrupt, header, &[]), Ok(()));
+        let other = Err(
+            "the header and batches replayed frame to other bytes than the segment holds"
+                .to_owned(),
+        );
+        let mut changed = file.clone();
+        changed[84] ^= 1;
+        assert_eq!(check_segment_reframes(&whole, header, &changed), other);
+        let another = SegmentHeader {
+            number: 4,
+            ..header
+        };
+        assert_eq!(check_segment_reframes(&whole, another, &file), other);
+        assert_eq!(
+            check_segment_reframes(&torn, header, &file[..10]),
+            Err("replay stopped at offset 63, past the segment's end".to_owned())
+        );
+    }
+
+    #[test]
+    fn wal_segment_reframes_up_to_a_batch_that_stops_the_replay() {
+        let header = segment_header();
+        let gap = framed(&[&header.encode(), &one_put_record(), &delete_record(3)]);
+        let unknown = framed(&[
+            &header.encode(),
+            &one_put_record(),
+            &[2, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 9, 0],
+        ]);
+        let mut big = WriteBatch::new(MAX_BATCH_BYTES, &Limits::default());
+        big.put(&[b'K'; 300], b"").unwrap();
+        let big = big.encode(Sequence::new(2).unwrap()).unwrap();
+        let over_tight = framed(&[&header.encode(), &one_put_record(), &big]);
+        for (input, limits) in [
+            (gap, Limits::default()),
+            (unknown, Limits::default()),
+            (over_tight, tight_limits()),
+        ] {
+            let (_, after) = segment_expectations(&input);
+            let replay = replay_segment(&input, header, after, limits, FilePosition::Last);
+            assert!(replay.result.is_err(), "{replay:?}");
+            assert_eq!(replay.batches.len(), 1);
+            assert_eq!(check_segment_reframes(&replay, header, &input), Ok(()));
+            assert_eq!(
+                check_segment_reframes(&replay, header, &input[..62]),
+                Err("replay stopped at offset 63, past the segment's end".to_owned())
+            );
+        }
+    }
+
+    #[test]
+    fn wal_segment_input_replay_rejects_is_not_a_finding() {
+        let file = two_batch_segment();
+        let header = segment_header();
+        let flipped = {
+            let mut flipped = file.clone();
+            flipped[50] ^= 0xFF;
+            flipped
+        };
+        let foreign = {
+            let mut foreign = header.encode();
+            foreign[4] = 2;
+            framed(&[&foreign, &one_put_record()])
+        };
+        for input in [
+            &[][..],
+            &[0; 3],
+            &[0xFF; 11],
+            &file[..20],
+            &file[..70],
+            &flipped,
+            &foreign,
+            &framed(&[&header.encode(), &delete_record(5), &delete_record(9)]),
+            &framed(&[&header.encode(), &[]]),
+            &[file.as_slice(), &[0; 7]].concat(),
+        ] {
+            assert_eq!(wal_segment_target(input), Ok(()), "{} bytes", input.len());
+        }
+        assert_eq!(wal_segment_target(&file), Ok(()));
     }
 }

@@ -15,8 +15,8 @@ Rust's standard library.
 
 **Milestone M0, foundation and guardrails.** The design and the plan
 were written again on December 2, 2026, after the earlier code was
-removed. Roadmap tasks M0.1 through M0.7, M1.1, M1.2, M1.5, and M2.1
-through M2.5 are ticked: the workspace's 13 crates build, pinned to Rust
+removed. Roadmap tasks M0.1 through M0.7, M1.1, M1.2, M1.5, M2.1
+through M2.5, and M3.1 are ticked: the workspace's 13 crates build, pinned to Rust
 1.100.1, with no third-party crates and no `unsafe` code. The foundation
 crate, `softshell-core`, has every module its spec plans: checked byte
 readers, varints, errors, limits, CRC-32C checksums, hashes, a seeded
@@ -32,19 +32,23 @@ plain Rust struct to a `Value` and back, with no serde. `cargo xtask ci`
 runs the nine guardrail checks: formatting, Clippy, the docs, the tests,
 dependencies, crate layering, license headers, `unsafe` code, and the
 feature list. The fuzzer, `softshell-fuzz`, feeds mutated input to the
-JSON and JSONC parsers, the SDOC, keycode, and SLZ decoders, and the
-framing reader for a set time, through `cargo xtask fuzz-smoke`. The platform crate,
+JSON and JSONC parsers, the SDOC, keycode, and SLZ decoders, the
+framing reader, and the write-ahead log's segment and batch readers for
+a set time, through `cargo xtask fuzz-smoke`. The platform crate,
 `softshell-platform`, has the `Vfs` trait, the one file interface the
 storage engine will use, with an in-memory implementation, an
 implementation over the real filesystem on Linux, and a conformance
 suite that both pass. On Linux it also reads OS randomness for IDs. For
 crash tests, it has `FaultVfs`, which simulates a power loss by keeping
-only what was synced, and makes chosen file operations fail. The other
-crates are still stubs. M0.8, the CI workflow on four runners, waits on
-its first run from a pull request, and M0.9, which publishes the crate
-names on crates.io, waits on the maintainer. M1.3 and M1.4, the real
-filesystem on macOS and Windows, wait on M0.8. The next task is M3.1,
-write batches and the write-ahead log of the storage engine.
+only what was synced, and makes chosen file operations fail. The storage
+engine, `softshell-storage`, has its first layer: write batches, and the
+write-ahead log that records them, whose segments it replays in order
+after a crash, refusing a segment from another database or format
+version. The other crates are still stubs. M0.8, the CI workflow on four
+runners, waits on its first run from a pull request, and M0.9, which
+publishes the crate names on crates.io, waits on the maintainer. M1.3
+and M1.4, the real filesystem on macOS and Windows, wait on M0.8. The
+next task is M3.2, the storage engine's memtable.
 The design, the decisions behind it, and the task-by-task plan are in
 [`docs/`](docs):
 

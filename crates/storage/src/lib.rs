@@ -16,7 +16,99 @@
 
 //! `softshell-storage` will be the storage engine: a log-structured merge tree (LSM tree) that
 //! keeps ordered byte keys and values on disk, with atomic write batches, snapshots, and durable
-//! commits.
+//! commits. Today it has the engine's first layer: sequence numbers and internal keys, write
+//! batches, and the write-ahead log (WAL) that records each batch before it is applied, with its
+//! replay after a crash.
 //!
-//! Its design is in `docs/subsystems/storage-engine.md`. Roadmap milestones M3 and M4 will build
-//! it.
+//! It depends on `softshell-core`, `softshell-platform`, whose `Vfs` trait is its only way to
+//! files, and `softshell-codec`, whose record framing the WAL uses. It contains no `unsafe` code.
+//! Applications aren't meant to use it directly: the `softshelldb` crate will build on it and
+//! re-export what callers need. Its design is in [`docs/subsystems/storage-engine.md`].
+//!
+//! [`docs/subsystems/storage-engine.md`]: https://github.com/jabbott-iii/softshellDB/blob/main/docs/subsystems/storage-engine.md
+//!
+//! # The parts
+//!
+//! - Keys: [`key::Sequence`], the 56-bit number each operation gets in commit order;
+//!   [`key::ValueKind`], a put or a delete's tombstone; and [`key::InternalKey`], one version of
+//!   a user key, which sorts by user key and then newest first.
+//! - Write batches: [`batch::WriteBatch`], puts and deletes that commit together, bounded in
+//!   size, with [`batch::WriteBatch::encode`] and [`batch::WriteBatch::decode`] for its WAL
+//!   record. [`batch::BatchError`] says why a record doesn't decode.
+//! - The WAL: [`wal::SegmentWriter`] creates a segment and appends batches to it, and
+//!   [`wal::Replayer`] reads segments back in order, checking each, and reports a
+//!   [`wal::TornTail`] that a crash left at the end of the newest.
+//! - Errors: [`error::StorageError`], whose variants keep corruption, I/O, limit, and usage
+//!   errors apart, and [`error::CorruptionDetail`], which says what is wrong with a file.
+//!
+//! # Example
+//!
+//! Logging two batches, then replaying them after a crash cut the second short:
+//!
+//! ```
+//! use std::collections::BTreeSet;
+//! use std::path::Path;
+//!
+//! use softshell_core::id::Id;
+//! use softshell_core::limits::Limits;
+//! use softshell_platform::mem::MemVfs;
+//! use softshell_platform::vfs::Vfs;
+//! use softshell_storage::batch::WriteBatch;
+//! use softshell_storage::key::Sequence;
+//! use softshell_storage::wal::{Replayer, SegmentHeader, SegmentWriter};
+//!
+//! let vfs = MemVfs::new();
+//! let dir = Path::new("db");
+//! vfs.create_dir_all(dir)?;
+//! let limits = Limits::default();
+//! let database = Id::from_u128(0x5EA);
+//! let header = SegmentHeader { database, number: 1 };
+//!
+//! let mut wal = SegmentWriter::create(&vfs, dir, header)?;
+//! let mut batch = WriteBatch::new(1 << 20, &limits);
+//! batch.put(b"shell", b"soft")?;
+//! wal.append(Sequence::new(1).ok_or("range")?, &batch)?;
+//! wal.sync()?;
+//! let synced = vfs.file_size(wal.path())?;
+//! wal.append(Sequence::new(2).ok_or("range")?, &batch)?;
+//! drop(wal);
+//!
+//! // A crash cut the unsynced second batch short by a byte.
+//! let path = dir.join("000001.wal");
+//! let mut bytes = vec![0; usize::try_from(vfs.file_size(&path)? - 1)?];
+//! vfs.open_read(&path)?.read_exact_at(0, &mut bytes)?;
+//! vfs.remove(&path)?;
+//! vfs.create_new(&path)?.append(&bytes)?;
+//!
+//! let mut replayer = Replayer::new(database, Sequence::ZERO, limits);
+//! let mut batches = Vec::new();
+//! let torn = replayer.replay(&vfs, dir, &BTreeSet::from([1]), |first, batch| {
+//!     batches.push((first.get(), batch.len()));
+//!     Ok(())
+//! })?;
+//! assert_eq!(batches, [(1, 1)]);
+//! let torn = torn.ok_or("no torn tail")?;
+//! assert_eq!(torn.offset, synced);
+//! assert_eq!(replayer.last_sequence().get(), 1);
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
+//!
+//! # Using it safely
+//!
+//! - A [`batch::WriteBatch`] refuses a key, a value, or a total size over the bounds it was made
+//!   with, so every batch can be written and read back under the same
+//!   [`Limits`](softshell_core::limits::Limits). Replaying with smaller limits than a segment was
+//!   written with fails with [`error::StorageError::Limit`], never with a silent skip.
+//! - A segment holds no bytes back: [`wal::SegmentWriter::append`] writes each batch in one call,
+//!   but nothing is durable until [`wal::SegmentWriter::sync`] returns. After a failed append or
+//!   sync, stop writing (ADR-0011, a failed sync halts writes).
+//! - Never append after a [`wal::TornTail`]: start a new segment, so the torn one stays the last
+//!   it was. A segment that is no longer the newest is read as whole, and any damage in it is
+//!   corruption.
+//! - [`batch::WriteBatch`]'s and [`wal::SegmentWriter`]'s `Debug`, and every error's `Display`,
+//!   show no byte of a key or a value, so they are safe to log.
+
+pub mod batch;
+pub mod error;
+pub mod key;
+pub mod wal;

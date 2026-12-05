@@ -1,0 +1,527 @@
+// Copyright 2026 Joseph Anthony Abbott III
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! [`StorageError`], the one error type of this crate, and the details it
+//! carries.
+//!
+//! Each variant is one of the error kinds in "Errors" in
+//! `docs/01-architecture.md`, because a caller handles each kind
+//! differently. Following the convention of
+//! [`softshell_core::error`], an error's `Display` describes its own layer
+//! and [`Error::source`] returns the cause, so
+//! [`Chain`](softshell_core::error::Chain) prints the whole story.
+
+use std::error::Error;
+use std::fmt;
+use std::path::PathBuf;
+
+use softshell_codec::framing::Damage;
+use softshell_core::error::CoreError;
+use softshell_core::id::Id;
+use softshell_platform::error::VfsError;
+
+use crate::batch::BatchError;
+use crate::key::Sequence;
+
+/// Why a storage operation failed.
+///
+/// The variants keep apart the kinds of error that a caller handles
+/// differently. Roadmap tasks M3.3 and later add `Halted`, `Locked`,
+/// `Stalled`, and `Closed`, so new variants may come in any release.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum StorageError {
+    /// A file's bytes don't read as its format says: a checksum fails, or
+    /// a field doesn't decode. Stop, run a check, and restore a
+    /// checkpoint.
+    Corruption {
+        /// The file, as the engine named it to the
+        /// [`Vfs`](softshell_platform::vfs::Vfs).
+        file: PathBuf,
+        /// Where in the file: the start of the damaged fragment, or of the
+        /// record that doesn't decode.
+        offset: u64,
+        /// What is wrong there.
+        detail: CorruptionDetail,
+    },
+    /// A file operation failed. The [`VfsError`] names the operation and
+    /// the path.
+    Io(VfsError),
+    /// A size is over its limit: a key, a value, or a batch that a caller
+    /// passed, or a length read from a file.
+    Limit {
+        /// What was measured.
+        what: Measure,
+        /// The limit, in bytes.
+        max: u64,
+        /// The size found, in bytes.
+        found: u64,
+        /// Where the size was read from, when it came from a file.
+        location: Option<Location>,
+    },
+    /// A caller passed something the engine doesn't take.
+    InvalidInput(InvalidInput),
+}
+
+impl fmt::Display for StorageError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Corruption {
+                file,
+                offset,
+                detail,
+            } => write!(
+                f,
+                "corruption in {} at offset {offset}: {detail}",
+                file.display()
+            ),
+            Self::Io(_) => f.write_str("I/O error"),
+            Self::Limit {
+                what,
+                max,
+                found,
+                location,
+            } => {
+                write!(
+                    f,
+                    "a {what} of {found} bytes is over the limit of {max} bytes"
+                )?;
+                match location {
+                    Some(Location { file, offset }) => {
+                        write!(f, ", in {} at offset {offset}", file.display())
+                    }
+                    None => Ok(()),
+                }
+            }
+            Self::InvalidInput(input) => write!(f, "invalid input: {input}"),
+        }
+    }
+}
+
+impl Error for StorageError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Corruption { detail, .. } => detail.cause(),
+            Self::Io(error) => Some(error),
+            Self::Limit { .. } | Self::InvalidInput(_) => None,
+        }
+    }
+}
+
+/// A file and an offset in it: where a size over its limit was read.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Location {
+    /// The file, as the engine named it to the
+    /// [`Vfs`](softshell_platform::vfs::Vfs).
+    pub file: PathBuf,
+    /// The start of the record the size was read from.
+    pub offset: u64,
+}
+
+/// What a [`StorageError::Limit`] measured.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Measure {
+    /// A user key, against
+    /// [`Limits::max_key_bytes`](softshell_core::limits::Limits::max_key_bytes).
+    Key,
+    /// A value, against
+    /// [`Limits::max_document_bytes`](softshell_core::limits::Limits::max_document_bytes).
+    Value,
+    /// A write batch's encoded size, against the bound it was made with.
+    Batch,
+}
+
+impl fmt::Display for Measure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Key => "key",
+            Self::Value => "value",
+            Self::Batch => "write batch",
+        })
+    }
+}
+
+/// A file format of the engine, which a [`CorruptionDetail`] names.
+///
+/// Roadmap tasks M3.4 and M3.5 add the SST, manifest, `CURRENT`, and
+/// `IDENTITY` formats, so new variants may come in any release.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Format {
+    /// A write-ahead log (WAL) segment, `NNNNNN.wal`.
+    Wal,
+}
+
+impl Format {
+    /// The magic bytes at the start of the format's header.
+    #[must_use]
+    pub const fn magic(self) -> [u8; 4] {
+        match self {
+            Self::Wal => crate::wal::MAGIC,
+        }
+    }
+
+    /// The format version this build writes, and the only one it reads.
+    #[must_use]
+    pub const fn version(self) -> u32 {
+        match self {
+            Self::Wal => crate::wal::VERSION,
+        }
+    }
+}
+
+impl fmt::Display for Format {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Wal => "WAL segment",
+        })
+    }
+}
+
+/// What is wrong with a file where a [`StorageError::Corruption`] says.
+///
+/// Its `Display` shows no byte of a key or a value, so it is safe to log.
+/// New variants may be added in any release.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum CorruptionDetail {
+    /// The record framing is damaged where no crash could have torn it:
+    /// what [`FramingErrorKind::Corruption`] reports.
+    ///
+    /// [`FramingErrorKind::Corruption`]: softshell_codec::framing::FramingErrorKind::Corruption
+    Framing(Damage),
+    /// The file holds no records, so not even its header.
+    MissingHeader,
+    /// The header doesn't start with the format's magic bytes.
+    BadMagic {
+        /// The format the file should be in.
+        format: Format,
+    },
+    /// The header gives a format version this build doesn't read.
+    UnsupportedVersion {
+        /// The format the file should be in.
+        format: Format,
+        /// The version the header gives.
+        found: u32,
+    },
+    /// The header is cut short, or has bytes after its last field. The
+    /// [`CoreError`]'s offset counts from the header record's first byte.
+    MalformedHeader(CoreError),
+    /// The header names another database: the file was copied from one.
+    ForeignDatabase {
+        /// This database's ID.
+        expected: Id,
+        /// The ID the header gives.
+        found: Id,
+    },
+    /// A WAL segment's header gives another number than the one in its
+    /// file name.
+    WrongSegment {
+        /// The number in the file name.
+        expected: u64,
+        /// The number the header gives.
+        found: u64,
+    },
+    /// A record whose checksum matches isn't a valid write batch. Never
+    /// [`BatchError::TooLarge`], which is a [`StorageError::Limit`].
+    Batch(BatchError),
+    /// A write batch doesn't start right after the batch before it, so a
+    /// batch is missing, repeated, or out of order.
+    SequenceGap {
+        /// One more than the last sequence number before the batch.
+        expected: u64,
+        /// The batch's first sequence number.
+        found: Sequence,
+    },
+}
+
+impl CorruptionDetail {
+    /// The error behind the detail, for [`Error::source`].
+    fn cause(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::MalformedHeader(error) => Some(error),
+            Self::Batch(error) => Some(error),
+            Self::Framing(_)
+            | Self::MissingHeader
+            | Self::BadMagic { .. }
+            | Self::UnsupportedVersion { .. }
+            | Self::ForeignDatabase { .. }
+            | Self::WrongSegment { .. }
+            | Self::SequenceGap { .. } => None,
+        }
+    }
+}
+
+impl fmt::Display for CorruptionDetail {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Framing(damage) => write!(f, "{damage}"),
+            Self::MissingHeader => f.write_str("the file has no header record"),
+            Self::BadMagic { format } => {
+                let magic = format.magic();
+                write!(
+                    f,
+                    "the header doesn't start with `{}`, the magic of a {format}",
+                    magic.escape_ascii()
+                )
+            }
+            Self::UnsupportedVersion { format, found } => write!(
+                f,
+                "{format} format version {found} is not supported; this build reads version {}",
+                format.version()
+            ),
+            Self::MalformedHeader(_) => {
+                f.write_str("the header record is malformed, at an offset within the record")
+            }
+            Self::ForeignDatabase { expected, found } => write!(
+                f,
+                "the file belongs to database {found}, not to this database, {expected}"
+            ),
+            Self::WrongSegment { expected, found } => write!(
+                f,
+                "the header names WAL segment {found}, but the file is segment {expected}"
+            ),
+            Self::Batch(_) => f.write_str("the record there isn't a valid write batch"),
+            Self::SequenceGap { expected, found } => write!(
+                f,
+                "a write batch starts at sequence number {found}, not at {expected}, right after the batch before it"
+            ),
+        }
+    }
+}
+
+/// What a caller passed that the engine doesn't take, in a
+/// [`StorageError::InvalidInput`].
+///
+/// New variants may be added in any release.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum InvalidInput {
+    /// A write batch with no operations. The WAL never holds one, because
+    /// it would change nothing and take no sequence number.
+    EmptyBatch,
+    /// A batch's sequence numbers would start at 0, which no operation
+    /// has, or run past [`Sequence::MAX`].
+    SequenceOutOfRange {
+        /// The first sequence number given.
+        first: Sequence,
+        /// The batch's operations, each taking one number.
+        count: usize,
+    },
+    /// A batch appended to a WAL segment doesn't start right after the
+    /// segment's last batch.
+    SequenceGap {
+        /// One more than the segment's last sequence number.
+        expected: Sequence,
+        /// The first sequence number given.
+        found: Sequence,
+    },
+}
+
+impl fmt::Display for InvalidInput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::EmptyBatch => f.write_str("a write batch with no operations"),
+            Self::SequenceOutOfRange { first, count } => write!(
+                f,
+                "sequence numbers from {first} for {count} operations aren't all between 1 and {}",
+                Sequence::MAX
+            ),
+            Self::SequenceGap { expected, found } => write!(
+                f,
+                "a write batch starts at sequence number {found}, not at {expected}, right after the segment's last batch"
+            ),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use softshell_core::error::Chain;
+
+    use super::*;
+
+    fn corruption(detail: CorruptionDetail) -> StorageError {
+        StorageError::Corruption {
+            file: PathBuf::from("db/000007.wal"),
+            offset: 32_768,
+            detail,
+        }
+    }
+
+    #[test]
+    fn corruption_names_the_file_the_offset_and_the_detail() {
+        let id = |n| Id::from_u128(n);
+        let cases = [
+            (
+                CorruptionDetail::Framing(Damage::BadChecksum),
+                "corruption in db/000007.wal at offset 32768: the checksum doesn't match the fragment's type and payload",
+            ),
+            (
+                CorruptionDetail::MissingHeader,
+                "corruption in db/000007.wal at offset 32768: the file has no header record",
+            ),
+            (
+                CorruptionDetail::BadMagic {
+                    format: Format::Wal,
+                },
+                "corruption in db/000007.wal at offset 32768: the header doesn't start with `SWAL`, the magic of a WAL segment",
+            ),
+            (
+                CorruptionDetail::UnsupportedVersion {
+                    format: Format::Wal,
+                    found: 2,
+                },
+                "corruption in db/000007.wal at offset 32768: WAL segment format version 2 is not supported; this build reads version 1",
+            ),
+            (
+                CorruptionDetail::ForeignDatabase {
+                    expected: id(1),
+                    found: id(2),
+                },
+                "corruption in db/000007.wal at offset 32768: the file belongs to database 00000000000000000000000002, not to this database, 00000000000000000000000001",
+            ),
+            (
+                CorruptionDetail::WrongSegment {
+                    expected: 7,
+                    found: 8,
+                },
+                "corruption in db/000007.wal at offset 32768: the header names WAL segment 8, but the file is segment 7",
+            ),
+            (
+                CorruptionDetail::SequenceGap {
+                    expected: 11,
+                    found: Sequence::new(13).unwrap(),
+                },
+                "corruption in db/000007.wal at offset 32768: a write batch starts at sequence number 13, not at 11, right after the batch before it",
+            ),
+        ];
+        for (detail, expected) in cases {
+            let err = corruption(detail);
+            assert_eq!(err.to_string(), expected);
+            assert!(err.source().is_none(), "{expected}");
+        }
+    }
+
+    #[test]
+    fn a_malformed_header_or_batch_keeps_its_cause() {
+        let cut = CoreError::UnexpectedEnd {
+            offset: 4,
+            needed: 4,
+            available: 1,
+        };
+        let err = corruption(CorruptionDetail::MalformedHeader(cut.clone()));
+        assert_eq!(
+            Chain::new(&err).to_string(),
+            "corruption in db/000007.wal at offset 32768: the header record is malformed, at an offset within the record: unexpected end of input at offset 4: needed 4 bytes, 1 left"
+        );
+
+        let err = corruption(CorruptionDetail::Batch(BatchError::Malformed(cut)));
+        assert_eq!(
+            Chain::new(&err).to_string(),
+            "corruption in db/000007.wal at offset 32768: the record there isn't a valid write batch: the batch is malformed, at an offset within the record: unexpected end of input at offset 4: needed 4 bytes, 1 left"
+        );
+    }
+
+    #[test]
+    fn io_errors_keep_the_vfs_error_as_their_source() {
+        let vfs = softshell_platform::mem::MemVfs::new();
+        let missing = softshell_platform::vfs::Vfs::open_read(&vfs, Path::new("nowhere"))
+            .err()
+            .unwrap();
+        let err = StorageError::Io(missing);
+        assert_eq!(err.to_string(), "I/O error");
+        assert_eq!(
+            err.source().map(ToString::to_string),
+            Some("failed to open nowhere for reading".to_owned())
+        );
+    }
+
+    #[test]
+    fn limits_name_what_was_measured_and_where() {
+        let err = StorageError::Limit {
+            what: Measure::Key,
+            max: 8192,
+            found: 9000,
+            location: None,
+        };
+        assert_eq!(
+            err.to_string(),
+            "a key of 9000 bytes is over the limit of 8192 bytes"
+        );
+        let err = StorageError::Limit {
+            what: Measure::Value,
+            max: 4096,
+            found: 4097,
+            location: Some(Location {
+                file: PathBuf::from("db/000003.wal"),
+                offset: 39,
+            }),
+        };
+        assert_eq!(
+            err.to_string(),
+            "a value of 4097 bytes is over the limit of 4096 bytes, in db/000003.wal at offset 39"
+        );
+        let err = StorageError::Limit {
+            what: Measure::Batch,
+            max: 100,
+            found: 101,
+            location: None,
+        };
+        assert_eq!(
+            err.to_string(),
+            "a write batch of 101 bytes is over the limit of 100 bytes"
+        );
+        assert!(err.source().is_none());
+    }
+
+    #[test]
+    fn invalid_input_says_what_was_wrong() {
+        let seq = |n| Sequence::new(n).unwrap();
+        let cases = [
+            (
+                InvalidInput::EmptyBatch,
+                "invalid input: a write batch with no operations",
+            ),
+            (
+                InvalidInput::SequenceOutOfRange {
+                    first: Sequence::ZERO,
+                    count: 3,
+                },
+                "invalid input: sequence numbers from 0 for 3 operations aren't all between 1 and 72057594037927935",
+            ),
+            (
+                InvalidInput::SequenceGap {
+                    expected: seq(5),
+                    found: seq(9),
+                },
+                "invalid input: a write batch starts at sequence number 9, not at 5, right after the segment's last batch",
+            ),
+        ];
+        for (input, expected) in cases {
+            let err = StorageError::InvalidInput(input);
+            assert_eq!(err.to_string(), expected);
+            assert!(err.source().is_none());
+        }
+    }
+
+    #[test]
+    fn errors_cross_threads() {
+        fn assert_send_sync<T: Send + Sync + 'static>() {}
+        assert_send_sync::<StorageError>();
+    }
+}

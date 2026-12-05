@@ -69,9 +69,15 @@ targets:";
 /// The usage text, with the list of targets.
 fn usage() -> String {
     let mut text = USAGE.to_owned();
+    // The descriptions line up after the longest name.
+    let width = TARGETS
+        .iter()
+        .map(|target| target.name.len())
+        .max()
+        .unwrap_or(0);
     for target in &TARGETS {
         // Writing to a `String` can't fail.
-        let _ = write!(text, "\n  {:<7} {}", target.name, target.about);
+        let _ = write!(text, "\n  {:<width$} {}", target.name, target.about);
     }
     text
 }
@@ -195,7 +201,16 @@ mod tests {
         assert_eq!(
             run_of(&[]),
             (
-                vec!["json", "jsonc", "sdoc", "keycode", "slz", "framing"],
+                vec![
+                    "json",
+                    "jsonc",
+                    "sdoc",
+                    "keycode",
+                    "slz",
+                    "framing",
+                    "wal_segment",
+                    "wal_batch"
+                ],
                 60,
                 None
             )
@@ -232,7 +247,7 @@ mod tests {
             CliError::InvalidValue {
                 option: "--target".to_owned(),
                 value: "nope".to_owned(),
-                reason: "no such target; the targets are json, jsonc, sdoc, keycode, slz, framing"
+                reason: "no such target; the targets are json, jsonc, sdoc, keycode, slz, framing, wal_segment, wal_batch"
                     .to_owned(),
             }
         );
@@ -262,7 +277,7 @@ mod tests {
     fn usage_lists_every_target() {
         let text = usage();
         assert!(text.ends_with(
-            "targets:\n  json    JSON text, `softshell_codec::json::parse`\n  jsonc   JSONC text, `softshell_codec::jsonc::parse`\n  sdoc    SDOC documents, `softshell_codec::sdoc::decode` and `field`\n  keycode keycode keys, `softshell_codec::keycode::decode`\n  slz     SLZ streams, `softshell_codec::slz::decompress`\n  framing framed log files, `softshell_codec::framing::Reader`"
+            "targets:\n  json        JSON text, `softshell_codec::json::parse`\n  jsonc       JSONC text, `softshell_codec::jsonc::parse`\n  sdoc        SDOC documents, `softshell_codec::sdoc::decode` and `field`\n  keycode     keycode keys, `softshell_codec::keycode::decode`\n  slz         SLZ streams, `softshell_codec::slz::decompress`\n  framing     framed log files, `softshell_codec::framing::Reader`\n  wal_segment WAL segments, `softshell_storage::wal::Replayer::read_segment`\n  wal_batch   WAL batch records, `softshell_storage::batch::WriteBatch::decode`"
         ), "{text}");
     }
 }

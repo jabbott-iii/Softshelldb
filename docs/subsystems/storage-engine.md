@@ -36,8 +36,13 @@ both lean on `unsafe` code or memory-mapped files in practice, which ADR-0003 ru
 
 ## Modules
 
-| Module | Will provide | Task |
+M3.1 built `key`, `error`, `batch`, and `wal`. The task column names the task that builds each of
+the others.
+
+| Module | Provides | Task |
 | :- | :- | :- |
+| `key` | `Sequence`, `ValueKind`, and `InternalKey`, one version of a user key | M3.1 |
+| `error` | `StorageError`, and `CorruptionDetail`, which says what is wrong with a file | M3.1 |
 | `batch` | `WriteBatch`: an ordered list of puts and deletes, applied atomically | M3.1 |
 | `wal` | WAL segment writer and reader over the record framing from M2.4, and WAL replay | M3.1 |
 | `memtable` | The persistent copy-on-write B-tree and its iterators | M3.2 |
@@ -91,11 +96,13 @@ impl CommitTicket {
 
 `StorageError` keeps the kinds that "Errors" in [`docs/01-architecture.md`](../01-architecture.md)
 lists apart: `Corruption { file, offset, detail }`, `Io`, `Limit`, `InvalidInput`, `Halted`, and
-`Locked`, plus `Stalled` (a commit waited longer than `stall_timeout`) and `Closed`.
+`Locked`, plus `Stalled` (a commit waited longer than `stall_timeout`) and `Closed`. M3.1 built the
+first four, which the WAL needs; the `db` module adds the others (M3.3–M4.4).
 
 ## Internal keys and sequence numbers
 
-M3.1 builds this. Every version of every key is stored as an internal key:
+Built in M3.1 as described here, in the `key` module. Every version of every key is stored as an
+internal key:
 
 ```text
 internal_key = user_key ++ trailer
@@ -111,6 +118,42 @@ kind         = 0x01 put, 0x00 delete
   version whose sequence number is at or below it, and treats a tombstone as "not found".
 - Within one batch, a later operation on the same key wins, because it gets the higher sequence
   number.
+
+```rust
+// softshell_storage::key
+pub struct Sequence(/* a u64, at most Sequence::MAX */);
+impl Sequence {
+    pub const ZERO: Sequence;
+    pub const MAX: Sequence; // 2^56 − 1
+    pub const fn new(value: u64) -> Option<Sequence>; // None past MAX
+    pub const fn get(self) -> u64;
+    pub const fn checked_add(self, n: u64) -> Option<Sequence>;
+}
+
+pub enum ValueKind { Delete = 0, Put = 1 }
+
+pub struct InternalKey { /* user_key ++ trailer */ }
+impl InternalKey {
+    pub fn new(user_key: &[u8], sequence: Sequence, kind: ValueKind) -> InternalKey;
+    pub fn as_bytes(&self) -> &[u8];
+    pub fn user_key(&self) -> &[u8];
+    pub fn sequence(&self) -> Sequence;
+    pub fn kind(&self) -> ValueKind;
+}
+impl Ord for InternalKey { /* the user key, then the trailer */ }
+```
+
+The code settles what the design above left open:
+
+- **The range:** `Sequence::MAX` is 2^56 − 1, the largest number the trailer holds. No operation
+  gets `Sequence::ZERO`: it is the sequence number of a database with no commits, so the first
+  operation is 1.
+- **The order:** internal keys compare by user key, then by trailer bytes. Comparing whole encoded
+  keys byte by byte would be wrong when one user key is a prefix of another. For example, the
+  trailer of `a` at sequence 1 starts with `0xFF`, so `a` followed by its trailer would sort after
+  `ab`.
+- **Parsing:** reading an internal key back from bytes, with its checks, comes with the SST reader
+  in M3.4.
 
 ## Sync policies and the meaning of durable
 
@@ -136,7 +179,8 @@ theirs, so visibility always advances in commit order.
 
 ## Write batches and the WAL
 
-M3.1 builds this. A `WriteBatch` holds puts and deletes in order. Its encoded size is bounded by
+Built in M3.1 as described here, in the `batch` and `wal` modules. A `WriteBatch` holds puts and
+deletes in order. Its encoded size is bounded by
 `max_batch_bytes`, which `softshell-txn` sets from its transaction size limit.
 
 The WAL is a sequence of numbered segment files, `NNNNNN.wal`, written with the record framing from
@@ -157,6 +201,113 @@ operation   := kind u8, key length varint, key, [value length varint, value]   ;
 - The operation count must fit in the bytes that remain, at two bytes per operation at least, and
   every length is checked against `Limits::max_key_bytes`, `Limits::max_document_bytes`, and the
   bytes that remain before anything is allocated (ADR-0017).
+
+```rust
+// softshell_storage::batch
+pub const MAX_BATCH_BYTES: usize = 64 * 1024 * 1024; // the framing's largest record
+
+pub enum Op<'a> { Put { key: &'a [u8], value: &'a [u8] }, Delete { key: &'a [u8] } }
+
+pub struct WriteBatch { /* the operations, encoded, and the batch's bounds */ }
+impl WriteBatch {
+    pub fn new(max_bytes: usize, limits: &Limits) -> WriteBatch;
+    pub fn put(&mut self, key: &[u8], value: &[u8]) -> Result<(), StorageError>;
+    pub fn delete(&mut self, key: &[u8]) -> Result<(), StorageError>;
+    pub fn push(&mut self, op: Op<'_>) -> Result<(), StorageError>;
+    pub fn len(&self) -> usize;
+    pub const fn encoded_len(&self) -> usize;
+    pub fn iter(&self) -> Ops<'_>; // each Op, in order
+    pub const fn last_sequence(&self, first: Sequence) -> Option<Sequence>;
+    pub fn encode(&self, first: Sequence) -> Result<Vec<u8>, StorageError>;
+    pub fn decode(record: &[u8], limits: &Limits) -> Result<(Sequence, WriteBatch), BatchError>;
+}
+
+// softshell_storage::wal
+pub const MAGIC: [u8; 4] = *b"SWAL";
+pub const VERSION: u32 = 1;
+pub fn segment_name(number: u64) -> String; // "000042.wal"
+
+pub struct SegmentHeader { pub database: Id, pub number: u64 }
+
+pub struct SegmentWriter { /* the open file, and where the next record starts */ }
+impl SegmentWriter {
+    pub fn create(vfs: &dyn Vfs, dir: &Path, header: SegmentHeader) -> Result<SegmentWriter, StorageError>;
+    pub fn append(&mut self, first: Sequence, batch: &WriteBatch) -> Result<(), StorageError>;
+    pub fn sync(&mut self) -> Result<(), StorageError>;
+}
+
+pub struct TornTail { pub segment: u64, pub offset: u64, pub bytes: u64 }
+
+pub struct Replayer { /* the database's ID, the limits, and the last sequence number */ }
+impl Replayer {
+    pub const fn new(database: Id, after: Sequence, limits: Limits) -> Replayer;
+    pub fn replay(
+        &mut self,
+        vfs: &dyn Vfs,
+        dir: &Path,
+        segments: &BTreeSet<u64>,
+        apply: impl FnMut(Sequence, WriteBatch) -> Result<(), StorageError>,
+    ) -> Result<Option<TornTail>, StorageError>;
+    /// One segment's bytes, already read, at `position` among the segments.
+    pub fn read_segment(
+        &mut self,
+        path: &Path,
+        number: u64,
+        bytes: &[u8],
+        position: FilePosition,
+        apply: impl FnMut(Sequence, WriteBatch) -> Result<(), StorageError>,
+    ) -> Result<Option<TornTail>, StorageError>;
+    pub const fn last_sequence(&self) -> Sequence;
+}
+```
+
+The code settles what the design above left open:
+
+- **The header:** it is 32 bytes, and the database ID is its 16 big-endian bytes. The reader checks
+  the magic, then the version, then the length, so a later version's header, which may be longer,
+  reports its version rather than a malformed header.
+- **Each batch is checked whole:** a batch has at least one operation, its first sequence number
+  is at least 1, and its last is at most `Sequence::MAX`. No bytes may follow the last operation.
+  The writing side refuses what the reader would reject: `WriteBatch` refuses an operation that
+  would put a key, a value, or the whole batch over its bounds, and leaves the batch as it was;
+  `encode` refuses an empty batch and numbers out of range.
+- **A batch keeps its encoding:** a `WriteBatch` holds its operations as their encoded bytes, so
+  decoding a record copies its bytes once, and a decoded batch takes as much memory as its record.
+- **Replay checks the order:** a `Replayer` starts after `after`, the manifest's `last_sequence`,
+  which M3.5 passes. Each batch must start right after the one before it, across segments too, so
+  a lost, repeated, or reordered batch is `SequenceGap` corruption, never a silent gap. Segment
+  numbers don't have to be consecutive. `SegmentWriter::append` refuses a gap within its own
+  segment with `InvalidInput::SequenceGap`.
+- **Torn tails:** replay reads the newest segment as `FilePosition::Last` and every other one as
+  `Earlier`. Damage that the framing calls a torn tail ends replay with a `TornTail`, logged at
+  `warn`, and the caller must start a new segment rather than append after it. An empty newest
+  segment, which a crash right after `SegmentWriter::create` leaves, is a torn tail of 0 bytes. An
+  empty earlier segment is `MissingHeader` corruption.
+- **A new segment's name is durable:** `SegmentWriter::create` writes the header and syncs the
+  directory, so the file survives a crash before the first batch in it is synced. `append` writes
+  each record in one call and keeps no bytes back. After a failed `append` or `sync`, the caller
+  halts writes (ADR-0011); the writer doesn't halt itself, which M3.3's commit path does.
+- **Limits are not corruption:** a key or value over the replayer's limits is `StorageError::Limit`
+  with the file and the record's offset, because the bytes may be intact and only the limits too
+  small.
+- **Memory:** replay reads one segment into memory at a time, whole.
+
+A segment that doesn't belong here fails with `StorageError::Corruption` at offset 0 and one of
+these details. A segment of a later version is corruption too, because `StorageError` has no kind
+of its own for it, and the detail names the version.
+
+| The segment | `detail` |
+| :- | :- |
+| Doesn't start with `SWAL` | `BadMagic { format: Format::Wal }` |
+| Has a format version other than 1 | `UnsupportedVersion { format: Format::Wal, found }` |
+| Has a header record that ends early or runs long | `MalformedHeader(CoreError)` |
+| Belongs to another database | `ForeignDatabase { expected, found }` |
+| Has a number other than its file name's | `WrongSegment { expected, found }` |
+| Is empty, and isn't the newest | `MissingHeader` |
+
+A batch record that doesn't decode is `Corruption` at the record's offset with
+`Batch(BatchError)`, and one that doesn't start right after the batch before it with
+`SequenceGap { expected, found }`.
 
 ## The memtable
 

@@ -1,0 +1,19 @@
+{
+  "database": {"$id": "01JXFAAKGHF8YSRATFC20X5RX4"},
+  "segment": 3,
+  "after": 0,
+  "batches": [
+    {"first": 1, "ops": [
+      ["put", {"$bytes": "dGlkZQ=="}, {"$bytes": "aGlnaA=="}]
+    ]},
+    {"first": 2, "ops": [
+      ["put", {"$bytes": "bW9vbg=="}, {"$bytes": "ZnVsbA=="}],
+      ["delete", {"$bytes": "dGlkZQ=="}],
+      ["put", {"$bytes": "c2FuZA=="}, {"$bytes": ""}]
+    ]},
+    {"first": 5, "ops": [
+      ["delete", {"$bytes": "bW9vbg=="}],
+      ["put", {"$bytes": "dGlkZQ=="}, {"$bytes": "bG93"}]
+    ]}
+  ]
+}

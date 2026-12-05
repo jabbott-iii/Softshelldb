@@ -84,9 +84,9 @@
     {
       "name": "Write-ahead log and memtable",
       "area": "Storage",
-      "summary": "Writes will be appended to a checksummed write-ahead log, synced with group commit, and kept in a copy-on-write B-tree in memory, so readers get a stable snapshot without blocking the writer.",
+      "summary": "Each write batch, a group of puts and deletes that commit together, is appended to a checksummed write-ahead log, whose segments are replayed in order after a crash: a segment from another database or format version is refused, and a torn tail that a crash left is told apart from corruption. Writes will be synced with group commit and kept in a copy-on-write B-tree in memory, so readers get a stable snapshot without blocking the writer.",
       "tasks": ["M3.1", "M3.2", "M3.3"],
-      "ticked": []
+      "ticked": ["M3.1"]
     },
     {
       "name": "Sorted tables and recovery",

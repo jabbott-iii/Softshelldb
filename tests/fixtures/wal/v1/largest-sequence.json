@@ -1,0 +1,14 @@
+{
+  "database": {"$id": "01JXFAAKGHF8YSRATFC20X5RX4"},
+  "segment": 9,
+  "after": 72057594037927932,
+  "batches": [
+    {"first": 72057594037927933, "ops": [
+      ["put", {"$bytes": "eA=="}, {"$bytes": "MQ=="}],
+      ["put", {"$bytes": "eQ=="}, {"$bytes": "Mg=="}]
+    ]},
+    {"first": 72057594037927935, "ops": [
+      ["delete", {"$bytes": "eA=="}]
+    ]}
+  ]
+}

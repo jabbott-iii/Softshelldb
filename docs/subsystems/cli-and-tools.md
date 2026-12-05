@@ -214,6 +214,17 @@ target for at least an hour. The `softshell-fuzz` crate in `fuzz/` is a binary w
   offset, an earlier file's damage must be the last file's as `Corruption`, and a `TornTail` must
   be in the last block. The records read must frame to the file's bytes up to where the reader
   stopped, and the input itself, framed as one record and as its two halves, must read back.
+  `wal_segment` reads the bytes as a WAL segment: the segment its header names, after the sequence
+  number right before its first batch, so a valid segment gets past those checks to its batches.
+  Read as the newest segment and as an earlier one, it must replay the same batches and stop at
+  the same error. The one exception is the earlier segment's damage to the framing, or its missing
+  header when it is empty, where the newest may end in a torn tail that runs to the file's end.
+  Tight limits may only stop the replay sooner, with a `Limit` error. The header and the batches
+  replayed must frame to the file's bytes up to where the replay stopped. `wal_batch` decodes the
+  bytes as one batch record. What decodes must encode to the same bytes, and its operations must
+  rebuild an equal batch. Tight limits may only turn a batch into a limit error, or give one in
+  place of the defaults' error. And a batch built from the input's two halves, a put, a delete,
+  and a put of an empty value, must encode and decode back, which tries the writer on every input.
 - `--secs` sets the time each target spends on mutated inputs after its seeds: 60 by default, and
   0 for the seeds alone. Without `--target`, every target runs in turn. The fuzzer exits with code
   0 when nothing was found, 1 for a finding or a run that couldn't go on, and 2 for a command line
@@ -226,7 +237,7 @@ target for at least an hour. The `softshell-fuzz` crate in `fuzz/` is a binary w
 | `keycode` | keycode decoding, and the order of what decodes | M2.2 |
 | `slz` | SLZ decompression | M2.3 |
 | `framing` | Record framing in WAL and manifest files | M2.4 |
-| `wal_segment`, `wal_batch` | WAL segment headers and write-batch decoding | M3.1 |
+| `wal_segment`, `wal_batch` | WAL segment replay, and write-batch decoding | M3.1 |
 | `sst_block`, `sst_footer`, `sst_file` | SST block, footer, and whole-file readers | M3.4 |
 | `manifest`, `current_file`, `identity_file` | Manifest version edits, `CURRENT`, and `IDENTITY` | M3.5 |
 | `catalog_entry` | Catalog-entry decoding | M5.4 |
