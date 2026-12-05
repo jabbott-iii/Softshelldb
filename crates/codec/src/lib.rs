@@ -17,9 +17,9 @@
 //! `softshell-codec` holds the byte and text formats that softshellDB reads and writes. Today
 //! that is the [`Value`](value::Value) model, JSON, JSONC, SDOC (the binary encoding of stored
 //! documents), keycode (keys whose byte order is their value order), SLZ (the block compression
-//! of SST files), and record framing (the checksummed fragments of the write-ahead log and the
-//! manifest). Conversions between Rust types and `Value` land in roadmap task M2.5. It does no
-//! I/O: every function works on strings and byte slices.
+//! of SST files), record framing (the checksummed fragments of the write-ahead log and the
+//! manifest), and conversions between Rust types and `Value`. It does no I/O: every function
+//! works on strings and byte slices.
 //!
 //! It depends only on `softshell-core` and the standard library, and contains no `unsafe` code.
 //! Applications aren't meant to use it directly: the `softshelldb` crate will build on it and
@@ -54,6 +54,10 @@
 //!   torn tail, which a crash leaves at the end of the newest file, or corruption.
 //! - Base64: [`base64::encode`] and [`base64::decode`], the strict padded form that extended
 //!   JSON uses for bytes.
+//! - Typed conversions: [`convert::ToValue`] and [`convert::FromValue`] convert Rust types to and
+//!   from `Value`, and [`convert::record!`] implements both for a plain struct, as an object with
+//!   one entry per field. [`convert::ConvertError`] says what didn't convert, and the path of
+//!   fields and array indexes that leads to it.
 //!
 //! # Example
 //!
@@ -102,13 +106,18 @@
 //! - `==`, `Ord`, and `Hash` on [`value::Value`] follow the value order, not the variant:
 //!   `Int(5) == Float(5.0)`, and every NaN equals every other. Compare with
 //!   [`value::Value::identical`] to tell variants and signed zeros apart.
+//! - [`convert::FromValue`] reads only the variant a type writes, so an `i64` doesn't read
+//!   `Float(5.0)`. An `f64` also reads an `Int` it holds exactly, and an `Option` reads `null` and
+//!   a missing record field as `None`. A record rejects any entry that isn't one of its fields.
 //! - [`json::JsonError`]'s `Display` shows at most one escaped character of the text and never
 //!   a key, [`sdoc::SdocError`]'s and [`keycode::KeycodeError`]'s show no byte of the input but a
 //!   tag, [`slz::SlzError`]'s shows no byte of the input, and [`framing::FramingError`]'s shows no
 //!   byte of a payload, only an offset and a header's length or type, so all five are safe to
-//!   log.
+//!   log. [`convert::ConvertError`]'s shows its path, whose fields are a record's own field names,
+//!   and shows an unknown field by its position, not its key, so it is safe to log too.
 
 pub mod base64;
+pub mod convert;
 pub mod framing;
 pub mod json;
 pub mod jsonc;

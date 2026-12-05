@@ -16,7 +16,7 @@ Rust's standard library.
 **Milestone M0, foundation and guardrails.** The design and the plan
 were written again on December 2, 2026, after the earlier code was
 removed. Roadmap tasks M0.1 through M0.7, M1.1, M1.2, M1.5, and M2.1
-through M2.4 are ticked: the workspace's 13 crates build, pinned to Rust
+through M2.5 are ticked: the workspace's 13 crates build, pinned to Rust
 1.100.1, with no third-party crates and no `unsafe` code. The foundation
 crate, `softshell-core`, has every module its spec plans: checked byte
 readers, varints, errors, limits, CRC-32C checksums, hashes, a seeded
@@ -27,8 +27,9 @@ writers, SDOC, the binary format stored documents use, keycode, the key
 encoding whose byte order is value order, SLZ, the block compression
 format, and record framing, which splits the records of the write-ahead
 log and the manifest into checksummed fragments, each binary format with
-fixtures that its tests read on every run. `cargo xtask ci` runs the
-nine guardrail checks: formatting, Clippy, the docs, the tests,
+fixtures that its tests read on every run. Its `record!` macro converts a
+plain Rust struct to a `Value` and back, with no serde. `cargo xtask ci`
+runs the nine guardrail checks: formatting, Clippy, the docs, the tests,
 dependencies, crate layering, license headers, `unsafe` code, and the
 feature list. The fuzzer, `softshell-fuzz`, feeds mutated input to the
 JSON and JSONC parsers, the SDOC, keycode, and SLZ decoders, and the
@@ -42,8 +43,8 @@ only what was synced, and makes chosen file operations fail. The other
 crates are still stubs. M0.8, the CI workflow on four runners, waits on
 its first run from a pull request, and M0.9, which publishes the crate
 names on crates.io, waits on the maintainer. M1.3 and M1.4, the real
-filesystem on macOS and Windows, wait on M0.8. The next task is M2.5,
-conversions between Rust types and `Value`.
+filesystem on macOS and Windows, wait on M0.8. The next task is M3.1,
+write batches and the write-ahead log of the storage engine.
 The design, the decisions behind it, and the task-by-task plan are in
 [`docs/`](docs):
 

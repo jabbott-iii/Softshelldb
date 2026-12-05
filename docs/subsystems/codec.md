@@ -11,7 +11,7 @@ byte order equals value order. ADR-0013 (the value model, SDOC, and keycode, wit
 NaN) defines its formats, ADR-0016 (CRC-32C on every record and block; every format versioned)
 versions them, and ADR-0017 (limits on every input) bounds every decoder. M0.5 ported `Value` and
 JSON from commit `0460966`, M2.1 built SDOC, M2.2 built keycode, M2.3 built SLZ, M2.4 built
-record framing, and M2.5 builds the typed conversions.
+record framing, and M2.5 built the typed conversions.
 
 ## Why one codec crate, with formats of our own
 
@@ -421,21 +421,58 @@ The code settles what the design above left open:
 
 ## Typed conversions
 
-M2.5 builds this. `ToValue` and `FromValue` convert Rust types to and from `Value`, and the
-`record!` macro implements both for a plain struct, with no procedural macros and no serde
-(ADR-0013).
+Built in M2.5 as described here, in the module `convert`. `ToValue` and `FromValue` convert Rust
+types to and from `Value`, and the `record!` macro implements both for a plain struct, with no
+procedural macros and no serde (ADR-0013). Without them, every caller would pick fields out of an
+`Object` by hand and check each one's variant.
 
 ```rust
 pub trait ToValue { fn to_value(&self) -> Value; }
-pub trait FromValue: Sized { fn from_value(value: &Value) -> Result<Self, ConvertError>; }
+pub trait FromValue: Sized {
+    fn from_value(value: &Value) -> Result<Self, ConvertError>;
+    fn from_missing() -> Option<Self> { None } // `Option<T>` returns `Some(None)`
+}
 
 record! {
     pub struct Note { title: String, tags: Vec<String>, created: Timestamp }
 }
 ```
 
-`FromValue` reports a missing field, a field of the wrong type, and an unknown field as
-`ConvertError` variants that name the field's path.
+- **The types:** `bool`; `i8`, `i16`, `i32`, `i64`, `u8`, `u16`, and `u32`, as `Int`; `f64`, as
+  `Float`; `String` (and `str`, which converts only to a `Value`); `Timestamp`; `Id`; `Value` and
+  `Object`, as themselves; `Vec<T>` (and slices, to a `Value` only), as `Array`; and `Option<T>`,
+  with `None` as `Null`. `u64` and `usize` have no conversion, because some of their values don't
+  fit an `Int`, and a `Vec<u8>` is an array of integers: a field that holds bytes is a `Value`.
+- **Strict reading:** each type reads only the variant it writes, so an `i64` doesn't read
+  `Float(5.0)`, which `Value::as_i64` also refuses. The one exception is `f64`, which also reads
+  an `Int` it holds exactly, because `value!` and JSON write `2` as an `Int`: `2^53` reads, and
+  `2^53 + 1` is an error. An integer outside the Rust type's range, such as `300` for a `u8`, is
+  an error too, never a truncated number.
+- **Records:** `record!` takes one struct with named fields, written as Rust declares it, with
+  attributes, doc comments, and visibility. `to_value` writes an `Object` with one entry per
+  field, in declared order, keyed by the field's name without the `r#` of a raw identifier, and
+  writes `null` for `None`. `from_value` reads the fields in declared order, then rejects any
+  other entry. A missing field is an error unless its type's `from_missing` gives a value, which
+  only `Option` does, so a missing `Option` field reads as `None`, as `null` does. A field's
+  type can be another record, or a caller's own type with hand-written conversions. Tuple and
+  unit structs, enums, generics, and renamed keys aren't supported.
+- **Errors:** `ConvertError` holds a `ConvertErrorKind` and a path, a list of `PathSegment`s
+  (`Field(name)` or `Index(i)`) from the converted value to the place that was wrong, so
+  `notes.2.title` is the field `title` of the third element of `notes`. The kinds are:
+  - `MissingField` and `UnknownField { entry }`, whose path ends at that field;
+  - `WrongType { expected, found }`, with types as `Value::type_name` names them;
+  - and `NotRepresentable { target }`, for a number the Rust type can't hold exactly.
+
+  A record reports the first problem in this order: a value that isn't an object, then its fields
+  in declared order, then the first entry that is no field, at its position in the object.
+- **Safe to log:** `Display` writes the path and the kind, such as
+  ``"`tags.1`: expected string, found int"``, or `top-level value` for an empty path. A path's
+  fields are the record's own field names, which come from code, except an unknown field's key,
+  which came from the value: `Display` leaves that one out and shows the entry's position
+  instead, as `DuplicateKeyError` does.
+- Converting walks the Rust type, not the value, so it recurses only as deeply as the types nest,
+  apart from a `Value` field, which is cloned. Reading a record takes time proportional to its
+  number of fields times its object's number of entries, because `Object::get` scans.
 
 ## Invariants
 
@@ -453,6 +490,10 @@ record! {
 8. Every NaN encodes to the canonical NaN, and a decoder rejects any other NaN.
 9. Every version of each binary format stays readable: the fixtures of each version decode to the
    values stored beside them.
+10. For every value `x` of a type with both conversions, records included,
+    `T::from_value(&x.to_value())` returns `x`.
+11. A conversion that fails returns the first problem, at a path that leads to it, and never
+    panics, whatever the value.
 
 ## Tests
 
@@ -467,6 +508,8 @@ record! {
 | 7 | The fuzz targets `json`, `jsonc`, `sdoc`, `keycode`, `slz`, and `framing` in `fuzz/`, with seeds in `fuzz/corpus/<target>/` | M0.7, M2.1–M2.4 |
 | 8 | `sdoc::tests::only_the_canonical_nan_decodes`, and `keycode::tests::only_the_canonical_numbers_decode` | M2.1, M2.2 |
 | 9 | `crates/codec/tests/fixtures.rs`, reading `tests/fixtures/sdoc/v1/`, where each `.sdoc` file has its value beside it as extended JSON; `tests/fixtures/keycode/v1/`, where each `.keycode` file has beside it a JSON array of its parts, each `{"asc": value}` or `{"desc": value}`; `tests/fixtures/slz/v1/`, where each `.slz` stream has beside it, in a `.raw` file, the bytes it decompresses to; and `tests/fixtures/framing/v1/`, where each `.framing` file has beside it a JSON array of its records, each `{"$bytes": …}` | M2.1–M2.4 |
+| 10 | The property test `convert::tests::records_round_trip`, over records with a field of every type, nested records, and NaN, `-0.0`, and the `i64` and `Timestamp` extremes; `scalars_read_back_what_they_write`; and `records_convert_to_a_value_and_back_unchanged` in `tests/downstream.rs`, which also sends a record through SDOC and extended JSON | M2.5 |
+| 11 | The property test `convert::tests::reading_any_value_explains_itself`, which reads random values that are often a record, often nearly one, and sometimes any value, and checks that each error names a real problem where its path says, and that it meets every kind of error | M2.5 |
 
 - Each fuzz target also asserts the round trip: whatever decodes must re-encode to the same bytes.
 - `sdoc::tests` also feeds the decoder empty, truncated, oversized, and deeply nested input,
@@ -492,5 +535,11 @@ record! {
   never a wrong one, and leave `Reader::offset()` at their end.
 - The ported JSON tests include the RFC 8259 examples and the base64 vectors of RFC 4648;
   `base64` is fuzzed through the `json` target's `$bytes` form.
+- `convert::tests` checks each type's variant, each type against all ten variants, each integer
+  type one past each end of its range, the `f64` edges near `2^53` and `2^63`, the order in which a
+  record reports its problems, raw identifiers, an empty record, and the exact `Display` of each
+  kind, at the top level and nested.
 - `crates/codec/tests/downstream.rs`, ported in M0.5, uses the crate only through its public API,
-  as a crate above would.
+  as a crate above would. From M2.5 it also expands `record!` there, under Clippy with warnings
+  as errors: the `Note` above, as written but named `Entry`, a nested record, and a field of the
+  caller's own type.

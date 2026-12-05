@@ -325,7 +325,7 @@ impl Hash for Value {
 }
 
 /// `i` against `f`, exactly.
-fn cmp_int_float(i: i64, f: f64) -> Ordering {
+pub(crate) fn cmp_int_float(i: i64, f: f64) -> Ordering {
     if f.is_nan() {
         return Ordering::Less;
     }

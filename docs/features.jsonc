@@ -49,9 +49,9 @@
     {
       "name": "JSON and the value model",
       "area": "Foundation",
-      "summary": "`Value` is JSON-like data that also holds bytes, timestamps, and IDs, with one order across every type, and documents and graph properties will be `Value`s. `softshell-codec` reads JSON and JSONC under size limits and writes one JSON text per value, with extended JSON for the types JSON lacks. Rust structs will convert to and from `Value` without serde.",
+      "summary": "`Value` is JSON-like data that also holds bytes, timestamps, and IDs, with one order across every type, and documents and graph properties will be `Value`s. `softshell-codec` reads JSON and JSONC under size limits and writes one JSON text per value, with extended JSON for the types JSON lacks. The `record!` macro converts a plain Rust struct to an object and back without serde, and an error names the path to the field that didn't convert.",
       "tasks": ["M0.5", "M2.5"],
-      "ticked": ["M0.5"]
+      "ticked": ["M0.5", "M2.5"]
     },
     {
       "name": "Binary formats",

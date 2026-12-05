@@ -224,7 +224,7 @@ pub(crate) fn float(rng: &mut Pcg32, narrow: bool) -> f64 {
     }
 }
 
-fn string(rng: &mut Pcg32, size: u32, narrow: bool) -> String {
+pub(crate) fn string(rng: &mut Pcg32, size: u32, narrow: bool) -> String {
     if narrow {
         return pick(rng, &["", "a", "b", "ab", "é"]).to_owned();
     }
@@ -240,7 +240,7 @@ fn bytes(rng: &mut Pcg32, size: u32, narrow: bool) -> Vec<u8> {
     (0..len).map(|_| rng.next_u32() as u8).collect()
 }
 
-fn timestamp(rng: &mut Pcg32, narrow: bool) -> Timestamp {
+pub(crate) fn timestamp(rng: &mut Pcg32, narrow: bool) -> Timestamp {
     if narrow {
         return Timestamp::from_nanos(below(rng, 3) as i64 - 1);
     }
@@ -252,7 +252,7 @@ fn timestamp(rng: &mut Pcg32, narrow: bool) -> Timestamp {
     }
 }
 
-fn id(rng: &mut Pcg32, narrow: bool) -> Id {
+pub(crate) fn id(rng: &mut Pcg32, narrow: bool) -> Id {
     if narrow {
         return Id::from_u128(u128::from(below(rng, 3)));
     }

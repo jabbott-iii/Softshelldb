@@ -737,7 +737,33 @@ formats), and ADR-0017 (limits on every input).
   - Verify: `cargo test -p softshell-codec --offline --locked` (expect every result `ok`);
     `cargo xtask fuzz-smoke --target framing --secs 60` (expect no findings)
 
-- [ ] **M2.5 — codec: `ToValue`, `FromValue`, and `record!`**
+- [x] **M2.5 — codec: `ToValue`, `FromValue`, and `record!`**
+  - Note: 2026-12-05: built and verified on Linux x86_64 with rustc 1.100.1, in the module
+    `convert`. "Typed conversions" in [`subsystems/codec.md`](subsystems/codec.md) now records how
+    the code settles what the spec left open. `FromValue` has a provided method, `from_missing`,
+    which only `Option<T>` overrides, so a missing `Option` field reads as `None`, as `null` does,
+    and `None` writes `null`. Reading is strict: each type reads only the variant it writes,
+    except `f64`, which also reads an `Int` it holds exactly. `ConvertErrorKind` has four kinds,
+    `MissingField`, `UnknownField { entry }`, `WrongType { expected, found }`, and
+    `NotRepresentable { target }`, and the path is a list of `PathSegment`s, each a field or an
+    array index.
+  - Note: 2026-12-05: a record reports the first problem: a value that isn't an object, then its
+    fields in declared order, then the first entry that is no field. `Display` shows the path,
+    such as `` `tags.1` ``, but an unknown field by its entry's position, never by its key, which
+    came from the value. The conversions cover `bool`, `i8`–`i64`, `u8`–`u32`, `f64`, `String`,
+    `Timestamp`, `Id`, `Value`, `Object`, `Vec<T>`, and `Option<T>`. `u64` and `usize` have none,
+    because some of their values don't fit an `Int`, and a `Vec<u8>` is an array of integers, so
+    a record holds bytes in a `Value` field.
+  - Note: 2026-12-05: `convert::tests` has 26 tests, two of them property tests:
+    `records_round_trip` and `reading_any_value_explains_itself`, which checks that every error
+    names a real problem where its path says, and that it meets every kind of error. Both also
+    passed with `SOFTSHELL_SEED` set to 1, 2, 3, 12345, and `0xdeadbeef`. `tests/downstream.rs`
+    expands `record!` outside the crate, under Clippy with warnings as errors. There is no fuzz
+    target, because the conversions read a `Value` already in memory, not bytes.
+  - Note: 2026-12-05: the project has no mutation tool, because `cargo mutants` is third party,
+    so 22 small bugs were put in by hand, such as a path segment added at the wrong end, an
+    integer cast that truncates, an unknown key shown by `Display`, or `Option` with no value for
+    a missing field. Each one failed a test.
   - Depends: M0.6
   - Do:
     - Build `ToValue`, `FromValue`, `ConvertError`, and the `record!` macro, as "Typed
@@ -1124,6 +1150,11 @@ a rule-based planner), and ADR-0017 (limits on every input).
     `cargo xtask fuzz-smoke --target query_doc --secs 60` (expect no findings)
 
 - [ ] **M6.2 — documents: collections and point operations**
+  - Note (from M2.5): 2026-12-05: a `record!` struct rejects any entry that isn't one of its
+    fields, so a record read back from a collection needs an `_id` field, because `insert` adds
+    one. Its `to_value` writes `null` for a `None` field, so a record with `_id: Option<Id>` set
+    to `None` inserts `"_id": null`, which the `_id` rule in `Accept` rejects. Decide whether
+    `insert` treats a null `_id` as missing.
   - Depends: M5.4, M2.1, M2.2
   - Do:
     - Build `Collection` with `insert`, `get`, `replace`, and `delete_by_id`, the `_id` rules, and
