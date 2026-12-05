@@ -193,9 +193,10 @@ target for at least an hour. The `softshell-fuzz` crate in `fuzz/` is a binary w
 - The fuzzer can't count allocations: a counting allocator needs `unsafe impl GlobalAlloc`, which
   ADR-0003 forbids. `Limits` checks in every decoder (ADR-0017) bound allocations instead.
 - A target that can check its own answer does: a decoder re-encodes and compares, keycode checks
-  its order against the value comparison, and SLZ decompresses its own output. `json` and `jsonc`
-  read the input as UTF-8, with each invalid byte replaced by U+FFFD. Each parsed value must write
-  as compact JSON that reads back identical and writes the same text again. Tight limits (depth 4,
+  its order against the value comparison, SLZ decompresses its own output, and framing reads its
+  own files. `json` and `jsonc` read the input as UTF-8, with each invalid byte replaced by U+FFFD.
+  Each parsed value must write as compact JSON that reads back identical and writes the same text
+  again. Tight limits (depth 4,
   4,096 bytes, strings of 16 bytes, 8 entries, keys of 256 bytes, and 4,096 decompressed bytes)
   may only turn a value into a limit error. And `jsonc` must read every text that JSON accepts as the same value. `sdoc` decodes
   the bytes as they are. Whatever decodes must encode to the same bytes, the same tight limits may
@@ -208,7 +209,11 @@ target for at least an hour. The `softshell-fuzz` crate in `fuzz/` is a binary w
   `TooLarge`. What decompresses must compress to a stream that decompresses back to it, and so
   must the input itself, read as bytes to compress, which tries the encoder on every input. Each
   stream `compress` writes must be within the size bound it documents, and must decompress under
-  a limit of exactly its input's length.
+  a limit of exactly its input's length. `framing` reads the bytes as a framed file, as the last
+  file of a log and as an earlier one. Both must read the same records and stop at the same
+  offset, an earlier file's damage must be the last file's as `Corruption`, and a `TornTail` must
+  be in the last block. The records read must frame to the file's bytes up to where the reader
+  stopped, and the input itself, framed as one record and as its two halves, must read back.
 - `--secs` sets the time each target spends on mutated inputs after its seeds: 60 by default, and
   0 for the seeds alone. Without `--target`, every target runs in turn. The fuzzer exits with code
   0 when nothing was found, 1 for a finding or a run that couldn't go on, and 2 for a command line

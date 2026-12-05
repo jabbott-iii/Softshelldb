@@ -14,14 +14,16 @@
 
 //! Every version of every format stays readable (ADR-0016): the fixtures in
 //! the workspace's `tests/fixtures/<format>/v<N>/` decode to the values,
-//! or for SLZ the bytes, stored beside them, through the public API only.
-//! They are kept forever,
+//! or for SLZ the bytes and for record framing the records, stored beside
+//! them, through the public API only. They are kept forever,
 //! so a test here that fails means the code broke an old format, never
 //! that a fixture needs regenerating.
 
+use std::borrow::Cow;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use softshell_codec::framing::{self, FilePosition};
 use softshell_codec::json;
 use softshell_codec::keycode::{self, KeyPart, Order};
 use softshell_codec::sdoc;
@@ -267,5 +269,79 @@ fn slz_compresses_the_bytes_of_every_v1_fixture_and_back() {
         let back =
             slz::decompress(&slz::compress(&raw), limits).unwrap_or_else(|e| panic!("{name}: {e}"));
         assert_eq!(back, raw, "{name}");
+    }
+}
+
+/// One framing fixture: `<name>.framing`, and its records from
+/// `<name>.json`.
+struct FramingFixture {
+    name: String,
+    file: Vec<u8>,
+    records: Vec<Vec<u8>>,
+}
+
+/// The framing fixtures of `version`: each framed file in
+/// `<name>.framing`, and in `<name>.json` its records in order, as an
+/// array of extended JSON byte strings, `{"$bytes": "…"}`.
+fn framing_fixtures(version: u32) -> Vec<FramingFixture> {
+    fixtures("framing", version, "framing", Limits::default())
+        .into_iter()
+        .map(|fixture| {
+            let records = fixture
+                .value
+                .as_array()
+                .unwrap_or_else(|| panic!("{}.json: not an array", fixture.name))
+                .iter()
+                .map(|record| match record {
+                    Value::Bytes(bytes) => bytes.clone(),
+                    other => panic!("{}.json: {other:?} isn't bytes", fixture.name),
+                })
+                .collect();
+            FramingFixture {
+                name: fixture.name,
+                file: fixture.bytes,
+                records,
+            }
+        })
+        .collect()
+}
+
+#[test]
+fn framing_v1_fixtures_read_as_the_records_beside_them() {
+    let fixtures = framing_fixtures(1);
+    assert_eq!(fixtures.len(), 11);
+    for FramingFixture {
+        name,
+        file,
+        records,
+    } in &fixtures
+    {
+        for position in [FilePosition::Last, FilePosition::Earlier] {
+            let read: Vec<Vec<u8>> = framing::Reader::new(file, position)
+                .map(|record| record.map(Cow::into_owned))
+                .collect::<Result<_, _>>()
+                .unwrap_or_else(|e| panic!("{name}, {position:?}: {e}"));
+            assert!(read == *records, "{name}, {position:?}: other records");
+        }
+    }
+}
+
+#[test]
+fn framing_writes_version_1_byte_for_byte() {
+    // As for SDOC above: version 1 is the version the writer writes.
+    for FramingFixture {
+        name,
+        file,
+        records,
+    } in framing_fixtures(1)
+    {
+        let mut writer = framing::Writer::new();
+        let mut framed = Vec::new();
+        for record in &records {
+            writer
+                .append(record, &mut framed)
+                .unwrap_or_else(|e| panic!("{name}: {e}"));
+        }
+        assert!(framed == file, "{name}: the bytes differ");
     }
 }

@@ -194,7 +194,11 @@ mod tests {
     fn options_default_to_every_target_for_60_seconds() {
         assert_eq!(
             run_of(&[]),
-            (vec!["json", "jsonc", "sdoc", "keycode", "slz"], 60, None)
+            (
+                vec!["json", "jsonc", "sdoc", "keycode", "slz", "framing"],
+                60,
+                None
+            )
         );
     }
 
@@ -228,7 +232,7 @@ mod tests {
             CliError::InvalidValue {
                 option: "--target".to_owned(),
                 value: "nope".to_owned(),
-                reason: "no such target; the targets are json, jsonc, sdoc, keycode, slz"
+                reason: "no such target; the targets are json, jsonc, sdoc, keycode, slz, framing"
                     .to_owned(),
             }
         );
@@ -258,7 +262,7 @@ mod tests {
     fn usage_lists_every_target() {
         let text = usage();
         assert!(text.ends_with(
-            "targets:\n  json    JSON text, `softshell_codec::json::parse`\n  jsonc   JSONC text, `softshell_codec::jsonc::parse`\n  sdoc    SDOC documents, `softshell_codec::sdoc::decode` and `field`\n  keycode keycode keys, `softshell_codec::keycode::decode`\n  slz     SLZ streams, `softshell_codec::slz::decompress`"
+            "targets:\n  json    JSON text, `softshell_codec::json::parse`\n  jsonc   JSONC text, `softshell_codec::jsonc::parse`\n  sdoc    SDOC documents, `softshell_codec::sdoc::decode` and `field`\n  keycode keycode keys, `softshell_codec::keycode::decode`\n  slz     SLZ streams, `softshell_codec::slz::decompress`\n  framing framed log files, `softshell_codec::framing::Reader`"
         ), "{text}");
     }
 }

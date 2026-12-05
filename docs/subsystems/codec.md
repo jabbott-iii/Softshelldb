@@ -10,8 +10,8 @@ decoder rejects malformed or oversized input with an error before allocating, an
 byte order equals value order. ADR-0013 (the value model, SDOC, and keycode, with one canonical
 NaN) defines its formats, ADR-0016 (CRC-32C on every record and block; every format versioned)
 versions them, and ADR-0017 (limits on every input) bounds every decoder. M0.5 ported `Value` and
-JSON from commit `0460966`, M2.1 built SDOC, M2.2 built keycode, M2.3 built SLZ, and M2.4 and
-M2.5 build the rest.
+JSON from commit `0460966`, M2.1 built SDOC, M2.2 built keycode, M2.3 built SLZ, M2.4 built
+record framing, and M2.5 builds the typed conversions.
 
 ## Why one codec crate, with formats of our own
 
@@ -326,19 +326,98 @@ The code settles what the design above left open:
 
 ## Record framing (format version 1)
 
-M2.4 builds this. The WAL and the manifest are sequences of records written in 32 KiB blocks,
-following the design of LevelDB's log format, so a torn write (a write cut short by a crash)
-damages at most the records it touched.
+Built in M2.4 as described here. The WAL and the manifest are sequences of records written in
+32 KiB blocks, following the design of LevelDB's log format, so a torn write (a write cut short by
+a crash) damages at most the records it touched.
 
 - Each fragment is a masked CRC-32C of its type and payload (4 bytes, little-endian), the payload
   length (2 bytes, little-endian), a type byte (`FULL`, `FIRST`, `MIDDLE`, or `LAST`), and the
   payload.
 - A record that doesn't fit in the rest of a block continues in the next as more fragments. A
   block's last 1–6 bytes, too short for a header, are zeros.
-- The reader reports a bad checksum or a cut-off fragment in the last block of the last file as
-  `TornTail { offset }`, and anywhere else as `Corruption { offset }`. The storage engine decides
-  what each means (`docs/subsystems/storage-engine.md`).
+- The reader reports a bad checksum or a cut-off fragment in the last block of the last file as a
+  `TornTail`, and anywhere else as `Corruption`, each with its byte offset. The storage engine
+  decides what each means (`docs/subsystems/storage-engine.md`).
 - A record is at most 64 MiB; the transaction layer bounds write batches below that.
+
+```rust
+// softshell_codec::framing
+pub const BLOCK_BYTES: usize = 32 * 1024;
+pub const HEADER_BYTES: usize = 7;
+pub const MAX_RECORD_BYTES: usize = 64 * 1024 * 1024;
+
+pub struct Writer { /* the file offset of the next byte */ }
+impl Writer {
+    pub const fn new() -> Self;
+    pub fn append(&mut self, record: &[u8], out: &mut Vec<u8>) -> Result<(), RecordTooLarge>;
+    pub fn offset(&self) -> u64;
+}
+
+pub enum FilePosition { Last, Earlier }
+pub struct Reader<'a> { /* the file's bytes, its position, and where the next record starts */ }
+impl<'a> Reader<'a> {
+    pub const fn new(file: &'a [u8], position: FilePosition) -> Self;
+    pub fn offset(&self) -> u64;
+}
+impl<'a> Iterator for Reader<'a> { type Item = Result<Cow<'a, [u8]>, FramingError>; }
+
+pub enum FramingErrorKind { TornTail(Damage), Corruption(Damage) }
+```
+
+The code settles what the design above left open:
+
+- **The header:** a fragment is laid out as below. The checksum is CRC-32C over the type byte and
+  then the payload, masked with `softshell_core::crc32c::mask`. The types are `FULL` = 1, `FIRST`
+  = 2, `MIDDLE` = 3, and `LAST` = 4; 0 and 5–255 are unknown.
+
+  ```text
+  masked CRC-32C (u32 LE) | payload length (u16 LE) | type (u8) | payload
+  ```
+
+- **One framed form for each sequence of records:** the writer makes no choices. Each fragment
+  holds as much of the record as its block has room for. A record whose rest fits in the room left,
+  exactly or with room to spare, is a `FULL` fragment, or its `LAST`. Otherwise its fragment fills
+  the block: a `FIRST`, then a `MIDDLE` for each whole block, and a `LAST` that holds at least one
+  byte. So when a block has exactly 7 bytes left, an empty record there is an empty `FULL`, and any
+  other record starts with an empty `FIRST`. The reader accepts only this form: a `FIRST` or
+  `MIDDLE` that ends before its block does, and an empty `LAST`, are corruption.
+- **Padding is written with the fragment after it:** when 1–6 bytes are left in a block, `append`
+  writes the zeros that fill them in the same call as the next fragment. So a file written whole
+  never ends inside or right after padding, and a file that does was cut.
+- **The reader works on a whole file:** the crate does no I/O, so `Reader` takes the file's bytes.
+  A record of one `FULL` fragment is borrowed from them, and a longer one is joined into a new
+  vector. `FilePosition::Last` marks the newest WAL segment, or a manifest, which is one file.
+- **Limits:** `MAX_RECORD_BYTES` belongs to the format, not to `Limits`: `append` refuses a longer
+  record with `RecordTooLarge` and writes nothing, and the reader checks each record against it as
+  it joins the fragments, before it copies each payload. A record's vector grows only by payloads
+  already read, so a corrupt file can't make the reader reserve more than the file holds.
+- **Torn tail or corruption:** the reader stops at the first damage. Four kinds of damage are what
+  a cut-short write leaves: `CutOff`, `BadChecksum`, `PastBlock`, and `NonZeroPadding`. One of
+  them whose offset is in the last block of a `FilePosition::Last` file, the block that holds the
+  file's last byte, is `TornTail`; anywhere else it is `Corruption`. The other five kinds are
+  `Corruption` wherever they are: a fragment whose checksum matches was written whole, so if the
+  writer wouldn't have written it, a crash didn't cause it. A header of zeros, which some
+  filesystems show where a crash lost appended bytes, has a checksum that doesn't match, so a
+  zeroed tail in the last block is a `TornTail`.
+- **Where the valid records end:** after an error, `Reader::offset()` is the end of the last whole
+  record, so the file's first `offset()` bytes are exactly the records read, framed. The storage
+  engine reports the size of a torn tail from it. A writer never appends after a torn tail: it
+  starts a new file.
+- **Errors:** a `FramingError` has a byte offset and a kind, `TornTail(Damage)` or
+  `Corruption(Damage)`. Its `Display` shows the offset, the class, and the damage, and never a
+  byte of a payload: only a header's length or type, for the damage that names one.
+
+  | `Damage` | When | Offset |
+  | :- | :- | :- |
+  | `CutOff` | The file ends inside a fragment, inside a block's padding or right after it, or where the next fragment of an unfinished record was due | The fragment or padding the file ends in; the file's length when it ends after whole padding or between the fragments of a record |
+  | `BadChecksum` | A fragment's stored checksum doesn't match its type and payload | The fragment |
+  | `PastBlock { length }` | A header's payload length runs past the end of its block | The fragment |
+  | `NonZeroPadding` | The 1–6 bytes at the end of a block aren't all zeros | The padding |
+  | `UnknownType { found }` | A fragment whose checksum matches has a type other than 1–4 | The fragment |
+  | `OutOfOrder { found }` | A `MIDDLE` or `LAST` with no record unfinished, or a `FULL` or `FIRST` before an unfinished record's `LAST` | The fragment |
+  | `ShortFragment` | A `FIRST` or `MIDDLE` ends before its block does | The fragment |
+  | `EmptyLast` | A `LAST` holds no bytes | The fragment |
+  | `TooLarge { found }` | A record's fragments hold more than `MAX_RECORD_BYTES` | The fragment that passes the limit |
 
 ## Typed conversions
 
@@ -384,10 +463,10 @@ record! {
 | 3 | The property tests `sdoc_round_trips` and `sdoc_reencodes_identically` | M2.1 |
 | 4 | The property test `keycode_order_matches_value_order`, with integers and floats near ±2^53 and ±2^63, and `keycode::tests::numbers_near_2_53_and_2_63_sort_exactly`, which compares every pair of 96 such numbers, ascending and descending | M2.2 |
 | 5 | The property test `slz_round_trips`, over random bytes, short patterns repeated, small alphabets, words, and copies of earlier slices from up to 70,000 bytes back, which also checks the size bound and that a limit one below the input's length fails with `TooLarge`; and `slz::tests::matches_reach_back_at_most_65_535_bytes` | M2.3 |
-| 6 | `framing::tests::torn_tail_only_at_the_end_of_the_last_file`, and a test that flips every byte of a framed file | M2.4 |
+| 6 | `framing::tests::torn_tail_only_at_the_end_of_the_last_file`, which cuts four framed files within 16 bytes of every fragment's and padding's edges and at every multiple of 512 bytes; `every_flipped_byte_is_caught_where_its_fragment_starts`, which flips every byte of a two-block file, and the bytes near those edges in the other three; and the property test `framing_round_trips` | M2.4 |
 | 7 | The fuzz targets `json`, `jsonc`, `sdoc`, `keycode`, `slz`, and `framing` in `fuzz/`, with seeds in `fuzz/corpus/<target>/` | M0.7, M2.1–M2.4 |
 | 8 | `sdoc::tests::only_the_canonical_nan_decodes`, and `keycode::tests::only_the_canonical_numbers_decode` | M2.1, M2.2 |
-| 9 | `crates/codec/tests/fixtures.rs`, reading `tests/fixtures/sdoc/v1/`, where each `.sdoc` file has its value beside it as extended JSON; `tests/fixtures/keycode/v1/`, where each `.keycode` file has beside it a JSON array of its parts, each `{"asc": value}` or `{"desc": value}`; `tests/fixtures/slz/v1/`, where each `.slz` stream has beside it, in a `.raw` file, the bytes it decompresses to; and `tests/fixtures/framing/v1/` | M2.1–M2.4 |
+| 9 | `crates/codec/tests/fixtures.rs`, reading `tests/fixtures/sdoc/v1/`, where each `.sdoc` file has its value beside it as extended JSON; `tests/fixtures/keycode/v1/`, where each `.keycode` file has beside it a JSON array of its parts, each `{"asc": value}` or `{"desc": value}`; `tests/fixtures/slz/v1/`, where each `.slz` stream has beside it, in a `.raw` file, the bytes it decompresses to; and `tests/fixtures/framing/v1/`, where each `.framing` file has beside it a JSON array of its records, each `{"$bytes": …}` | M2.1–M2.4 |
 
 - Each fuzz target also asserts the round trip: whatever decodes must re-encode to the same bytes.
 - `sdoc::tests` also feeds the decoder empty, truncated, oversized, and deeply nested input,
@@ -403,6 +482,14 @@ record! {
   of 0, one past the output, and 65,535, lengths past the end with and without a varint, a match
   in the last sequence for each of the 15 nonzero low bits, trailing bytes, every cut through a
   stream, and non-canonical varints in each of the three places a varint goes.
+- `framing::tests` checks the exact bytes `append` writes for each kind of fragment and padding,
+  including an empty `FIRST` and an empty record in a block's last 7 bytes, and the exact error
+  and offset of each `Damage`, in the last block of the last file, before it, and in an earlier
+  file: every byte of padding made nonzero, lengths one within and one past the block, a zeroed
+  tail inside and past the last block, unknown types, each fragment out of order, a short `FIRST`
+  and `MIDDLE`, an empty `LAST`, and a record of exactly `MAX_RECORD_BYTES` and one whose
+  fragments pass it. Each flipped or cut file must read back the records before the damage,
+  never a wrong one, and leave `Reader::offset()` at their end.
 - The ported JSON tests include the RFC 8259 examples and the base64 vectors of RFC 4648;
   `base64` is fuzzed through the `json` target's `$bytes` form.
 - `crates/codec/tests/downstream.rs`, ported in M0.5, uses the crate only through its public API,

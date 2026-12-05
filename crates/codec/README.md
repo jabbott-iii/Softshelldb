@@ -2,8 +2,9 @@
 
 `softshell-codec` holds the byte and text formats that softshellDB reads and writes. Today that is
 the `Value` model, JSON, JSONC, SDOC (the binary encoding of stored documents), keycode (keys whose
-byte order is their value order), and SLZ (the block compression of SST files). Record framing and
-conversions between Rust types and `Value` are planned.
+byte order is their value order), SLZ (the block compression of SST files), and record framing
+(the checksummed fragments of the write-ahead log and the manifest). Conversions between Rust types
+and `Value` are planned.
 
 It is part of [softshellDB](https://github.com/jabbott-iii/softshellDB), an embedded NoSQL database
 engine in Rust for key-value, document, and graph data, built with no third-party crates and no
@@ -18,10 +19,11 @@ The repository is ahead of it: it has the `Value` model, with one order across e
 the JSON and JSONC parsers and writers, with extended JSON for IDs, timestamps, bytes, and
 non-finite floats (roadmap task M0.5), SDOC, with one encoding per value and a reader for one
 top-level field (M2.1), keycode, which encodes a tuple of values, each ascending or descending, so
-that the keys sort as the tuples do (M2.2), and SLZ, an LZ77 compression format whose decoder
-checks the decompressed length against a limit before it allocates (M2.3). Roadmap tasks M2.4 and
-M2.5 will build record framing and the conversions, and a later version will be the first
-published with code. The
+that the keys sort as the tuples do (M2.2), SLZ, an LZ77 compression format whose decoder checks
+the decompressed length against a limit before it allocates (M2.3), and record framing, which
+writes log records as checksummed fragments in 32 KiB blocks and tells a torn tail, left by a
+crash, apart from corruption (M2.4). Roadmap task M2.5 will build the conversions, and a later
+version will be the first published with code. The
 [roadmap](https://github.com/jabbott-iii/softshellDB/blob/main/docs/roadmap.md) tracks the work.
 
 ## Usage

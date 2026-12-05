@@ -1,8 +1,9 @@
-# SDOC, keycode, and SLZ fixtures and fuzz seeds are bytes, not text. Git must never change their
-# line endings, even on a Windows checkout with `core.autocrlf`, where a 0x0A byte (the SDOC Object
-# tag, or any byte of a keycode key, an SLZ stream, or the bytes it decompresses to) would otherwise
-# become 0x0D 0x0A in any file without a NUL byte.
+# SDOC, keycode, SLZ, and record framing fixtures and fuzz seeds are bytes, not text. Git must never
+# change their line endings, even on a Windows checkout with `core.autocrlf`, where a 0x0A byte (the
+# SDOC Object tag, or any byte of a keycode key, an SLZ stream, the bytes it decompresses to, or a
+# framed file) would otherwise become 0x0D 0x0A in any file without a NUL byte.
 *.sdoc binary
 *.keycode binary
 *.slz binary
 *.raw binary
+*.framing binary

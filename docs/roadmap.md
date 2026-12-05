@@ -682,7 +682,49 @@ formats), and ADR-0017 (limits on every input).
   - Verify: `cargo test -p softshell-codec --offline --locked` (expect every result `ok`);
     `cargo xtask fuzz-smoke --target slz --secs 60` (expect no findings)
 
-- [ ] **M2.4 — codec: record framing**
+- [x] **M2.4 — codec: record framing**
+  - Note: 2026-12-04: built and verified on Linux x86_64 with rustc 1.100.1. "Record framing
+    (format version 1)" in [`subsystems/codec.md`](subsystems/codec.md) now records how the code
+    settles what the spec left open. The header is a masked CRC-32C of the type byte and the
+    payload, a 16-bit length, and the type, with `FULL` = 1 through `LAST` = 4. The writer makes
+    no choices: each fragment takes as much of the record as its block has room for, so each
+    sequence of records has one framed form, and the reader accepts only that form. A `FIRST` or
+    `MIDDLE` must fill its block and a `LAST` must hold a byte, so with exactly 7 bytes left in a
+    block, a record that isn't empty starts with an empty `FIRST`. The writer writes a block's
+    1–6 bytes of padding in the same call as the next fragment, so a file that ends inside or right
+    after padding was cut.
+  - Note: 2026-12-04: the reader stops at the first damage, one of nine `Damage` kinds, and
+    `Reader::offset()` is then the end of the last whole record. `CutOff`, `BadChecksum`,
+    `PastBlock`, and `NonZeroPadding` are what a cut-short write leaves, so each is a `TornTail`
+    in the last block of a `FilePosition::Last` file and `Corruption` anywhere else.
+    `UnknownType`, `OutOfOrder`, `ShortFragment`, `EmptyLast`, and `TooLarge` are always
+    `Corruption`, because a fragment whose checksum matches was written whole. `MAX_RECORD_BYTES`,
+    64 MiB, belongs to the format rather than to `Limits`.
+  - Note: 2026-12-04: a separate encoder in Python, written from the spec and not kept in the
+    repository, wrote the 11 fixtures in `tests/fixtures/framing/v1/`, each beside a JSON array
+    of its records as extended-JSON bytes. The largest, `first-middle-last`, is 70,033 bytes. The
+    Rust writer writes the same bytes for all 11, which `framing_writes_version_1_byte_for_byte`
+    checks. The 23 seeds in `fuzz/corpus/framing/` are those 11, plus 12 that the reader must
+    reject, one for each kind of damage the seed's name gives. `.gitattributes` marks
+    `*.framing` as `binary`.
+  - Note: 2026-12-04: `cargo xtask fuzz-smoke --target framing --secs 60` ran 965,222 inputs in
+    60.0 s from `--seed 1796425464210107484`, with no findings. A second run, after the last
+    changes to comments and tests, ran 634,619 inputs in 60.0 s from
+    `--seed 1796427735137763218` on a busier machine, also with no findings.
+  - Note: 2026-12-04: CRC-32C runs at about 244 MB/s in a test build, so re-reading a whole file
+    for every flipped byte or every cut would take minutes. The tests flip every byte of a
+    two-block file of 32,909 bytes, and every byte within 16 bytes of a fragment's or a padding's
+    edge in three more layouts: three blocks, a block that ends in padding, and an empty
+    `FIRST`. They cut each layout at those offsets and at every multiple of 512, the sector size
+    of `Tear::SECTOR`. The 19 framing tests take about 9 s of CPU time and 1.3 s of wall time on
+    an Intel Core i7-11800H with 16 threads.
+  - Note: 2026-12-04: the project has no mutation tool, because `cargo mutants` is third party,
+    so 32 small bugs were put in by hand, such as a block end of exactly 7 bytes read as padding,
+    a short `FIRST` accepted, a bad checksum that never tears, or the limit checked off by one.
+    31 were caught: 28 failed a test, and three made a test hang instead of fail, because the code
+    looped without moving forward, which the run also counts as caught. The 32nd stopped the
+    reader from marking itself done at a clean end. That can't change what it returns, because a
+    reader at the end of its file finds nothing more to read either way.
   - Depends: M0.7
   - Do:
     - Build the framing writer and reader, as "Record framing (format version 1)" in
@@ -722,6 +764,16 @@ copy-on-write memtable), ADR-0010 (one writer, snapshot readers), ADR-0011 (visi
 durable), ADR-0016 (checksums and versioned formats), and ADR-0018 (our own test tools).
 
 - [ ] **M3.1 — storage: write batches and the WAL**
+  - Note (from M2.4): `framing::Reader` takes a whole file's bytes, because `softshell-codec` does
+    no I/O, so replay reads each segment into memory first. Read the newest segment with
+    `FilePosition::Last` and every older one with `FilePosition::Earlier`. After a `TornTail`,
+    `Reader::offset()` is where the valid records end, so the torn tail's size for the `warn` log
+    is the file's length minus it. Never append after a torn tail: start a new segment.
+  - Note (from M2.4): two risks for the crash tests in M3.7. Damage in the last 32 KiB block of
+    the newest segment is a `TornTail` even when whole, synced fragments follow it, so a media
+    error there drops synced records with only a warning. And damage that starts before the last
+    block is `Corruption`, even when a crash caused it: for example, a filesystem that shows
+    zeros for more than a block of lost appended bytes, which `FaultVfs`'s `Tear` never produces.
   - Depends: M1.5, M2.4
   - Do:
     - Build `WriteBatch`, WAL segments, and WAL replay, as "Internal keys and sequence numbers"
@@ -791,6 +843,10 @@ durable), ADR-0016 (checksums and versioned formats), and ADR-0018 (our own test
     `cargo xtask fuzz-smoke --target sst_file --secs 60` (expect no findings)
 
 - [ ] **M3.5 — storage: the manifest, flush, and recovery**
+  - Note (from M2.4): read the manifest with `framing::FilePosition::Last`, since it is one file.
+    Damage that a cut-short write leaves, in its last 32 KiB block, is then a `TornTail`, the torn
+    last record that "Recovery" in [`subsystems/storage-engine.md`](subsystems/storage-engine.md)
+    drops, and any other damage is `Corruption`.
   - Depends: M3.3, M3.4
   - Do:
     - Build the manifest, `CURRENT`, `IDENTITY`, `LOCK`, flushing, and recovery on open, as

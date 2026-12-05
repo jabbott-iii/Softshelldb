@@ -22,6 +22,9 @@
 
 use std::borrow::Cow;
 
+use softshell_codec::framing::{
+    self, BLOCK_BYTES, FilePosition, FramingError, FramingErrorKind, RecordTooLarge,
+};
 use softshell_codec::json::{self, JsonError, JsonErrorKind};
 use softshell_codec::jsonc;
 use softshell_codec::keycode::{self, KeyPart, KeycodeError, KeycodeErrorKind, Order};
@@ -46,7 +49,7 @@ pub(crate) struct Target {
 }
 
 /// Every target, in the order a run without `--target` runs them.
-pub(crate) static TARGETS: [Target; 5] = [
+pub(crate) static TARGETS: [Target; 6] = [
     Target {
         name: "json",
         about: "JSON text, `softshell_codec::json::parse`",
@@ -71,6 +74,11 @@ pub(crate) static TARGETS: [Target; 5] = [
         name: "slz",
         about: "SLZ streams, `softshell_codec::slz::decompress`",
         run: slz_target,
+    },
+    Target {
+        name: "framing",
+        about: "framed log files, `softshell_codec::framing::Reader`",
+        run: framing_target,
     },
 ];
 
@@ -521,6 +529,147 @@ fn check_compresses(
     }
 }
 
+/// What reading a framed file at one position gives: the records before
+/// the reader stopped, the error it stopped at, if any, and its offset
+/// then.
+#[derive(Debug)]
+struct Outcome<'a> {
+    records: Vec<Cow<'a, [u8]>>,
+    error: Option<FramingError>,
+    offset: u64,
+}
+
+/// Reads every record of the framed file `input` at `position`.
+fn read_framed(input: &[u8], position: FilePosition) -> Outcome<'_> {
+    let mut reader = framing::Reader::new(input, position);
+    let mut records = Vec::new();
+    let mut error = None;
+    for item in reader.by_ref() {
+        match item {
+            Ok(record) => records.push(record),
+            Err(err) => error = Some(err),
+        }
+    }
+    Outcome {
+        records,
+        error,
+        offset: reader.offset(),
+    }
+}
+
+/// The type of a function that frames records into a file from its start.
+type Frame = fn(&[&[u8]]) -> Result<Vec<u8>, RecordTooLarge>;
+
+/// `records` framed by one `framing::Writer`.
+fn frame_records(records: &[&[u8]]) -> Result<Vec<u8>, RecordTooLarge> {
+    let mut writer = framing::Writer::new();
+    let mut file = Vec::new();
+    for record in records {
+        writer.append(record, &mut file)?;
+    }
+    Ok(file)
+}
+
+/// Record framing: the input is a framed file. Read as the last file and
+/// as an earlier one, it must give the same records and stop at the same
+/// damage, as [`check_positions`] says. The records read must frame to the
+/// file's bytes up to where the reader stopped, which is the whole file
+/// when it read to the end. And the input itself, as one record and as
+/// two, must frame and read back, which tries the writer on every input.
+fn framing_target(input: &[u8]) -> Result<(), String> {
+    let last = read_framed(input, FilePosition::Last);
+    let earlier = read_framed(input, FilePosition::Earlier);
+    check_positions(&last, &earlier, input.len())?;
+    check_reframes(&last, input, frame_records)?;
+    check_frames(input, frame_records)
+}
+
+/// Whether `offset` is in the last block of a file of `len` bytes, the
+/// block that holds its last byte, or at its end.
+fn in_last_block(offset: u64, len: usize) -> bool {
+    let block = u64::try_from(BLOCK_BYTES).unwrap_or(u64::MAX);
+    let last = u64::try_from(len.saturating_sub(1)).unwrap_or(u64::MAX);
+    offset >= last - last % block
+}
+
+/// Checks that the same file read as the `last` and as an `earlier` file
+/// gives the same records and the same offset, and stops at the same
+/// damage: corruption in the earlier file, and in the last file the same
+/// corruption or a torn tail, which must be in its last block. The file
+/// is `len` bytes long.
+fn check_positions(last: &Outcome<'_>, earlier: &Outcome<'_>, len: usize) -> Result<(), String> {
+    if last.records != earlier.records || last.offset != earlier.offset {
+        return Err("the last file and an earlier one read different records".to_owned());
+    }
+    match (&last.error, &earlier.error) {
+        (None, None) => Ok(()),
+        (Some(at_last), Some(at_earlier)) => {
+            let corruption = FramingErrorKind::Corruption(at_last.kind().damage().clone());
+            if at_earlier.offset() != at_last.offset() || *at_earlier.kind() != corruption {
+                return Err(format!(
+                    "the last file stops with \"{at_last}\", but an earlier one with \"{at_earlier}\""
+                ));
+            }
+            let torn = matches!(at_last.kind(), FramingErrorKind::TornTail(_));
+            if torn && !in_last_block(at_last.offset(), len) {
+                return Err(format!("a torn tail before the last block: {at_last}"));
+            }
+            Ok(())
+        }
+        (Some(_), None) | (None, Some(_)) => {
+            Err("only one of the last file and an earlier one stops at damage".to_owned())
+        }
+    }
+}
+
+/// Checks that the records of `outcome`, framed again by `frame`, are the
+/// bytes of `input` up to the reader's offset.
+fn check_reframes(outcome: &Outcome<'_>, input: &[u8], frame: Frame) -> Result<(), String> {
+    let records: Vec<&[u8]> = outcome.records.iter().map(AsRef::as_ref).collect();
+    let framed = frame(&records).map_err(|err| format!("the records read don't frame: {err}"))?;
+    let prefix = usize::try_from(outcome.offset)
+        .ok()
+        .and_then(|end| input.get(..end));
+    match prefix {
+        Some(prefix) if prefix == framed.as_slice() => Ok(()),
+        Some(_) => Err("the records read frame to other bytes than the file holds".to_owned()),
+        None => Err(format!(
+            "the reader's offset {} is past the file's end",
+            outcome.offset
+        )),
+    }
+}
+
+/// Checks that `data`, as one record and as its two halves, frames with
+/// `frame` into a file that reads back as those records, to its end.
+fn check_frames(data: &[u8], frame: Frame) -> Result<(), String> {
+    let (front, back) = data.split_at(data.len() / 2);
+    for records in [vec![data], vec![front, back]] {
+        let file = frame(&records).map_err(|err| format!("the input doesn't frame: {err}"))?;
+        let outcome = read_framed(&file, FilePosition::Last);
+        if let Some(err) = outcome.error {
+            return Err(format!("framed records don't read back: {err}"));
+        }
+        let same = outcome.records.len() == records.len()
+            && outcome
+                .records
+                .iter()
+                .zip(&records)
+                .all(|(read, record)| read.as_ref() == *record);
+        if !same {
+            return Err("framed records read back as other records".to_owned());
+        }
+        if usize::try_from(outcome.offset).ok() != Some(file.len()) {
+            return Err(format!(
+                "the reader ends at {} in a file of {} bytes",
+                outcome.offset,
+                file.len()
+            ));
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::Path;
@@ -561,7 +710,10 @@ mod tests {
     #[test]
     fn find_knows_every_target_by_name() {
         let names: Vec<_> = TARGETS.iter().map(|target| target.name).collect();
-        assert_eq!(names, ["json", "jsonc", "sdoc", "keycode", "slz"]);
+        assert_eq!(
+            names,
+            ["json", "jsonc", "sdoc", "keycode", "slz", "framing"]
+        );
         for target in TARGETS {
             assert_eq!(find(target.name).map(|found| found.name), Some(target.name));
         }
@@ -1228,5 +1380,138 @@ mod tests {
             assert_eq!(slz_target(input), Ok(()), "{input:02X?}");
         }
         assert_eq!(slz_target(&slz::compress(&[b'x'; 5000])), Ok(()));
+    }
+
+    /// `records` framed by a real writer.
+    fn framed(records: &[&[u8]]) -> Vec<u8> {
+        frame_records(records).unwrap()
+    }
+
+    /// The error `framing::Writer::append` gives for a record one byte
+    /// over the limit.
+    fn too_large() -> RecordTooLarge {
+        let record = vec![0; framing::MAX_RECORD_BYTES + 1];
+        framing::Writer::new()
+            .append(&record, &mut Vec::new())
+            .unwrap_err()
+    }
+
+    fn frames_nothing(_: &[&[u8]]) -> Result<Vec<u8>, RecordTooLarge> {
+        Ok(Vec::new())
+    }
+
+    fn frames_a_zero_more(records: &[&[u8]]) -> Result<Vec<u8>, RecordTooLarge> {
+        let mut file = frame_records(records)?;
+        file.push(0);
+        Ok(file)
+    }
+
+    fn refuses(_: &[&[u8]]) -> Result<Vec<u8>, RecordTooLarge> {
+        Err(too_large())
+    }
+
+    #[test]
+    fn framing_positions_that_agree_pass() {
+        let file = framed(&[b"edit", b"more"]);
+        let corrupt = [file.as_slice(), &[0; 40_000]].concat();
+        for input in [&file[..], &file[..13], &corrupt[..], &[]] {
+            let last = read_framed(input, FilePosition::Last);
+            let earlier = read_framed(input, FilePosition::Earlier);
+            assert_eq!(check_positions(&last, &earlier, input.len()), Ok(()));
+        }
+    }
+
+    #[test]
+    fn framing_positions_that_disagree_are_reported() {
+        let file = framed(&[b"edit", b"more"]);
+        let whole = read_framed(&file, FilePosition::Earlier);
+        let first = read_framed(&file[..11], FilePosition::Earlier);
+        assert_eq!(
+            check_positions(&whole, &first, file.len()),
+            Err("the last file and an earlier one read different records".to_owned())
+        );
+        let torn = read_framed(&file[..13], FilePosition::Last);
+        assert_eq!(
+            check_positions(&torn, &first, 13),
+            Err("only one of the last file and an earlier one stops at damage".to_owned())
+        );
+        let err = torn.error.clone().unwrap();
+        assert_eq!(
+            check_positions(&torn, &torn, 13),
+            Err(format!(
+                "the last file stops with \"{err}\", but an earlier one with \"{err}\""
+            ))
+        );
+        let corrupt = read_framed(&file[..13], FilePosition::Earlier);
+        assert_eq!(check_positions(&torn, &corrupt, 13), Ok(()));
+        // The same torn tail, in a file a block longer, isn't in the last
+        // block.
+        assert_eq!(
+            check_positions(&torn, &corrupt, 13 + BLOCK_BYTES),
+            Err(format!("a torn tail before the last block: {err}"))
+        );
+    }
+
+    #[test]
+    fn framing_reframing_to_other_bytes_is_reported() {
+        let file = framed(&[b"edit", b"more"]);
+        let whole = read_framed(&file, FilePosition::Last);
+        assert_eq!(check_reframes(&whole, &file, frame_records), Ok(()));
+        let torn = read_framed(&file[..13], FilePosition::Last);
+        assert_eq!(check_reframes(&torn, &file[..13], frame_records), Ok(()));
+        assert_eq!(
+            check_reframes(&whole, &file, frames_a_zero_more),
+            Err("the records read frame to other bytes than the file holds".to_owned())
+        );
+        assert_eq!(
+            check_reframes(&whole, &file, refuses),
+            Err(format!("the records read don't frame: {}", too_large()))
+        );
+        assert_eq!(
+            check_reframes(&whole, &file[..5], frame_records),
+            Err("the reader's offset 22 is past the file's end".to_owned())
+        );
+    }
+
+    #[test]
+    fn framing_the_input_must_read_back() {
+        for data in [&b""[..], b"x", &[7; 40_000]] {
+            assert_eq!(check_frames(data, frame_records), Ok(()));
+        }
+        assert_eq!(
+            check_frames(b"data", frames_nothing),
+            Err("framed records read back as other records".to_owned())
+        );
+        assert_eq!(
+            check_frames(b"data", refuses),
+            Err(format!("the input doesn't frame: {}", too_large()))
+        );
+        let file = frames_a_zero_more(&[b"data"]).unwrap();
+        let err = read_framed(&file, FilePosition::Last).error.unwrap();
+        assert_eq!(
+            check_frames(b"data", frames_a_zero_more),
+            Err(format!("framed records don't read back: {err}"))
+        );
+    }
+
+    #[test]
+    fn framing_input_the_reader_rejects_is_not_a_finding() {
+        let file = framed(&[b"edit", &[3; 40_000]]);
+        let flipped = {
+            let mut flipped = file.clone();
+            flipped[100] ^= 0xFF;
+            flipped
+        };
+        for input in [
+            &[][..],
+            &[0; 3],
+            &[0xFF; 11],
+            &file[..13],
+            &file[..33_000],
+            &flipped,
+        ] {
+            assert_eq!(framing_target(input), Ok(()), "{} bytes", input.len());
+        }
+        assert_eq!(framing_target(&file), Ok(()));
     }
 }
