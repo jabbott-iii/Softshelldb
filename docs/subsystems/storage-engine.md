@@ -37,8 +37,9 @@ both lean on `unsafe` code or memory-mapped files in practice, which ADR-0003 ru
 ## Modules
 
 M3.1 built `key`, `error`, `batch`, and `wal`, M3.2 built `memtable`, M3.3 built `commit` and the
-write half of `db`, and M3.4 built `sst` and `bloom`. The task column names the task that builds
-each of the others.
+write half of `db`, M3.4 built `sst` and `bloom`, and M3.5 built `manifest`, `version`, the
+crate-private `tree` and `recovery`, and `Storage::flush`. The task column names the task that
+builds each of the others.
 
 | Module | Provides | Task |
 | :- | :- | :- |
@@ -52,6 +53,8 @@ each of the others.
 | `bloom` | Building and probing bloom filters | M3.4 |
 | `manifest` | Version edits, the manifest log, `CURRENT`, and `IDENTITY` | M3.5 |
 | `version` | `Version`, the files of each level, shared through `Arc`, and `VersionSet` | M3.5 |
+| `tree` (crate-private) | The version set, the flush queue, the flush thread's work, and manifest rotation | M3.5 |
+| `recovery` (crate-private) | What `open` reads, replays, writes, and deletes before the first commit | M3.5 |
 | `iter` | Merging, level, and bounded iterators, forward and reverse | M3.6 |
 | `compaction` | Picking, merging, compaction filters, output splitting, and the background threads | M4.1 |
 | `cache` | The sharded block cache and the table cache of open readers | M4.3 |
@@ -60,8 +63,9 @@ each of the others.
 ## The public interface
 
 M3.3 built the write half as sketched here: `open`, `append`, `write`, `snapshot`, `writer_view`,
-and `close`, in the `db` module, with `CommitTicket` and `SyncPolicy` in `commit`. M3.6 builds the
-read half, and M4.4 adds the maintenance calls.
+and `close`, in the `db` module, with `CommitTicket` and `SyncPolicy` in `commit`. M3.5 built
+`flush` and the open that recovers. M3.6 builds the read half, and M4.4 adds the maintenance
+calls.
 
 ```rust
 pub struct Storage { /* … */ }
@@ -100,20 +104,21 @@ impl CommitTicket {
 `StorageError` keeps the kinds that "Errors" in [`docs/01-architecture.md`](../01-architecture.md)
 lists apart: `Corruption { file, offset, detail }`, `Io`, `Limit`, `InvalidInput`, `Halted`, and
 `Locked`, plus `Stalled` (a commit waited longer than `stall_timeout`) and `Closed`. M3.1 built the
-first four, which the WAL needs, and M3.3 built `Halted`; the `db` module adds the others
-(M3.5–M4.4). M3.3 also added `Thread(io::Error)`: the OS couldn't start a thread the engine needs,
+first four, which the WAL needs, M3.3 built `Halted`, and M3.5 built `Locked`; the `db` module
+adds the others (M4.2–M4.4). M3.3 also added `Thread(io::Error)`: the OS couldn't start a thread the engine needs,
 such as the WAL syncer, which a caller handles as an I/O error.
 
 The code settles what the sketch left open:
 
-- **Opening, until M3.5:** `open` creates a new database only, as the user chose on December 5,
-  2026. It creates `dir`, gives the database a random ID that it keeps in memory, and starts WAL
-  segment 1. If segment 1 exists, `SegmentWriter::create` fails with `Io` and `AlreadyExists`.
-  M3.5 replaces it with the open that reads `IDENTITY` and recovers. The ID's random bits come from
-  a `Pcg32` seeded by the standard library's `RandomState`, because `OsEntropy` is built on Linux
-  only until M1.3 and M1.4.
-- **Options:** `StorageOptions` has one field so far, `limits`. It is `#[non_exhaustive]`, so later
-  tasks add the rest of "Options" without breaking callers.
+- **Opening:** in M3.3, `open` created a new database only, as the user chose on December 5,
+  2026. Since M3.5 it creates `dir` and its parents if they are missing, locks `LOCK` with
+  `Vfs::lock_exclusive`, and recovers as "Recovery" describes. A second open of the same directory,
+  from this process or another, fails with `Locked`, which carries the `Vfs` error. A new
+  database's ID takes its random bits from a `Pcg32` seeded by the standard library's
+  `RandomState`, because `OsEntropy` is built on Linux only until M1.3 and M1.4. Open then starts
+  the flush thread, `softshell-flush`.
+- **Options:** `StorageOptions` has two fields so far, `limits` and `memtable_bytes`. It is
+  `#[non_exhaustive]`, so later tasks add the rest of "Options" without breaking callers.
 - **Batches and limits:** `append` and `write` take the `WriteBatch` by value. `append` refuses an
   empty batch, an `Interval` of zero, and any key or value longer than `StorageOptions::limits`
   allows, before it writes anything. A batch carries the limits it was made with, which can be
@@ -121,9 +126,16 @@ The code settles what the sketch left open:
   would keep the database from opening.
 - **Snapshots:** in M3.3 a `Snapshot` is a sequence number, which `sequence()` returns. M3.6 makes
   it pin the memtables and adds reads at it.
-- **Closing:** `close(self)` stops the WAL syncer thread, then syncs the WAL, so every commit
-  appended is durable under every policy. Dropping a `Storage` does the same, and logs an error it
-  can't return. A `CommitTicket` still waiting when it closes is served by that final sync.
+- **Flushing:** `flush` switches to a new memtable and WAL segment if the active memtable holds
+  anything, then waits until the flush thread has written every memtable switched out so far to a
+  level-0 SST file, recorded it in the manifest, and deleted the WAL segments it made obsolete.
+  Only the flush thread flushes, so a failed flush is reported once: `flush` returns the error that
+  stopped the thread to the first caller that waits after it, and `Halted` to every later one.
+- **Closing:** `close(self)` stops the flush thread once it finishes the flush it is running, then
+  the WAL syncer thread, then syncs the WAL, so every commit appended is durable under every
+  policy, and releases `LOCK`. Memtables left unflushed are in the WAL, and the next open flushes
+  them. Dropping a `Storage` does the same, and logs an error it can't return. A `CommitTicket`
+  still waiting when it closes is served by that final sync.
 
 ## Internal keys and sequence numbers
 
@@ -452,8 +464,15 @@ The code settles what the steps above left open:
   starts, and a sync that ends after a later one never moves the synced number back.
 - **The writer view:** `writer_view` is the last sequence number appended, and `snapshot` the
   visible one. Publishing the memtable to readers comes with reads, in M3.6.
-- **One memtable and one segment:** M3.3 never switches either. The switch when the memtable's
-  `data_bytes` reaches `memtable_bytes` comes with flushing, in M3.5.
+- **Switching memtables:** M3.3 never switched the memtable or the segment; M3.5 builds the
+  switch. Once the active memtable holds data and its `data_bytes` reaches `memtable_bytes`, the
+  next `append` switches before it writes, under the commit queue's lock. It waits for any running
+  sync, syncs the old segment, creates the next segment with the next file number, and only then
+  puts in the new segment's sync handle, so a sync always covers every commit appended before it
+  started. It queues the full memtable for the flush thread. Commits wait while the switch syncs;
+  `memtable_bytes` of 0 switches before every commit. A failed sync or create halts writes.
+- **Backpressure:** none yet. Immutable memtables queue for the flush thread without a bound until
+  M4.2 adds `max_immutable_memtables` and the stall.
 
 ## Halting on a failed write or sync
 
@@ -474,8 +493,13 @@ half-written file is in `tmp/`, nothing references it, and the next open removes
 In M3.3, a failed WAL append returns `Io` to the commit that hit it, and a failed sync returns `Io`
 to the ticket that led it. Every ticket waiting then, and every later `append`, returns `Halted`,
 under every policy. A mutex poisoned by a panic on another thread halts writes the same way.
-`snapshot` and `writer_view` keep working, and `close` returns `Halted` without syncing. Reopening
-comes with M3.5.
+`snapshot` and `writer_view` keep working, and `close` returns `Halted` without syncing.
+
+In M3.5, a failed write or sync of an SST file, the manifest, or `CURRENT` stops the flush thread
+and halts writes: the next `append` returns `Halted`, and `flush` returns the failure as "The
+public interface" says. The edit is checked against a copy of the version set before it is
+appended, so the manifest never holds an edit that replay would reject. Reopening recovers every
+synced commit from the WAL; `halt_on_flush_error` checks it.
 
 ## SST files
 
@@ -562,7 +586,9 @@ The code settles what the format above left open:
 
 ## The manifest, `CURRENT`, and `IDENTITY`
 
-M3.5 builds these formats, version 1. A version is the set of live SST files at each level. The
+Built in M3.5 as described here, in the `manifest` and `version` modules, as format version 1 of
+the manifest, `CURRENT`, and `IDENTITY`, except where the notes below say otherwise. A version is
+the set of live SST files at each level. The
 manifest is a log of version edits, framed like the WAL, whose first record is a header with the
 magic `SMAN`, the format version, and the database ID.
 
@@ -586,9 +612,41 @@ magic `SMAN`, the format version, and the database ID.
 - When the manifest passes 64 MiB, the engine writes a new one that starts with a full snapshot of
   the current version, syncs it, and switches `CURRENT` to it.
 
+The code settles what the design above left open:
+
+- **The edit's layout:** the header record is the magic, the version as a `u32` LE, and the 16-byte
+  ID, 24 bytes. An edit is a sequence of fields, each a tag byte and its payload: 1 `log_number`,
+  2 `next_file_number`, and 3 `last_sequence`, each a varint; 4 `formats`, a count and then each
+  format's tag and version; 5 `delete_file`, a level byte and a varint file number; and 6
+  `add_file`, the level, the file number, the size, the smallest and largest sequence numbers, and
+  the two internal keys, each with a varint length. Fields 1–4 appear at most once, formats in tag
+  order, and files by level then number, so an edit has one encoding. The module docs give the
+  grammar.
+- **What replay checks:** an empty edit, an unknown tag or format, a field out of order, a level
+  past 6, a key shorter than its trailer, or a file whose keys fall outside its sequence range is
+  `Corruption` with `CorruptionDetail::Manifest`, at the record's offset. So is an edit that doesn't
+  apply: a deleted file that isn't live, an added file that already is, a file past
+  `last_sequence`, or files that overlap past level 0. Replay also requires every format recorded
+  at the version this build reads, and `log_number`, `next_file_number`, `last_sequence`, and
+  `formats` each set by some edit. A key longer than `Limits::max_key_bytes` is `Limit`.
+- **Sizes:** a manifest larger than 129 MiB, two rotations' worth plus 1 MiB, is refused with
+  `Limit` before it is read, and it is read whole. A snapshot puts the counters, the formats, and
+  as many files as fit in 1 MiB in its first edit, and the rest in more edits of at most 1 MiB, so
+  no record nears the framing's 64 MiB limit.
+- **File numbers:** WAL segments, SST files, and manifests share one counter, `next_file_number`. A
+  new database takes 1 for its first segment and 2 for its manifest. Each open writes a new
+  manifest, so the engine only ever appends to a manifest it created, never after a torn tail.
+- **`CURRENT`:** the checksum is the plain CRC-32C of the first two lines, newlines included,
+  written as eight lowercase hex digits. The file is at most 128 bytes, and a reader reads at most
+  129. The manifest's name is `MANIFEST-` and its number, at least six digits.
+- **`IDENTITY`:** 28 bytes: the magic, the version as a `u32` LE, the ID, and the masked CRC-32C of
+  those 24 bytes. A reader reads at most 64. An open interrupted after writing it and before
+  writing `CURRENT` keeps the ID on the next open.
+
 ## Recovery
 
-M3.5 builds this.
+Built in M3.5, in the `recovery` module, as described here except where the notes below say
+otherwise.
 
 1. Lock `LOCK`; if another process holds it, fail with `Locked`. Read `IDENTITY`, or create it on
    the first open.
@@ -602,6 +660,23 @@ M3.5 builds this.
    corrupted records.
 4. Flush the recovered memtable to level 0, write and sync a version edit, delete the replayed WAL
    segments, and remove `tmp/` and every SST file the manifest doesn't list, logging each name.
+
+The code settles what the steps above left open:
+
+- **The order:** open empties `tmp/` first. It then flushes the recovered memtable, if it holds
+  anything, and writes the new version as the snapshot of a new manifest, with `log_number` past
+  every replayed segment, rather than appending an edit to the old one. It points `CURRENT` at the
+  new manifest, and only then creates the new WAL segment, so a torn tail is always in the last
+  segment that replay reads. Last, it deletes every WAL segment, manifest, and SST file the new
+  version doesn't need, logging each at `info`. A file it can't delete fails the open with `Io`.
+- **A new database:** a directory with no `CURRENT` is a new database, unless it holds a WAL
+  segment or an SST file, which is `Corruption` with `MissingFile` for `CURRENT`. A new database
+  keeps an `IDENTITY` that an interrupted first open wrote, or writes one.
+- **Missing and foreign files:** a missing `IDENTITY`, manifest, or listed SST file is `Corruption`
+  with `MissingFile`. A manifest or WAL segment whose header names another database is
+  `ForeignDatabase`.
+- **The recovered memtable:** it holds every replayed commit, whatever `memtable_bytes` is, and is
+  flushed as one SST file.
 
 ## Reads and iterators
 
@@ -739,6 +814,8 @@ seeds from `fuzz/corpus/<target>/`.
 | 3 | `visibility_after_sync`: a `FaultVfs` holds a sync open, and a reader on another thread must not see the commit until it returns | M3.3 |
 | 3 | `group_commit_shares_syncs`: 16 threads commit while the first sync is held; exactly 2 syncs serve the 16 commits | M3.3 |
 | 4 | `halt_on_sync_error` and `halt_on_flush_error`: `FaultVfs` fails one sync or write; every later write returns `Halted`, reads still work, and reopen recovers | M3.3, M3.5 |
+| 1, 2, 4, 5 | The rest of `crates/storage/tests/recovery.rs`: reopening with every commit after a clean close and, under both directory profiles, every synced commit after a crash; a torn tail dropped, logged, and never read again; memtable switches and a failed switch; the files open deletes and keeps; the database ID kept; foreign, missing, and damaged files; and a first open and a reopen cut short at each write | M3.5 |
+| 4 | `a_second_open_fails_with_locked`, in `write_path.rs`: a second open fails with `Locked`, and an open after close succeeds | M3.5 |
 | 3, 4 | The rest of `crates/storage/tests/write_path.rs`: halting after a failed WAL write and a failed `Interval` sync, the syncer's timing, commit order across policies, dropped tickets, close, and a crash after a sync | M3.3 |
 | 5 | `corruption`: flips each byte of each file type in turn, then opens and reads | M3.7 |
 | 5 | `crates/storage/tests/sst.rs`: every one-byte change and every cut-off copy of a table is `Corruption`; a handle outside the file or over the limit is rejected before its block is read; each layout, checksum, metaindex, properties, and index check rejects a hand-built file; and `sst_model` reads random tables as a `BTreeMap` model does | M3.4 |

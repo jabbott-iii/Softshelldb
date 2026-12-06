@@ -990,7 +990,7 @@ durable), ADR-0016 (checksums and versioned formats), and ADR-0018 (our own test
   - Verify: `cargo test -p softshell-storage --offline --locked` (expect every result `ok`);
     `cargo xtask fuzz-smoke --target sst_file --secs 60` (expect no findings)
 
-- [ ] **M3.5 — storage: the manifest, flush, and recovery**
+- [x] **M3.5 — storage: the manifest, flush, and recovery**
   - Note (from M2.4): read the manifest with `framing::FilePosition::Last`, since it is one file.
     Damage that a cut-short write leaves, in its last 32 KiB block, is then a `TornTail`, the torn
     last record that "Recovery" in [`subsystems/storage-engine.md`](subsystems/storage-engine.md)
@@ -1019,6 +1019,42 @@ durable), ADR-0016 (checksums and versioned formats), and ADR-0018 (our own test
     the sequence range. A writer dropped before `finish`, or one that fails, leaves its file in
     `tmp/`, so open must empty `tmp/` before any writer reuses a number. Open each live table with
     `Table::open(vfs, path, limits)`, with limits at least as large as the writer's.
+  - Note: 2026-12-06: built and verified on Linux x86_64 with rustc 1.100.1, in the `manifest` and
+    `version` modules, the crate-private `tree` and `recovery` modules, and `Storage::flush`. The
+    notes in "The manifest, `CURRENT`, and `IDENTITY`" and "Recovery" in
+    [`subsystems/storage-engine.md`](subsystems/storage-engine.md) record how the code settles what
+    the design left open: the edit's tags and its one encoding, snapshot edits of at most 1 MiB, a
+    129 MiB limit on the manifest read whole, one file-number counter for every file, a new manifest
+    on every open, and the order open writes in. One flush thread, `softshell-flush`, does every
+    flush, so `flush` returns a failure to one caller and `Halted` to the rest. The switch that the
+    user moved here from M3.3 happens at the next `append` once `data_bytes` reaches
+    `memtable_bytes`, under the commit queue's lock; `memtable_bytes` of 0 switches before every
+    commit. A new database takes file number 1 for its first WAL segment and 2 for its manifest.
+  - Note: 2026-12-06: `tests/recovery.rs` (15 tests) reopens after a clean close, and, under both
+    `DirProfile`s, after a `FaultVfs` crash; checks that a torn tail is dropped, logged at `warn`,
+    and never read again; runs `halt_on_flush_error` with the first and second `SyncData` and the
+    first `RenameDurable` failing; and cuts a first open and a reopen short at each kind of write
+    it makes. `a_second_open_fails_with_locked` in `tests/write_path.rs` replaces M3.3's
+    `open_creates_only_a_new_database`, which tested the create-only open this task replaces. A
+    second encoder in Python, written from the module docs and not kept in the repository, wrote
+    the fixtures: 8 manifests, 4 `CURRENT` files, and 3 `IDENTITY` files, each with a JSON file.
+    `fixtures_v1` reads them, checks every decoded edit, and checks that the encoders,
+    `write_current`, and `write_identity` give the same bytes. It frames the JSON file's edits
+    rather than calling `ManifestWriter::create`, whose snapshot records this build's formats, so
+    it holds after another format's version changes. The largest manifest, `crosses-a-block`, is
+    40,218 bytes.
+  - Note: 2026-12-06: `cargo xtask fuzz-smoke --target manifest --secs 60` ran 2,415,920 inputs in
+    60.0 s from `--seed 1796584526023865660`, `--target current_file` ran 2,626,193 in 60.0 s from
+    `--seed 1796584526022743538`, and `--target identity_file` ran 2,620,330 in 60.0 s from
+    `--seed 1796584526022843411`, all three at the same time and with no findings. The seeds are 31
+    manifests (the 8 fixtures, a torn last edit, one over the tight limits, and 21 invalid), 13
+    `CURRENT` files (the 4 fixtures and 9 invalid), and 10 `IDENTITY` files (the 3 fixtures and 7
+    invalid). `.gitattributes` marks `*.manifest`, `*.current`, and `*.identity` as `binary`. The
+    storage crate's tests and doc tests went from 200 to 289, and all pass.
+  - Note: 2026-12-06: left for later: immutable memtables queue without a bound until M4.2, and the
+    recovered memtable is flushed as one file whatever `memtable_bytes` is. A WAL segment and the
+    manifest are each read whole into memory. With custom limits where a document and its key
+    don't fit `max_decompressed_bytes`, a flush fails with `Limit` and halts writes.
   - Depends: M3.3, M3.4
   - Do:
     - Build the manifest, `CURRENT`, `IDENTITY`, `LOCK`, flushing, and recovery on open, as
@@ -1048,6 +1084,12 @@ durable), ADR-0016 (checksums and versioned formats), and ADR-0018 (our own test
     visible one, and `writer_view` the last one appended. The active memtable sits in the commit
     queue mutex in `commit::Shared`, so making a snapshot pin the memtables, and publishing a clone
     of the active one after each append as M3.2's note suggests, is this task's.
+  - Note (from M3.5): 2026-12-06: the version set and the immutable memtables waiting for the flush
+    thread, oldest first, are in the `state` mutex of the crate-private `tree::Tree`, and the
+    active memtable is in the commit queue. Take the queue's lock before `state`. A flush installs
+    its new version and removes its memtable from the queue under one `state` lock, so a reader that
+    takes both under that lock sees every version exactly once. There is no table cache until M4.3:
+    open each SST file with `Table::open`.
   - Depends: M3.5
   - Do:
     - Build `Storage::get` and `Storage::iter` over a merging iterator, forward and reverse, as
@@ -1065,6 +1107,10 @@ durable), ADR-0016 (checksums and versioned formats), and ADR-0018 (our own test
     `op_count` gives how many operations a workload makes. Turn the `fault-injection` feature on
     in `softshell-storage`'s `[dev-dependencies]`, then check that `cargo xtask ci` runs the
     `fault_over_mem_vfs` conformance cases, which it doesn't while no crate turns the feature on.
+  - Note (from M3.5): 2026-12-06: a `Storage` whose `FaultVfs` crashed keeps its flush thread
+    until it is dropped, and that thread can create files after the simulated crash, because new
+    handles work. `tests/recovery.rs` crashes only while no flush is queued. `crash_points` must do
+    the same, or drop the `Storage` before it reads the directory again.
   - Depends: M3.6
   - Do:
     - Add `crash_points` (in `crates/storage/tests/crash_points.rs`), `corruption`, and
@@ -1127,6 +1173,10 @@ cache), and ADR-0016 (checksums and versioned formats).
     (expect every result `ok`)
 
 - [ ] **M4.2 — storage: write backpressure**
+  - Note (from M3.5): 2026-12-06: immutable memtables queue for the flush thread in the
+    crate-private `tree::Tree` with no bound, and `Tree::wait_flushed` waits on the `flushed`
+    `Condvar`. A switch holds the commit queue's lock while it syncs the old WAL segment, so
+    commits already wait through every switch.
   - Depends: M4.1
   - Do:
     - Build the slowdown and stall rules, as "Backpressure" in

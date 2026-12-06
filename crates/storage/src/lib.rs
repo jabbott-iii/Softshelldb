@@ -21,9 +21,11 @@
 //! replay after a crash, and the memtable, which holds the newest writes in memory in key order.
 //! Over them, it has the write path: commits numbered in order, synced with group commit under a
 //! choice of sync policies, and visible to snapshots only once durable. It also writes and reads
-//! sorted string tables (SSTs), the immutable files that full memtables will be flushed to, each
-//! with a bloom filter that lets a lookup skip a file without the key. Flushing to them, reopening
-//! a database, and reads through [`db::Storage`] come with later roadmap tasks.
+//! sorted string tables (SSTs), the immutable files that full memtables are flushed to, each with
+//! a bloom filter that lets a lookup skip a file without the key. A background thread flushes each
+//! full memtable to one, and the manifest records which files are live. Reopening a database
+//! recovers every durable commit from those files and the WAL. Reads through [`db::Storage`] come
+//! with a later roadmap task.
 //!
 //! It depends on `softshell-core`, `softshell-platform`, whose `Vfs` trait is its only way to
 //! files, and `softshell-codec`, whose record framing the WAL uses. It contains no `unsafe` code.
@@ -52,6 +54,12 @@
 //!   [`db::Storage::append`] numbers a commit and writes it to the WAL and the memtable, and its
 //!   [`commit::CommitTicket`] waits until the commit is durable, as its [`commit::SyncPolicy`]
 //!   says. [`db::Snapshot`] is the state a reader sees: every commit up to a sequence number.
+//! - Flushing and recovery: [`db::Storage::open`] reopens a database, or creates one, and
+//!   [`db::Storage::flush`] writes every commit so far to SST files. The [`manifest`] module
+//!   holds the files that say which SST files are live: [`manifest::VersionEdit`], one change to
+//!   the files of each level, which [`manifest::ManifestWriter`] appends to the manifest and
+//!   [`manifest::replay`] reads back into a [`version::VersionSet`]; `CURRENT`, which names the
+//!   live manifest; and `IDENTITY`, which holds the database's ID.
 //! - SST files: [`sst::TableWriter`] writes versions in internal-key order to a new file, and
 //!   [`sst::Table`] opens one, checking its layout before it reads a block, then finds a key's
 //!   newest version at a sequence number with [`sst::Table::get`] or walks a range with
@@ -131,9 +139,14 @@
 //!   [`commit::SyncPolicy::Never`] commit behind an unsynced [`commit::SyncPolicy::Always`] one
 //!   waits for that sync. After a failed WAL write or sync, every later commit returns
 //!   [`error::StorageError::Halted`], and the engine never retries the sync (ADR-0011).
-//! - [`db::Storage::open`] creates a new database only, until roadmap task M3.5 adds reopening
-//!   one and recovery. Close it with [`db::Storage::close`], which syncs every commit; dropping
-//!   it does the same but can only log an error.
+//! - One [`db::Storage`] at a time may hold a directory: a second open fails with
+//!   [`error::StorageError::Locked`]. Close it with [`db::Storage::close`], which syncs every
+//!   commit; dropping it does the same but can only log an error. Open a database with limits at
+//!   least as large as those it was written with, or replay fails with
+//!   [`error::StorageError::Limit`].
+//! - A failed flush halts writes like a failed WAL sync. [`db::Storage::flush`] returns the
+//!   failure to the first caller that waits after it, and [`error::StorageError::Halted`] after
+//!   that. Reopen the database to recover.
 //! - [`sst::TableWriter`] takes versions in strictly increasing internal-key order only, and
 //!   refuses a table with no entries. It writes to `tmp/` and renames the file into place only
 //!   when [`sst::TableWriter::finish`] succeeds, so a dropped or failed writer leaves its file in
@@ -143,8 +156,8 @@
 //!   those it was written with: a key, value, or block over the reader's limits is
 //!   [`error::StorageError::Limit`], not corruption.
 //! - [`batch::WriteBatch`]'s, [`wal::SegmentWriter`]'s, the memtable types', the write path's
-//!   types', and the SST types' `Debug`, and every error's `Display`, show no byte of a key or a
-//!   value, so they are safe to log.
+//!   types', the SST types', and the manifest and version types' `Debug`, and every error's
+//!   `Display`, show no byte of a key or a value, so they are safe to log.
 
 pub mod batch;
 pub mod bloom;
@@ -152,6 +165,10 @@ pub mod commit;
 pub mod db;
 pub mod error;
 pub mod key;
+pub mod manifest;
 pub mod memtable;
+mod recovery;
 pub mod sst;
+mod tree;
+pub mod version;
 pub mod wal;

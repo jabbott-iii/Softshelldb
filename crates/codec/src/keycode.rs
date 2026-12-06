@@ -106,6 +106,11 @@ use softshell_core::limits::Limits;
 
 use crate::value::Value;
 
+/// The keycode format version this build writes and reads. Keys carry no
+/// version of their own, so a database records it in its manifest's
+/// `formats` field instead.
+pub const VERSION: u32 = 1;
+
 /// The tags of format version 1, as an ascending element holds them.
 const NULL: u8 = 0x10;
 const FALSE: u8 = 0x20;

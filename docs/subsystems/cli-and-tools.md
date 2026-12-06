@@ -239,7 +239,18 @@ target for at least an hour. The `softshell-fuzz` crate in `fuzz/` is a binary w
   of the entries finds, or nothing when the filter rules the key out: a damaged filter can drop a
   key without the reader noticing. Two ranges, read from each end, must give the entries within
   their bounds. And the entries, written again by the writer, must read back the same, which tries
-  the writer on every file that reads.
+  the writer on every file that reads. `manifest` replays the bytes as a whole manifest of the
+  database its header names, or of a fixed database when the first record isn't a header. Tight
+  limits may only turn the replay into a `Limit` error. In a manifest that replays, the header
+  and each edit replay applied, decoded and encoded again, must frame to the file's bytes up to
+  where the replay stopped, because each edit has one encoding. And the version set it builds,
+  written as the snapshot that starts a new manifest, must replay to the same set, as it must when
+  the database reopens or the manifest rotates. `current_file` decodes the bytes as `CURRENT`, and
+  `identity_file` as `IDENTITY`. Whatever decodes must encode to the same bytes, and the manifest
+  number that `CURRENT` names must read back from its file name. Read from a folder, which reads at
+  most 129 bytes of `CURRENT` and 64 of `IDENTITY`, each file must give what decoding all of it
+  gives: the same answer for `CURRENT`, and for `IDENTITY` the same ID or the same kind of
+  corruption, since a longer file's error counts only the bytes read.
 - `--secs` sets the time each target spends on mutated inputs after its seeds: 60 by default, and
   0 for the seeds alone. Without `--target`, every target runs in turn. The fuzzer exits with code
   0 when nothing was found, 1 for a finding or a run that couldn't go on, and 2 for a command line

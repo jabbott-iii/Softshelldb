@@ -31,6 +31,14 @@
 //! that one sync covers every commit appended before it started. The other
 //! waiters sleep until it is done. A failed write or sync is never retried:
 //! it halts writes until the database is reopened.
+//!
+//! Switching: once the active memtable's data reaches `memtable_bytes`, the
+//! next append first switches to a new memtable and a new WAL segment. It
+//! waits for any running sync, syncs the old segment, creates the new one,
+//! and only then puts in the new segment's sync handle, so every sync covers
+//! the commits appended before it. It queues the full memtable for the flush
+//! thread, which writes it to a level-0 SST file (the crate-private `tree`
+//! module).
 
 #![deny(clippy::indexing_slicing, clippy::arithmetic_side_effects)]
 
@@ -52,7 +60,8 @@ use crate::batch::WriteBatch;
 use crate::error::{InvalidInput, Measure, StorageError};
 use crate::key::Sequence;
 use crate::memtable::MemTable;
-use crate::wal::SegmentWriter;
+use crate::tree::Tree;
+use crate::wal::{SegmentHeader, SegmentWriter};
 
 /// When a commit is durable: the point it must reach before it becomes
 /// visible and its [`CommitTicket::wait`] returns.
@@ -134,15 +143,21 @@ impl fmt::Debug for CommitTicket {
     }
 }
 
-/// The commit state that a storage engine, its tickets, and its WAL syncer
-/// share.
+/// The commit state that a storage engine, its tickets, its WAL syncer, and
+/// its flush thread share.
 ///
-/// Lock order: `queue`, then `progress`. No lock is held across a file
-/// operation except `queue`, across the WAL append.
+/// Lock order: `queue`, then `progress` or the tree's locks. No lock is held
+/// across a file operation except `queue`, across the WAL append and a
+/// switch, and the tree's flush lock, across a flush.
 pub(crate) struct Shared {
     /// The limits every key and value must fit, so that replay reads back
     /// every batch the engine writes.
     limits: Limits,
+    /// The active memtable's size, in [`MemTable::data_bytes`], at which
+    /// the next append switches to a new one.
+    memtable_bytes: usize,
+    /// The version set, the flush queue, and the manifest.
+    tree: Tree,
     /// The commit queue: the active WAL segment and memtable.
     queue: Mutex<Queue>,
     /// Where each commit stands between its append and its visibility.
@@ -154,12 +169,17 @@ pub(crate) struct Shared {
     /// The WAL syncer thread, once a [`SyncPolicy::Interval`] commit has
     /// started it. Taken by no other lock.
     syncer: Mutex<Option<JoinHandle<()>>>,
+    /// The flush thread, from open until close. Taken by no other lock.
+    flusher: Mutex<Option<JoinHandle<()>>>,
 }
 
 /// What appending changes.
 struct Queue {
     wal: SegmentWriter,
     memtable: MemTable,
+    /// The last sequence number appended, or recovered at open: the next
+    /// commit's first is one more.
+    last: Sequence,
 }
 
 /// Where the appended commits stand.
@@ -199,23 +219,30 @@ struct Pending {
 
 impl Shared {
     /// The commit state for a new WAL segment `wal`, which `sync_file`, a
-    /// second handle on the same file, syncs, and an empty memtable.
+    /// second handle on the same file, syncs, and an empty memtable, after
+    /// recovery left every commit up to `last` durable and visible.
     pub(crate) fn new(
+        tree: Tree,
         wal: SegmentWriter,
         sync_file: Box<dyn WritableFile>,
+        last: Sequence,
         limits: Limits,
+        memtable_bytes: usize,
     ) -> Self {
         Self {
             limits,
+            memtable_bytes,
+            tree,
             queue: Mutex::new(Queue {
                 wal,
                 memtable: MemTable::new(),
+                last,
             }),
             progress: Mutex::new(Progress {
                 sync_file: Some(sync_file),
-                appended: Sequence::ZERO,
-                synced: Sequence::ZERO,
-                visible: Sequence::ZERO,
+                appended: last,
+                synced: last,
+                visible: last,
                 pending: VecDeque::new(),
                 interval_last: Sequence::ZERO,
                 deadline: None,
@@ -225,6 +252,7 @@ impl Shared {
             changed: Condvar::new(),
             syncer_wake: Condvar::new(),
             syncer: Mutex::new(None),
+            flusher: Mutex::new(None),
         }
     }
 
@@ -243,7 +271,10 @@ impl Shared {
         if lock(&self.progress)?.halted {
             return Err(StorageError::Halted);
         }
-        let held = queue.memtable.last_sequence();
+        if !queue.memtable.is_empty() && queue.memtable.data_bytes() >= self.memtable_bytes {
+            self.switch(&mut queue)?;
+        }
+        let held = queue.last;
         let numbers = held
             .checked_add(1)
             .and_then(|first| Some((first, batch.last_sequence(first)?)));
@@ -271,6 +302,7 @@ impl Shared {
             self.halt();
             return Err(error);
         }
+        queue.last = last;
         // Registered under the queue's lock, so commits are pending in
         // commit order.
         let wake_syncer = lock(&self.progress)?.register(last, policy, Instant::now());
@@ -316,6 +348,159 @@ impl Shared {
                 None => wait(&self.changed, progress)?,
             };
         }
+    }
+
+    /// Switches to a new memtable and WAL segment, if the active memtable
+    /// holds anything, then waits until the flush thread has flushed every
+    /// memtable switched out so far. See
+    /// [`Storage::flush`](crate::db::Storage::flush).
+    pub(crate) fn flush(&self) -> Result<(), StorageError> {
+        let mut queue = lock(&self.queue)?;
+        if lock(&self.progress)?.halted {
+            return Err(StorageError::Halted);
+        }
+        if !queue.memtable.is_empty() {
+            self.switch(&mut queue)?;
+        }
+        drop(queue);
+        self.tree.wait_flushed()
+    }
+
+    /// Switches the commit queue to a new memtable and WAL segment, and
+    /// queues the old memtable for the flush thread.
+    ///
+    /// It holds the queue's lock throughout, so no commit is appended to
+    /// the old segment after its last sync. Any failure halts writes.
+    ///
+    /// # Errors
+    ///
+    /// [`StorageError::Io`] when syncing the old segment, or creating the
+    /// new one, fails, and [`StorageError::Halted`] when writes are halted.
+    fn switch(&self, queue: &mut Queue) -> Result<(), StorageError> {
+        let old = self.take_synced_handle()?;
+        let started = self.start_segment();
+        let mut progress = lock_even_if_poisoned(&self.progress);
+        let (wal, sync_file) = match started {
+            Ok(started) => started,
+            Err(error) => {
+                progress.sync_file = Some(old);
+                drop(progress);
+                self.halt();
+                return Err(error);
+            }
+        };
+        progress.sync_file = Some(sync_file);
+        drop(progress);
+        self.changed.notify_all();
+        drop(old);
+        let segment = wal.number();
+        queue.wal = wal;
+        let full = std::mem::take(&mut queue.memtable);
+        self.tree.queue(full, segment).inspect_err(|_| self.halt())
+    }
+
+    /// Takes the sync handle of the active segment once every commit
+    /// appended to it is synced: it waits for a running sync, and leads
+    /// one if commits are left unsynced.
+    fn take_synced_handle(&self) -> Result<Box<dyn WritableFile>, StorageError> {
+        let mut progress = lock(&self.progress)?;
+        loop {
+            if progress.halted {
+                return Err(StorageError::Halted);
+            }
+            progress = match progress.sync_file.take() {
+                None => wait(&self.changed, progress)?,
+                Some(file) if progress.synced < progress.appended => {
+                    self.lead_sync(progress, file)?
+                }
+                Some(file) => return Ok(file),
+            };
+        }
+    }
+
+    /// Creates the next WAL segment and a second handle on it to sync it.
+    fn start_segment(&self) -> Result<(SegmentWriter, Box<dyn WritableFile>), StorageError> {
+        let header = SegmentHeader {
+            database: self.tree.database(),
+            number: self.tree.take_file_number()?,
+        };
+        let wal = SegmentWriter::create(self.tree.vfs(), self.tree.dir(), header)?;
+        let sync_file = self
+            .tree
+            .vfs()
+            .open_append(wal.path())
+            .map_err(StorageError::Io)?;
+        Ok((wal, sync_file))
+    }
+
+    /// Starts the flush thread.
+    ///
+    /// # Errors
+    ///
+    /// [`StorageError::Thread`] when the OS can't start it.
+    pub(crate) fn start_flusher(self: &Arc<Self>) -> Result<(), StorageError> {
+        self.tree.flusher_started()?;
+        let shared = Arc::clone(self);
+        let spawned = thread::Builder::new()
+            .name("softshell-flush".to_owned())
+            .spawn(move || shared.run_flusher());
+        match spawned {
+            Ok(handle) => {
+                *lock_even_if_poisoned(&self.flusher) = Some(handle);
+                Ok(())
+            }
+            Err(error) => {
+                self.tree.flusher_gone(None);
+                Err(StorageError::Thread(error))
+            }
+        }
+    }
+
+    /// Stops the flush thread once it finishes the flush it is running,
+    /// if any, and waits for it to return.
+    pub(crate) fn stop_flusher(&self) {
+        self.tree.stop();
+        let handle = lock_even_if_poisoned(&self.flusher).take();
+        if let Some(handle) = handle
+            && handle.join().is_err()
+        {
+            log::error!("the flush thread panicked");
+        }
+    }
+
+    /// The flush thread's body: it flushes each memtable queued, oldest
+    /// first, until it must stop, or a flush fails, which halts writes.
+    fn run_flusher(&self) {
+        /// Tells the tree the thread is gone, however it returns.
+        struct Gone<'a>(&'a Tree, Option<StorageError>);
+        impl Drop for Gone<'_> {
+            fn drop(&mut self) {
+                self.0.flusher_gone(self.1.take());
+            }
+        }
+        let mut gone = Gone(&self.tree, None);
+        if let Err(error) = self.flusher_loop() {
+            if !matches!(error, StorageError::Halted) {
+                log::error!(
+                    "a flush failed, and writes are halted: {}",
+                    Chain::new(&error)
+                );
+            }
+            gone.1 = Some(error);
+        }
+    }
+
+    fn flusher_loop(&self) -> Result<(), StorageError> {
+        while self.tree.wait_for_work()? {
+            if lock(&self.progress)?.halted {
+                return Err(StorageError::Halted);
+            }
+            if let Err(error) = self.tree.flush_front() {
+                self.halt();
+                return Err(error);
+            }
+        }
+        Ok(())
     }
 
     /// Starts the WAL syncer thread, unless it has started.
@@ -523,20 +708,20 @@ fn check_len(what: Measure, len: usize, max: usize) -> Result<(), StorageError> 
 
 /// Locks `mutex`. A panic while it was held may have left the commit state
 /// half changed, so a poisoned lock halts writes.
-fn lock<T>(mutex: &Mutex<T>) -> Result<MutexGuard<'_, T>, StorageError> {
+pub(crate) fn lock<T>(mutex: &Mutex<T>) -> Result<MutexGuard<'_, T>, StorageError> {
     mutex.lock().map_err(|_| StorageError::Halted)
 }
 
 /// Locks `mutex` to read or set one field whose every value is consistent
 /// on its own, even after a panic elsewhere.
-fn lock_even_if_poisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(crate) fn lock_even_if_poisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// Waits on `condvar` with `guard`'s lock released.
-fn wait<'a, T>(
+pub(crate) fn wait<'a, T>(
     condvar: &Condvar,
     guard: MutexGuard<'a, T>,
 ) -> Result<MutexGuard<'a, T>, StorageError> {

@@ -480,21 +480,27 @@ fn invalid_commits_are_refused_and_change_nothing() {
 }
 
 #[test]
-fn open_creates_only_a_new_database() {
+fn a_second_open_fails_with_locked() {
     let vfs = Arc::new(MemVfs::new());
     let storage = Storage::open(vfs.clone(), Path::new(DIR), StorageOptions::default()).unwrap();
-    // Until recovery comes, a second open finds segment 1 there and fails.
+    // The first open holds `LOCK` until it closes.
     match Storage::open(vfs.clone(), Path::new(DIR), StorageOptions::default()) {
-        Err(StorageError::Io(error)) => assert_eq!(
-            (error.op(), error.kind()),
+        Err(StorageError::Locked(error)) => assert_eq!(
+            (error.op(), error.kind(), error.path()),
             (
-                OpKind::CreateNew,
-                VfsErrorKind::Io(io::ErrorKind::AlreadyExists)
+                OpKind::LockExclusive,
+                VfsErrorKind::Locked,
+                Path::new("db/LOCK")
             )
         ),
-        other => panic!("expected `AlreadyExists`, got {other:?}"),
+        other => panic!("expected `Locked`, got {other:?}"),
     }
     storage.close().unwrap();
+    // Once it is closed, the database opens again.
+    Storage::open(vfs, Path::new(DIR), StorageOptions::default())
+        .unwrap()
+        .close()
+        .unwrap();
 }
 
 #[test]

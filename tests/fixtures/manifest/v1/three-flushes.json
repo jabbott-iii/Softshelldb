@@ -1,0 +1,57 @@
+{
+  "database": {"$id": "01JXFAAKGHF8YSRATFC20X5RX4"},
+  "number": 2,
+  "edits": [
+    {
+      "log_number": 1,
+      "next_file_number": 3,
+      "last_sequence": 0,
+      "formats": [[1, 1], [2, 1], [3, 1], [4, 1], [5, 1], [6, 1]]
+    },
+    {
+      "log_number": 3,
+      "next_file_number": 5,
+      "last_sequence": 4,
+      "add_files": [
+        {
+          "level": 0, "number": 4, "size": 180,
+          "smallest_sequence": 1, "largest_sequence": 4,
+          "smallest": ["put", {"$bytes": "YQ=="}, 3],
+          "largest": ["put", {"$bytes": "Yw=="}, 1]
+        }
+      ]
+    },
+    {
+      "log_number": 5,
+      "next_file_number": 7,
+      "last_sequence": 9,
+      "add_files": [
+        {
+          "level": 0, "number": 6, "size": 175,
+          "smallest_sequence": 5, "largest_sequence": 9,
+          "smallest": ["delete", {"$bytes": "Yg=="}, 9],
+          "largest": ["put", {"$bytes": "ZA=="}, 5]
+        }
+      ]
+    },
+    {
+      "log_number": 7,
+      "next_file_number": 9,
+      "last_sequence": 12,
+      "add_files": [
+        {
+          "level": 0, "number": 8, "size": 160,
+          "smallest_sequence": 10, "largest_sequence": 12,
+          "smallest": ["put", {"$bytes": "YQ=="}, 12],
+          "largest": ["put", {"$bytes": "YQ=="}, 10]
+        }
+      ]
+    }
+  ],
+  "version": {
+    "log_number": 7,
+    "next_file_number": 9,
+    "last_sequence": 12,
+    "files": [[0, 4], [0, 6], [0, 8]]
+  }
+}

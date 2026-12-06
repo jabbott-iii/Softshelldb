@@ -91,9 +91,9 @@
     {
       "name": "Sorted tables and recovery",
       "area": "Storage",
-      "summary": "Immutable sorted files hold versions of keys in key order, in checksummed blocks compressed where that saves space, with a bloom filter that lets a lookup skip a file that can't hold its key. Full memtables will be written to these files, installed through a manifest, and recovered on open after a crash. Range scans will merge every source in key order.",
+      "summary": "Immutable sorted files hold versions of keys in key order, in checksummed blocks compressed where that saves space, with a bloom filter that lets a lookup skip a file that can't hold its key. A background thread writes each full memtable to one, a manifest records which files are live, and opening a database again recovers every durable commit after a clean close or a crash. Range scans will merge every source in key order.",
       "tasks": ["M3.4", "M3.5", "M3.6"],
-      "ticked": ["M3.4"]
+      "ticked": ["M3.4", "M3.5"]
     },
     {
       "name": "Compaction and caches",

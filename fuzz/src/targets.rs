@@ -43,10 +43,16 @@ use softshell_platform::vfs::Vfs;
 use softshell_storage::batch::{BatchError, MAX_BATCH_BYTES, Op, WriteBatch};
 use softshell_storage::error::{CorruptionDetail, StorageError};
 use softshell_storage::key::{InternalKey, Sequence, ValueKind};
+use softshell_storage::manifest::{
+    CURRENT_FILE, CurrentError, IDENTITY_FILE, ManifestHeader, ManifestReplay, ManifestWriter,
+    VersionEdit, decode_current, decode_identity, encode_current, encode_identity, manifest_name,
+    parse_manifest_name, read_current, read_identity, read_manifest, replay,
+};
 use softshell_storage::sst::{
     Block, BlockBuilder, BlockCursor, BlockHandle, BlockKind, Footer, SstError, Table, TableEntry,
     TableOptions, TableWriter,
 };
+use softshell_storage::version::VersionSet;
 use softshell_storage::wal::{Replayer, SegmentHeader, TornTail};
 
 /// One decoder to fuzz.
@@ -63,7 +69,7 @@ pub(crate) struct Target {
 }
 
 /// Every target, in the order a run without `--target` runs them.
-pub(crate) static TARGETS: [Target; 11] = [
+pub(crate) static TARGETS: [Target; 14] = [
     Target {
         name: "json",
         about: "JSON text, `softshell_codec::json::parse`",
@@ -118,6 +124,21 @@ pub(crate) static TARGETS: [Target; 11] = [
         name: "sst_file",
         about: "SST files, `softshell_storage::sst::Table::open`, `get`, and `range`",
         run: sst_file_target,
+    },
+    Target {
+        name: "manifest",
+        about: "manifests, `softshell_storage::manifest::replay`",
+        run: manifest_target,
+    },
+    Target {
+        name: "current_file",
+        about: "`CURRENT` files, `softshell_storage::manifest::decode_current`",
+        run: current_file_target,
+    },
+    Target {
+        name: "identity_file",
+        about: "`IDENTITY` files, `softshell_storage::manifest::decode_identity`",
+        run: identity_file_target,
     },
 ];
 
@@ -1362,13 +1383,260 @@ fn check_table_rewrites(entries: &[TableEntry]) -> Result<(), String> {
     Ok(())
 }
 
+/// The path a `manifest` input is read from, for its errors.
+const MANIFEST_PATH: &str = "MANIFEST-000002";
+
+/// The database a `manifest` input is read as: the one its first record
+/// names, when that is a header, so a valid manifest gets past that check
+/// to its edits.
+fn manifest_database(input: &[u8]) -> Id {
+    framing::Reader::new(input, FilePosition::Last)
+        .next()
+        .and_then(Result::ok)
+        .and_then(|record| ManifestHeader::decode(&record).ok())
+        .map_or(FUZZ_DATABASE, |header| header.database)
+}
+
+/// Replays `input` as a manifest of `database` under `limits`.
+fn replay_manifest(
+    input: &[u8],
+    database: Id,
+    limits: &Limits,
+) -> Result<ManifestReplay, StorageError> {
+    replay(Path::new(MANIFEST_PATH), input, database, limits)
+}
+
+/// Manifests: the input is a whole manifest, replayed as the database its
+/// header names. Tight limits may only turn the replay into a limit error,
+/// as [`check_manifest_limits`] says. A manifest that replays must frame
+/// again as [`check_manifest_reframes`] says, and the version set it
+/// builds must survive a new manifest, as [`check_manifest_snapshot`]
+/// says.
+fn manifest_target(input: &[u8]) -> Result<(), String> {
+    let database = manifest_database(input);
+    let default = replay_manifest(input, database, &Limits::default());
+    check_manifest_limits(&default, &replay_manifest(input, database, &tight_limits()))?;
+    match default {
+        Ok(replayed) => {
+            check_manifest_reframes(&replayed, database, input)?;
+            check_manifest_snapshot(&replayed.versions, database)
+        }
+        Err(_) => Ok(()),
+    }
+}
+
+/// Checks that tight limits only ever turn a replay into a limit error:
+/// otherwise the manifest must replay as under the defaults, as `default`,
+/// to the same version set or the same error.
+fn check_manifest_limits(
+    default: &Result<ManifestReplay, StorageError>,
+    tight: &Result<ManifestReplay, StorageError>,
+) -> Result<(), String> {
+    match (tight, default) {
+        (Err(StorageError::Limit { .. }), _) => Ok(()),
+        (Ok(tight), Ok(read)) if tight == read => Ok(()),
+        (Ok(_), Ok(_)) => Err("tight limits change the replay".to_owned()),
+        (Ok(_), Err(err)) => Err(format!(
+            "tight limits replay a manifest the defaults reject: {err}"
+        )),
+        (Err(err), Ok(_)) => Err(format!(
+            "tight limits reject a manifest the defaults replay, with an error that is not a limit: {err}"
+        )),
+        (Err(err), Err(default)) if err.to_string() != default.to_string() => Err(format!(
+            "tight limits reject a manifest with another error that is not a limit: {err}, not {default}"
+        )),
+        (Err(_), Err(_)) => Ok(()),
+    }
+}
+
+/// Checks that the header of `database` and the edits `replayed` applied,
+/// each decoded and encoded again, frame to the bytes of `input` up to
+/// where the replay stopped: its end, or a torn last edit. Each edit has
+/// one encoding, so they must.
+fn check_manifest_reframes(
+    replayed: &ManifestReplay,
+    database: Id,
+    input: &[u8],
+) -> Result<(), String> {
+    let count = usize::try_from(replayed.edits).unwrap_or(usize::MAX);
+    let edits = framing::Reader::new(input, FilePosition::Last)
+        .skip(1)
+        .take(count)
+        .map(|record| {
+            let record = record.ok()?;
+            VersionEdit::decode(&record, &Limits::default()).ok()
+        })
+        .collect::<Option<Vec<_>>>()
+        .filter(|edits| edits.len() == count)
+        .ok_or_else(|| "the edits replay applied don't read and decode again".to_owned())?;
+    let mut records = vec![ManifestHeader { database }.encode().to_vec()];
+    records.extend(edits.iter().map(VersionEdit::encode));
+    let records: Vec<&[u8]> = records.iter().map(Vec::as_slice).collect();
+    let framed = frame_records(&records)
+        .map_err(|err| format!("the records replayed don't frame: {err}"))?;
+    let end = replayed.torn.map_or(input.len(), |torn| {
+        usize::try_from(torn.offset).unwrap_or(usize::MAX)
+    });
+    if input.get(..end) == Some(framed.as_slice()) {
+        Ok(())
+    } else {
+        Err("the header and edits replayed frame to other bytes than the manifest holds".to_owned())
+    }
+}
+
+/// Checks that `versions`, written as the snapshot that starts a new
+/// manifest of `database`, replays to the same version set, as it must
+/// when the database reopens or the manifest rotates.
+fn check_manifest_snapshot(versions: &VersionSet, database: Id) -> Result<(), String> {
+    let vfs = MemVfs::new();
+    let dir = Path::new("snapshot");
+    vfs.create_dir_all(dir)
+        .map_err(|err| format!("the snapshot's folder can't be made: {err}"))?;
+    let writer = ManifestWriter::create(&vfs, dir, 2, database, versions)
+        .map_err(|err| format!("the version set doesn't write as a new manifest: {err}"))?;
+    match read_manifest(&vfs, writer.path(), database, &Limits::default()) {
+        Ok(replayed) if replayed.versions == *versions && replayed.torn.is_none() => Ok(()),
+        Ok(_) => Err("the version set, written as a new manifest, replays to another".to_owned()),
+        Err(err) => Err(format!(
+            "the version set, written as a new manifest, doesn't replay: {err}"
+        )),
+    }
+}
+
+/// The folder a `current_file` or `identity_file` input is read from.
+const SMALL_FILE_DIR: &str = "db";
+
+/// A `MemVfs` whose file `name`, in [`SMALL_FILE_DIR`], holds `input`.
+fn small_file(name: &str, input: &[u8]) -> Result<MemVfs, StorageError> {
+    let vfs = MemVfs::new();
+    let dir = Path::new(SMALL_FILE_DIR);
+    vfs.create_dir_all(dir).map_err(StorageError::Io)?;
+    let mut file = vfs.create_new(&dir.join(name)).map_err(StorageError::Io)?;
+    file.append(input).map_err(StorageError::Io)?;
+    Ok(vfs)
+}
+
+/// Reads `input` as `CURRENT` in a folder, as the engine does.
+fn read_current_file(input: &[u8]) -> Result<u64, StorageError> {
+    let vfs = small_file(CURRENT_FILE, input)?;
+    read_current(&vfs, Path::new(SMALL_FILE_DIR))
+}
+
+/// `CURRENT` files: the input is the file. One that decodes must encode
+/// back to the input, since it has one encoding, and name a manifest whose
+/// name reads back as the same number. Read from a folder, which reads at
+/// most 129 bytes of it, it must give what decoding all of it gives, as
+/// [`check_current_reads`] says.
+fn current_file_target(input: &[u8]) -> Result<(), String> {
+    let decoded = decode_current(input);
+    if let Ok(number) = decoded {
+        if encode_current(number) != input {
+            return Err("a decoded `CURRENT` encodes to other bytes".to_owned());
+        }
+        if parse_manifest_name(&manifest_name(number)) != Some(number) {
+            return Err(format!(
+                "the name of manifest {number} doesn't read back as {number}"
+            ));
+        }
+    }
+    check_current_reads(decoded, &read_current_file(input))
+}
+
+/// Checks that `read`, the manifest number `read_current` gives for a
+/// `CURRENT` file, or its error, is what `decode_current` gives for the
+/// whole file, `decoded`.
+fn check_current_reads(
+    decoded: Result<u64, CurrentError>,
+    read: &Result<u64, StorageError>,
+) -> Result<(), String> {
+    let agree = match (read, decoded) {
+        (Ok(read), Ok(decoded)) => *read == decoded,
+        (
+            Err(StorageError::Corruption {
+                offset: 0,
+                detail: CorruptionDetail::Current(read),
+                ..
+            }),
+            Err(decoded),
+        ) => *read == decoded,
+        _ => false,
+    };
+    if agree {
+        Ok(())
+    } else {
+        let decoded = decoded.map_or_else(|err| format!("\"{err}\""), |n| format!("manifest {n}"));
+        let read = read
+            .as_ref()
+            .map_or_else(|err| format!("\"{err}\""), |n| format!("manifest {n}"));
+        Err(format!(
+            "`CURRENT` read from a folder gives {read}, but decoded whole gives {decoded}"
+        ))
+    }
+}
+
+/// Reads `input` as `IDENTITY` in a folder, as the engine does.
+fn read_identity_file(input: &[u8]) -> Result<Id, StorageError> {
+    let vfs = small_file(IDENTITY_FILE, input)?;
+    read_identity(&vfs, Path::new(SMALL_FILE_DIR))
+}
+
+/// `IDENTITY` files: the input is the file. One that decodes must encode
+/// back to the input, since it has one encoding. Read from a folder, which
+/// reads at most 64 bytes of it, it must give what decoding all of it
+/// gives, as [`check_identity_reads`] says.
+fn identity_file_target(input: &[u8]) -> Result<(), String> {
+    let decoded = decode_identity(input);
+    if let Ok(database) = decoded
+        && encode_identity(database) != input
+    {
+        return Err("a decoded `IDENTITY` encodes to other bytes".to_owned());
+    }
+    check_identity_reads(&decoded, &read_identity_file(input))
+}
+
+/// Checks that `read`, the ID `read_identity` gives for an `IDENTITY`
+/// file, is what `decode_identity` gives for the whole file, `decoded`, or
+/// that both reject it with the same kind of corruption. Only the kind:
+/// the read stops at 64 bytes, so a longer file's error may count fewer
+/// bytes after the ID.
+fn check_identity_reads(
+    decoded: &Result<Id, CorruptionDetail>,
+    read: &Result<Id, StorageError>,
+) -> Result<(), String> {
+    let agree = match (read, decoded) {
+        (Ok(read), Ok(decoded)) => read == decoded,
+        (
+            Err(StorageError::Corruption {
+                offset: 0, detail, ..
+            }),
+            Err(decoded),
+        ) => std::mem::discriminant(detail) == std::mem::discriminant(decoded),
+        _ => false,
+    };
+    if agree {
+        Ok(())
+    } else {
+        let decoded = decoded
+            .as_ref()
+            .map_or_else(|err| format!("\"{err}\""), |id| format!("ID {id}"));
+        let read = read
+            .as_ref()
+            .map_or_else(|err| format!("\"{err}\""), |id| format!("ID {id}"));
+        Err(format!(
+            "`IDENTITY` read from a folder gives {read}, but decoded whole gives {decoded}"
+        ))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::Path;
 
+    use softshell_codec::framing::Damage;
     use softshell_codec::value::Object;
     use softshell_core::error::CoreError;
     use softshell_storage::error::{Format, InvalidInput, Measure};
+    use softshell_storage::manifest::{Field as ManifestField, ManifestError, RecordedFormat};
     use softshell_storage::sst::Part;
 
     use super::*;
@@ -1418,7 +1686,10 @@ mod tests {
                 "wal_batch",
                 "sst_block",
                 "sst_footer",
-                "sst_file"
+                "sst_file",
+                "manifest",
+                "current_file",
+                "identity_file"
             ]
         );
         for target in TARGETS {
@@ -3188,5 +3459,629 @@ mod tests {
             );
             assert_eq!(sst_file_target(&input), Ok(()), "{} bytes", input.len());
         }
+    }
+
+    /// Replays the seed `name` of `manifest` under `limits`.
+    fn replay_seed(name: &str, limits: &Limits) -> Result<ManifestReplay, StorageError> {
+        let input = seed("manifest", name);
+        replay_manifest(&input, manifest_database(&input), limits)
+    }
+
+    /// The error replay gives for `detail` at `offset` in the manifest.
+    fn manifest_corruption(offset: u64, detail: CorruptionDetail) -> String {
+        StorageError::Corruption {
+            file: MANIFEST_PATH.into(),
+            offset,
+            detail,
+        }
+        .to_string()
+    }
+
+    /// The database of the `manifest` seeds.
+    fn seed_database() -> Id {
+        manifest_database(&seed("manifest", "one-flush.manifest"))
+    }
+
+    #[test]
+    fn manifest_database_is_the_one_the_header_names() {
+        assert_eq!(seed_database().to_string(), "01JXFAAKGHF8YSRATFC20X5RX4");
+        for input in [
+            &[][..],
+            &[0; 40],
+            &seed("manifest", "invalid-bad-magic.manifest"),
+        ] {
+            assert_eq!(manifest_database(input), FUZZ_DATABASE, "{input:02X?}");
+        }
+    }
+
+    #[test]
+    fn manifest_seeds_replay_as_their_names_say() {
+        for (name, _) in valid_seeds("manifest") {
+            let replayed = replay_seed(&name, &Limits::default());
+            assert!(replayed.is_ok(), "{name}: {:?}", replayed.err());
+        }
+        let torn = replay_seed("torn-last-edit.manifest", &Limits::default()).unwrap();
+        assert_eq!(torn.edits, 1);
+        assert_eq!(
+            torn.torn,
+            Some(softshell_storage::manifest::TornEdit {
+                offset: 58,
+                bytes: 42
+            })
+        );
+        let edit = |offset, err| manifest_corruption(offset, CorruptionDetail::Manifest(err));
+        let level = |n| softshell_storage::version::Level::new(n).unwrap();
+        let cases = [
+            (
+                "invalid-bad-file.manifest",
+                edit(
+                    58,
+                    ManifestError::BadFile {
+                        number: 4,
+                        offset: 7,
+                    },
+                ),
+            ),
+            (
+                "invalid-bad-level.manifest",
+                edit(
+                    58,
+                    ManifestError::BadLevel {
+                        found: 7,
+                        offset: 7,
+                    },
+                ),
+            ),
+            (
+                "invalid-bad-magic.manifest",
+                manifest_corruption(
+                    0,
+                    CorruptionDetail::BadMagic {
+                        format: Format::Manifest,
+                    },
+                ),
+            ),
+            (
+                "invalid-cut-edit.manifest",
+                edit(
+                    58,
+                    ManifestError::Malformed(CoreError::UnexpectedEnd {
+                        offset: 2,
+                        needed: 1,
+                        available: 0,
+                    }),
+                ),
+            ),
+            (
+                "invalid-duplicate-file.manifest",
+                edit(
+                    105,
+                    ManifestError::DuplicateFile {
+                        level: level(0),
+                        number: 4,
+                    },
+                ),
+            ),
+            (
+                "invalid-empty-edit.manifest",
+                edit(58, ManifestError::Empty),
+            ),
+            (
+                "invalid-empty.manifest",
+                manifest_corruption(0, CorruptionDetail::MissingHeader),
+            ),
+            (
+                "invalid-flipped-header-byte.manifest",
+                manifest_corruption(0, CorruptionDetail::Framing(Damage::BadChecksum)),
+            ),
+            (
+                "invalid-format-version-2.manifest",
+                edit(
+                    31,
+                    ManifestError::UnsupportedFormat {
+                        format: RecordedFormat::Sst,
+                        found: 2,
+                    },
+                ),
+            ),
+            (
+                "invalid-header-only.manifest",
+                edit(31, ManifestError::MissingField(ManifestField::LogNumber)),
+            ),
+            (
+                "invalid-missing-format.manifest",
+                edit(
+                    31,
+                    ManifestError::MissingFormat {
+                        format: RecordedFormat::Keycode,
+                    },
+                ),
+            ),
+            (
+                "invalid-no-formats.manifest",
+                edit(44, ManifestError::MissingField(ManifestField::Formats)),
+            ),
+            (
+                "invalid-no-such-file.manifest",
+                edit(
+                    58,
+                    ManifestError::NoSuchFile {
+                        level: level(0),
+                        number: 9,
+                    },
+                ),
+            ),
+            (
+                "invalid-not-internal-key.manifest",
+                edit(58, ManifestError::NotInternalKey { offset: 12 }),
+            ),
+            (
+                "invalid-out-of-order.manifest",
+                edit(58, ManifestError::OutOfOrder { tag: 1, offset: 2 }),
+            ),
+            (
+                "invalid-overlap.manifest",
+                edit(
+                    31,
+                    ManifestError::Overlap {
+                        level: level(1),
+                        number: 5,
+                    },
+                ),
+            ),
+            (
+                "invalid-sequence-out-of-range.manifest",
+                edit(
+                    58,
+                    ManifestError::SequenceOutOfRange {
+                        found: 1 << 56,
+                        offset: 1,
+                    },
+                ),
+            ),
+            (
+                "invalid-sequence-past-last.manifest",
+                edit(
+                    58,
+                    ManifestError::SequencePastLast {
+                        number: 4,
+                        largest: Sequence::new(10).unwrap(),
+                        last: Sequence::ZERO,
+                    },
+                ),
+            ),
+            (
+                "invalid-unknown-field.manifest",
+                edit(58, ManifestError::UnknownField { tag: 7, offset: 0 }),
+            ),
+            (
+                "invalid-unknown-format.manifest",
+                edit(31, ManifestError::UnknownFormat { tag: 7, offset: 20 }),
+            ),
+            (
+                "invalid-version-2.manifest",
+                manifest_corruption(
+                    0,
+                    CorruptionDetail::UnsupportedVersion {
+                        format: Format::Manifest,
+                        found: 2,
+                    },
+                ),
+            ),
+        ];
+        let invalid = seeds("manifest")
+            .into_iter()
+            .filter(|(name, _)| name.starts_with("invalid-"))
+            .count();
+        assert_eq!(cases.len(), invalid);
+        for (name, expected) in cases {
+            let replayed = replay_seed(name, &Limits::default());
+            assert_eq!(
+                replayed.as_ref().err().map(ToString::to_string),
+                Some(expected),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn manifest_tight_limits_add_only_limit_errors() {
+        let tight = replay_seed("over-tight-limits.manifest", &tight_limits());
+        assert!(
+            matches!(tight, Err(StorageError::Limit { .. })),
+            "{:?}",
+            tight.map(|replayed| replayed.edits)
+        );
+        for (name, bytes) in seeds("manifest") {
+            let database = manifest_database(&bytes);
+            assert_eq!(
+                check_manifest_limits(
+                    &replay_manifest(&bytes, database, &Limits::default()),
+                    &replay_manifest(&bytes, database, &tight_limits())
+                ),
+                Ok(()),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn manifest_tight_limits_that_change_an_answer_are_reported() {
+        let defaults = Limits::default();
+        let flush = replay_seed("one-flush.manifest", &defaults);
+        let new = replay_seed("new-database.manifest", &defaults);
+        let magic = replay_seed("invalid-bad-magic.manifest", &defaults);
+        let version = replay_seed("invalid-version-2.manifest", &defaults);
+        let text = |replayed: &Result<ManifestReplay, StorageError>| {
+            replayed.as_ref().err().unwrap().to_string()
+        };
+        assert_eq!(
+            check_manifest_limits(&flush, &new),
+            Err("tight limits change the replay".to_owned())
+        );
+        assert_eq!(
+            check_manifest_limits(&magic, &flush),
+            Err(format!(
+                "tight limits replay a manifest the defaults reject: {}",
+                text(&magic)
+            ))
+        );
+        assert_eq!(
+            check_manifest_limits(&flush, &magic),
+            Err(format!(
+                "tight limits reject a manifest the defaults replay, with an error that is not a limit: {}",
+                text(&magic)
+            ))
+        );
+        assert_eq!(
+            check_manifest_limits(&version, &magic),
+            Err(format!(
+                "tight limits reject a manifest with another error that is not a limit: {}, not {}",
+                text(&magic),
+                text(&version)
+            ))
+        );
+        assert_eq!(check_manifest_limits(&magic, &magic), Ok(()));
+        assert_eq!(check_manifest_limits(&flush, &flush), Ok(()));
+        let limit = Err(key_limit());
+        assert_eq!(check_manifest_limits(&flush, &limit), Ok(()));
+        assert_eq!(check_manifest_limits(&magic, &limit), Ok(()));
+    }
+
+    #[test]
+    fn manifest_reframing_to_other_bytes_is_reported() {
+        let defaults = Limits::default();
+        let database = seed_database();
+        let flush = replay_seed("one-flush.manifest", &defaults).unwrap();
+        let torn = replay_seed("torn-last-edit.manifest", &defaults).unwrap();
+        let one_flush = seed("manifest", "one-flush.manifest");
+        assert_eq!(
+            check_manifest_reframes(&flush, database, &one_flush),
+            Ok(())
+        );
+        assert_eq!(
+            check_manifest_reframes(
+                &torn,
+                database,
+                &seed("manifest", "torn-last-edit.manifest")
+            ),
+            Ok(())
+        );
+        let other = Id::from_u128(database.as_u128() ^ 1);
+        assert_eq!(
+            check_manifest_reframes(&flush, other, &one_flush),
+            Err(
+                "the header and edits replayed frame to other bytes than the manifest holds"
+                    .to_owned()
+            )
+        );
+        // A replay that read to the end must account for every byte.
+        let longer = [one_flush.as_slice(), &[0; 7]].concat();
+        assert_eq!(
+            check_manifest_reframes(&flush, database, &longer),
+            Err(
+                "the header and edits replayed frame to other bytes than the manifest holds"
+                    .to_owned()
+            )
+        );
+        for input in [
+            seed("manifest", "new-database.manifest"),
+            seed("manifest", "invalid-empty-edit.manifest"),
+        ] {
+            assert_eq!(
+                check_manifest_reframes(&flush, database, &input),
+                Err("the edits replay applied don't read and decode again".to_owned()),
+                "{input:02X?}"
+            );
+        }
+    }
+
+    #[test]
+    fn manifest_snapshots_that_do_not_replay_are_reported() {
+        // A key past the default limits: replay would never build this set,
+        // but a broken one could, and its snapshot must then be reported.
+        let mut versions = VersionSet::new();
+        let key = InternalKey::new(&[b'K'; 9000], Sequence::new(1).unwrap(), ValueKind::Put);
+        let mut edit = VersionEdit::new();
+        edit.set_last_sequence(Sequence::new(1).unwrap());
+        edit.add_file(
+            softshell_storage::version::Level::ZERO,
+            softshell_storage::version::FileMeta {
+                number: 4,
+                size: 100,
+                smallest: key.clone(),
+                largest: key,
+                smallest_sequence: Sequence::new(1).unwrap(),
+                largest_sequence: Sequence::new(1).unwrap(),
+            },
+        );
+        versions.apply(&edit).unwrap();
+        let found = check_manifest_snapshot(&versions, seed_database());
+        assert!(
+            found.as_ref().is_err_and(|err| err
+                .starts_with("the version set, written as a new manifest, doesn't replay: ")),
+            "{found:?}"
+        );
+        for (name, _) in valid_seeds("manifest") {
+            let replayed = replay_seed(&name, &Limits::default()).unwrap();
+            assert_eq!(
+                check_manifest_snapshot(&replayed.versions, seed_database()),
+                Ok(()),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn manifest_inputs_replay_rejects_are_not_findings() {
+        let file = seed("manifest", "one-flush.manifest");
+        let mut flipped = file.clone();
+        flipped[80] ^= 0xFF;
+        for input in [
+            &[][..],
+            &[0; 3],
+            &[0xFF; 40],
+            &file[..20],
+            &file[..70],
+            &flipped,
+            &[file.as_slice(), &[0; 7]].concat(),
+        ] {
+            assert_eq!(manifest_target(input), Ok(()), "{} bytes", input.len());
+        }
+        assert_eq!(manifest_target(&file), Ok(()));
+    }
+
+    #[test]
+    fn current_file_seeds_decode_as_their_names_say() {
+        for (name, number) in [
+            ("largest-number.current", u64::MAX),
+            ("manifest-2.current", 2),
+            ("seven-digits.current", 1_000_000),
+            ("six-digits.current", 999_999),
+        ] {
+            assert_eq!(
+                decode_current(&seed("current_file", name)),
+                Ok(number),
+                "{name}"
+            );
+        }
+        assert_eq!(valid_seeds("current_file").len(), 4);
+        let body = b"softshell CURRENT 1\nMANIFEST-000002\n";
+        let cases = [
+            (
+                "invalid-bad-checksum.current",
+                CurrentError::ChecksumMismatch {
+                    stored: 0,
+                    computed: softshell_core::crc32c::crc32c(body),
+                },
+            ),
+            ("invalid-crlf.current", CurrentError::FirstLine),
+            ("invalid-empty.current", CurrentError::FirstLine),
+            ("invalid-first-line.current", CurrentError::FirstLine),
+            ("invalid-manifest-name.current", CurrentError::ManifestName),
+            ("invalid-too-long.current", CurrentError::Layout),
+            ("invalid-two-lines.current", CurrentError::Layout),
+            (
+                "invalid-uppercase-checksum.current",
+                CurrentError::ChecksumLine,
+            ),
+            (
+                "invalid-version-2.current",
+                CurrentError::UnsupportedVersion { found: 2 },
+            ),
+        ];
+        assert_eq!(cases.len(), seeds("current_file").len() - 4);
+        for (name, expected) in cases {
+            assert_eq!(
+                decode_current(&seed("current_file", name)),
+                Err(expected),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn current_file_reads_past_129_bytes_agree_with_decoding() {
+        let good = seed("current_file", "manifest-2.current");
+        let long = [good.as_slice(), &[b'x'; 200]].concat();
+        let long_line = [&[b's'; 300][..], b"\n"].concat();
+        for input in [long, long_line] {
+            assert_eq!(current_file_target(&input), Ok(()), "{} bytes", input.len());
+        }
+    }
+
+    #[test]
+    fn current_file_reads_that_disagree_are_reported() {
+        let current = |err| StorageError::Corruption {
+            file: Path::new(SMALL_FILE_DIR).join(CURRENT_FILE),
+            offset: 0,
+            detail: CorruptionDetail::Current(err),
+        };
+        assert_eq!(check_current_reads(Ok(2), &Ok(2)), Ok(()));
+        assert_eq!(
+            check_current_reads(
+                Err(CurrentError::Layout),
+                &Err(current(CurrentError::Layout))
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            check_current_reads(Ok(2), &Ok(3)),
+            Err(
+                "`CURRENT` read from a folder gives manifest 3, but decoded whole gives manifest 2"
+                    .to_owned()
+            )
+        );
+        let first_line = || current(CurrentError::FirstLine);
+        assert_eq!(
+            check_current_reads(Err(CurrentError::Layout), &Err(first_line())),
+            Err(format!(
+                "`CURRENT` read from a folder gives \"{}\", but decoded whole gives \"{}\"",
+                first_line(),
+                CurrentError::Layout
+            ))
+        );
+        assert_eq!(
+            check_current_reads(Ok(2), &Err(first_line())),
+            Err(format!(
+                "`CURRENT` read from a folder gives \"{}\", but decoded whole gives manifest 2",
+                first_line()
+            ))
+        );
+    }
+
+    #[test]
+    fn identity_file_seeds_decode_as_their_names_say() {
+        for (name, id) in [
+            ("largest.identity", "7ZZZZZZZZZZZZZZZZZZZZZZZZZ"),
+            ("typical.identity", "01JXFAAKGHF8YSRATFC20X5RX4"),
+            ("zero.identity", "00000000000000000000000000"),
+        ] {
+            let decoded = decode_identity(&seed("identity_file", name));
+            assert_eq!(
+                decoded.map(|id| id.to_string()),
+                Ok(id.to_owned()),
+                "{name}"
+            );
+        }
+        assert_eq!(valid_seeds("identity_file").len(), 3);
+        let malformed = |available| {
+            CorruptionDetail::MalformedFile(CoreError::UnexpectedEnd {
+                offset: 0,
+                needed: 4,
+                available,
+            })
+        };
+        let cases = [
+            (
+                "invalid-bad-checksum.identity",
+                CorruptionDetail::BadChecksum,
+            ),
+            (
+                "invalid-bad-magic.identity",
+                CorruptionDetail::BadMagic {
+                    format: Format::Identity,
+                },
+            ),
+            ("invalid-empty.identity", malformed(0)),
+            (
+                "invalid-flipped-id-byte.identity",
+                CorruptionDetail::BadChecksum,
+            ),
+            (
+                "invalid-long.identity",
+                CorruptionDetail::MalformedFile(CoreError::TrailingBytes {
+                    offset: 28,
+                    count: 1,
+                }),
+            ),
+            (
+                "invalid-short.identity",
+                CorruptionDetail::MalformedFile(CoreError::UnexpectedEnd {
+                    offset: 24,
+                    needed: 4,
+                    available: 3,
+                }),
+            ),
+            (
+                "invalid-version-2.identity",
+                CorruptionDetail::UnsupportedVersion {
+                    format: Format::Identity,
+                    found: 2,
+                },
+            ),
+        ];
+        assert_eq!(cases.len(), seeds("identity_file").len() - 3);
+        for (name, expected) in cases {
+            assert_eq!(
+                decode_identity(&seed("identity_file", name)),
+                Err(expected),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn identity_file_reads_past_64_bytes_agree_with_decoding() {
+        let good = seed("identity_file", "typical.identity");
+        let long = [good.as_slice(), &[0; 80]].concat();
+        assert!(matches!(
+            decode_identity(&long),
+            Err(CorruptionDetail::MalformedFile(_))
+        ));
+        assert_eq!(identity_file_target(&long), Ok(()));
+    }
+
+    #[test]
+    fn identity_file_reads_that_disagree_are_reported() {
+        let identity = |detail| StorageError::Corruption {
+            file: Path::new(SMALL_FILE_DIR).join(IDENTITY_FILE),
+            offset: 0,
+            detail,
+        };
+        let a = Id::from_u128(1);
+        let b = Id::from_u128(2);
+        assert_eq!(check_identity_reads(&Ok(a), &Ok(a)), Ok(()));
+        assert_eq!(
+            check_identity_reads(
+                &Err(CorruptionDetail::MalformedFile(CoreError::TrailingBytes {
+                    offset: 28,
+                    count: 72
+                })),
+                &Err(identity(CorruptionDetail::MalformedFile(
+                    CoreError::TrailingBytes {
+                        offset: 28,
+                        count: 36
+                    }
+                )))
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            check_identity_reads(&Ok(a), &Ok(b)),
+            Err(format!(
+                "`IDENTITY` read from a folder gives ID {b}, but decoded whole gives ID {a}"
+            ))
+        );
+        let bad_magic = || {
+            identity(CorruptionDetail::BadMagic {
+                format: Format::Identity,
+            })
+        };
+        assert_eq!(
+            check_identity_reads(&Err(CorruptionDetail::BadChecksum), &Err(bad_magic())),
+            Err(format!(
+                "`IDENTITY` read from a folder gives \"{}\", but decoded whole gives \"{}\"",
+                bad_magic(),
+                CorruptionDetail::BadChecksum
+            ))
+        );
+        assert_eq!(
+            check_identity_reads(&Ok(a), &Err(bad_magic())),
+            Err(format!(
+                "`IDENTITY` read from a folder gives \"{}\", but decoded whole gives ID {a}",
+                bad_magic()
+            ))
+        );
     }
 }

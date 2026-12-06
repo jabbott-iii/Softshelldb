@@ -33,13 +33,14 @@ use softshell_platform::error::VfsError;
 
 use crate::batch::BatchError;
 use crate::key::Sequence;
+use crate::manifest::{CurrentError, ManifestError};
 use crate::sst::SstError;
 
 /// Why a storage operation failed.
 ///
 /// The variants keep apart the kinds of error that a caller handles
-/// differently. Roadmap tasks M3.5 and later add `Locked`, `Stalled`, and
-/// `Closed`, so new variants may come in any release.
+/// differently. Roadmap tasks M4.2 and later add `Stalled` and `Closed`,
+/// so new variants may come in any release.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum StorageError {
@@ -73,11 +74,16 @@ pub enum StorageError {
     },
     /// A caller passed something the engine doesn't take.
     InvalidInput(InvalidInput),
-    /// Writes are refused, because an earlier write or sync of the WAL
-    /// failed: the engine never retries one, since a retry can report
-    /// success for data that never reached the disk (ADR-0011). Reads go
-    /// on. Reopen the database to recover from the WAL.
+    /// Writes are refused, because an earlier write or sync of the WAL, the
+    /// manifest, or an SST file failed: the engine never retries one, since
+    /// a retry can report success for data that never reached the disk
+    /// (ADR-0011). Flushes stop too, and reads go on. Reopen the database to
+    /// recover from the WAL.
     Halted,
+    /// Another handle holds the database's `LOCK` file: another process, or
+    /// another [`Storage`](crate::db::Storage) in this one, has the
+    /// database open. Close it first. The [`VfsError`] names the file.
+    Locked(VfsError),
     /// The OS couldn't start a thread the engine needs, such as the WAL
     /// syncer that the [`Interval`](crate::commit::SyncPolicy::Interval)
     /// policy starts. A caller handles it as an I/O error. Nothing was
@@ -117,8 +123,11 @@ impl fmt::Display for StorageError {
             }
             Self::InvalidInput(input) => write!(f, "invalid input: {input}"),
             Self::Halted => f.write_str(
-                "writes are halted after an earlier write or sync of the WAL failed; reopen the database",
+                "writes are halted after an earlier write or sync failed; reopen the database",
             ),
+            Self::Locked(_) => {
+                f.write_str("the database is open elsewhere: another handle holds its lock")
+            }
             Self::Thread(_) => f.write_str("couldn't start a storage engine thread"),
         }
     }
@@ -128,7 +137,7 @@ impl Error for StorageError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::Corruption { detail, .. } => detail.cause(),
-            Self::Io(error) => Some(error),
+            Self::Io(error) | Self::Locked(error) => Some(error),
             Self::Thread(error) => Some(error),
             Self::Limit { .. } | Self::InvalidInput(_) | Self::Halted => None,
         }
@@ -160,6 +169,9 @@ pub enum Measure {
     /// A block of an SST file, compressed or not, against
     /// [`Limits::max_decompressed_bytes`](softshell_core::limits::Limits::max_decompressed_bytes).
     Block,
+    /// A whole manifest file, against
+    /// [`MAX_MANIFEST_BYTES`](crate::manifest::MAX_MANIFEST_BYTES).
+    Manifest,
 }
 
 impl fmt::Display for Measure {
@@ -169,14 +181,15 @@ impl fmt::Display for Measure {
             Self::Value => "value",
             Self::Batch => "write batch",
             Self::Block => "table block",
+            Self::Manifest => "manifest",
         })
     }
 }
 
-/// A file format of the engine, which a [`CorruptionDetail`] names.
+/// A binary file format of the engine, which a [`CorruptionDetail`] names.
 ///
-/// Roadmap task M3.5 adds the manifest, `CURRENT`, and `IDENTITY` formats,
-/// so new variants may come in any release.
+/// `CURRENT`, a text file, reports its problems as a [`CurrentError`]
+/// instead. New variants may come in any release.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Format {
@@ -184,16 +197,23 @@ pub enum Format {
     Wal,
     /// A sorted string table (SST), `NNNNNN.sst`.
     Sst,
+    /// A manifest, `MANIFEST-NNNNNN`: the log of version edits.
+    Manifest,
+    /// The `IDENTITY` file, which holds the database's ID.
+    Identity,
 }
 
 impl Format {
-    /// The format's magic bytes: at the start of a WAL segment's header,
-    /// and at the end of an SST file's footer.
+    /// The format's magic bytes: at the start of a WAL segment's or a
+    /// manifest's header, at the start of `IDENTITY`, and at the end of an
+    /// SST file's footer.
     #[must_use]
     pub const fn magic(self) -> [u8; 4] {
         match self {
             Self::Wal => crate::wal::MAGIC,
             Self::Sst => crate::sst::MAGIC,
+            Self::Manifest => crate::manifest::MAGIC,
+            Self::Identity => crate::manifest::IDENTITY_MAGIC,
         }
     }
 
@@ -203,6 +223,8 @@ impl Format {
         match self {
             Self::Wal => crate::wal::VERSION,
             Self::Sst => crate::sst::VERSION,
+            Self::Manifest => crate::manifest::VERSION,
+            Self::Identity => crate::manifest::IDENTITY_VERSION,
         }
     }
 }
@@ -212,6 +234,8 @@ impl fmt::Display for Format {
         f.write_str(match self {
             Self::Wal => "WAL segment",
             Self::Sst => "SST file",
+            Self::Manifest => "manifest",
+            Self::Identity => "IDENTITY file",
         })
     }
 }
@@ -230,14 +254,15 @@ pub enum CorruptionDetail {
     Framing(Damage),
     /// The file holds no records, so not even its header.
     MissingHeader,
-    /// A WAL segment's header doesn't start with the format's magic
-    /// bytes, or an SST file's footer doesn't end with them.
+    /// A WAL segment's or a manifest's header, or `IDENTITY`, doesn't start
+    /// with the format's magic bytes, or an SST file's footer doesn't end
+    /// with them.
     BadMagic {
         /// The format the file should be in.
         format: Format,
     },
-    /// The header or footer gives a format version this build doesn't
-    /// read.
+    /// The header, the footer, or `IDENTITY` gives a format version this
+    /// build doesn't read.
     UnsupportedVersion {
         /// The format the file should be in.
         format: Format,
@@ -277,22 +302,43 @@ pub enum CorruptionDetail {
     /// format. Never [`SstError::TooLarge`], which is a
     /// [`StorageError::Limit`].
     Sst(SstError),
+    /// A file of fixed size, `IDENTITY`, is cut short or has bytes after
+    /// its last field. The [`CoreError`]'s offset counts from the file's
+    /// first byte.
+    MalformedFile(CoreError),
+    /// `IDENTITY`'s checksum doesn't match the bytes before it.
+    BadChecksum,
+    /// `CURRENT` doesn't read as its format says.
+    Current(CurrentError),
+    /// A manifest record whose checksum matches isn't a valid version edit,
+    /// or doesn't apply to the version before it, or the manifest as a
+    /// whole leaves out something a database needs. Never
+    /// [`ManifestError::TooLarge`], which is a [`StorageError::Limit`].
+    Manifest(ManifestError),
+    /// The file is missing, but the database needs it: `IDENTITY` or the
+    /// manifest that `CURRENT` names, or `CURRENT` itself when WAL segments
+    /// or SST files show that the database was created.
+    MissingFile,
 }
 
 impl CorruptionDetail {
     /// The error behind the detail, for [`Error::source`].
     fn cause(&self) -> Option<&(dyn Error + 'static)> {
         match self {
-            Self::MalformedHeader(error) => Some(error),
+            Self::MalformedHeader(error) | Self::MalformedFile(error) => Some(error),
             Self::Batch(error) => Some(error),
             Self::Sst(error) => Some(error),
+            Self::Current(error) => Some(error),
+            Self::Manifest(error) => Some(error),
             Self::Framing(_)
             | Self::MissingHeader
             | Self::BadMagic { .. }
             | Self::UnsupportedVersion { .. }
             | Self::ForeignDatabase { .. }
             | Self::WrongSegment { .. }
-            | Self::SequenceGap { .. } => None,
+            | Self::SequenceGap { .. }
+            | Self::BadChecksum
+            | Self::MissingFile => None,
         }
     }
 }
@@ -306,13 +352,17 @@ impl fmt::Display for CorruptionDetail {
                 let magic = format.magic();
                 let magic = magic.escape_ascii();
                 match format {
-                    Format::Wal => write!(
+                    Format::Wal | Format::Manifest => write!(
                         f,
                         "the header doesn't start with `{magic}`, the magic of a {format}"
                     ),
                     Format::Sst => write!(
                         f,
                         "the footer doesn't end with `{magic}`, the magic of an {format}"
+                    ),
+                    Format::Identity => write!(
+                        f,
+                        "the file doesn't start with `{magic}`, the magic of an {format}"
                     ),
                 }
             }
@@ -338,6 +388,13 @@ impl fmt::Display for CorruptionDetail {
                 "a write batch starts at sequence number {found}, not at {expected}, right after the batch before it"
             ),
             Self::Sst(_) => f.write_str("a part of the SST file isn't valid"),
+            Self::MalformedFile(_) => {
+                f.write_str("the file is cut short or runs long, at an offset within it")
+            }
+            Self::BadChecksum => f.write_str("the checksum doesn't match the bytes before it"),
+            Self::Current(_) => f.write_str("the CURRENT file isn't valid"),
+            Self::Manifest(_) => f.write_str("the manifest isn't valid there"),
+            Self::MissingFile => f.write_str("the file is missing, and the database needs it"),
         }
     }
 }
@@ -647,7 +704,7 @@ mod tests {
         let err = StorageError::Halted;
         assert_eq!(
             err.to_string(),
-            "writes are halted after an earlier write or sync of the WAL failed; reopen the database"
+            "writes are halted after an earlier write or sync failed; reopen the database"
         );
         assert!(err.source().is_none());
     }

@@ -19,8 +19,9 @@ use softshell_platform::mem::MemVfs;
 use softshell_platform::vfs::Vfs;
 
 use super::*;
+use crate::manifest::{ManifestWriter, ROTATE_BYTES};
 use crate::memtable::Entry;
-use crate::wal::SegmentHeader;
+use crate::version::VersionSet;
 
 fn seq(n: u64) -> Sequence {
     Sequence::new(n).unwrap()
@@ -45,18 +46,42 @@ fn later(now: Instant, by: Duration) -> Instant {
     now.checked_add(by).unwrap()
 }
 
-/// Commit state over a new WAL segment in a `MemVfs`.
+/// Commit state over a new WAL segment, segment 1, in a `MemVfs`, with a
+/// memtable that never switches.
 fn shared() -> Arc<Shared> {
-    let vfs = MemVfs::new();
+    let vfs: Arc<dyn Vfs> = Arc::new(MemVfs::new());
     let dir = Path::new("db");
     vfs.create_dir_all(dir).unwrap();
+    let database = Id::from_u128(1);
+    let mut versions = VersionSet::new();
+    let segment = versions.take_file_number();
+    let manifest =
+        ManifestWriter::create(&*vfs, dir, versions.take_file_number(), database, &versions)
+            .unwrap();
     let header = SegmentHeader {
-        database: Id::from_u128(1),
-        number: 1,
+        database,
+        number: segment,
     };
-    let wal = SegmentWriter::create(&vfs, dir, header).unwrap();
+    let wal = SegmentWriter::create(&*vfs, dir, header).unwrap();
     let sync_file = vfs.open_append(wal.path()).unwrap();
-    Arc::new(Shared::new(wal, sync_file, Limits::default()))
+    let tree = Tree::new(
+        Arc::clone(&vfs),
+        dir,
+        database,
+        Limits::default(),
+        versions,
+        manifest,
+        segment,
+        ROTATE_BYTES,
+    );
+    Arc::new(Shared::new(
+        tree,
+        wal,
+        sync_file,
+        Sequence::ZERO,
+        Limits::default(),
+        usize::MAX,
+    ))
 }
 
 fn put(key: &[u8], value: &[u8]) -> WriteBatch {
@@ -169,13 +194,11 @@ fn sequence_numbers_run_out_after_the_last_one() {
     let shared = shared();
     let mut two = put(b"a", b"1");
     two.put(b"b", b"2").unwrap();
-    // A memtable that already holds the number before the last.
+    // A memtable and a queue that already hold the number before the last.
     let before_last = Sequence::new(Sequence::MAX.get() - 1).unwrap();
-    lock(&shared.queue)
-        .unwrap()
-        .memtable
-        .apply(before_last, &put(b"x", b"y"))
-        .unwrap();
+    let mut queue = lock(&shared.queue).unwrap();
+    queue.last = queue.memtable.apply(before_last, &put(b"x", b"y")).unwrap();
+    drop(queue);
     // One number is left: a batch of two doesn't fit.
     assert!(matches!(
         shared.append(&two, SyncPolicy::Always),
@@ -183,11 +206,12 @@ fn sequence_numbers_run_out_after_the_last_one() {
             if first == Sequence::MAX
     ));
     // It fits a batch of one.
-    lock(&shared.queue)
-        .unwrap()
+    let mut queue = lock(&shared.queue).unwrap();
+    queue.last = queue
         .memtable
         .apply(Sequence::MAX, &put(b"x", b"z"))
         .unwrap();
+    drop(queue);
     // None is left: the error counts from the last number held.
     assert!(matches!(
         shared.append(&put(b"c", b"3"), SyncPolicy::Never),

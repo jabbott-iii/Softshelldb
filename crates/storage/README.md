@@ -29,9 +29,12 @@ syncing to close. A failed write or sync halts writes instead of retrying. Sorte
 (SSTs, roadmap task M3.4) are the immutable, checksummed files that full memtables will be flushed
 to: `TableWriter` writes one, and `Table` opens it, checks every block's place and size before
 reading it, and finds a key's newest version or walks a range. Each file's bloom filter lets a
-lookup skip it when it can't hold the key. Flushing, reopening a database with recovery, and reads
-come with the rest of milestones M3 and M4, and a later version will be the first published with
-code. The
+lookup skip it when it can't hold the key. Flushing and recovery (roadmap task M3.5) write each
+full memtable to an SST file on a background thread and record the live files in the manifest, a
+log of version edits. Opening a database again recovers every durable commit after a clean close
+or a crash, and a second open of the same directory fails while the first holds it. Reads come with
+the rest of milestone M3, and compaction with M4, and a later version will be the first published
+with code. The
 [roadmap](https://github.com/jabbott-iii/softshellDB/blob/main/docs/roadmap.md) tracks the work.
 
 ## Usage

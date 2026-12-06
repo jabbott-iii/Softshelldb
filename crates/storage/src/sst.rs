@@ -76,6 +76,7 @@ use softshell_core::varint;
 
 pub use block::{Block, BlockBuilder, BlockCursor, BlockKind, RESTART_INTERVAL};
 pub use reader::{Table, TableEntry, TableIter};
+pub(crate) use writer::TMP_DIR;
 pub use writer::{TableInfo, TableWriter};
 
 use crate::error::{CorruptionDetail, Format, Measure};

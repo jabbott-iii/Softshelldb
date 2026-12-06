@@ -194,13 +194,15 @@ see until it is dropped, and compaction keeps them.
 | Caller threads | Any number of read transactions, and at most one write transaction at a time | The writer lock and the commit queue |
 | Group-commit leader (a waiting caller thread, not a thread of its own) | The WAL sync for every waiting commit | `Mutex` and `Condvar` |
 | WAL syncer, only with the `Interval` sync policy | Periodic WAL syncs | `Condvar` with a timeout |
-| Flush (one) | Writing immutable memtables to level-0 files | The version-set mutex and a job channel |
+| Flush (one, `softshell-flush`) | Writing immutable memtables to level-0 files | The flush lock, the version-set mutex, and a `Condvar` |
 | Compaction (`clamp(cores / 2, 1, 4)` by default) | Merging files between levels | The version-set mutex and a job channel |
 | Maintenance (one, in the facade) | Removing dropped keyspaces and collecting stats | Short write transactions, like any caller |
 
-- Lock order, outermost first: writer lock, commit queue, version set, memtable publish, block
-  cache shard. No lock is held across a file read or write, except the WAL append under the
-  commit queue.
+- Lock order, outermost first: writer lock, commit queue, flush lock, version set, memtable
+  publish, block cache shard. No lock is held across a file read or write, except two. The commit
+  queue is held across the WAL append, and across a memtable switch, which syncs the old WAL
+  segment and creates the new one. The flush lock is held across a flush's and a manifest
+  rotation's file writes; no commit and no reader takes it.
 - The engine never starts a thread per call, and never makes a reader wait for I/O done for
   another reader.
 
@@ -284,8 +286,9 @@ fn main() -> Result<(), softshelldb::Error> {
 ```
 
 - One process at a time may open a directory. A second open fails with the Locked error.
-- On open, the engine deletes files in `tmp/` and SST files the manifest doesn't list, after a
-  log line naming each. It deletes nothing else unless the manifest says so.
+- On open, the engine deletes the files in `tmp/`, the WAL segments whose commits are in SST
+  files, the manifests `CURRENT` doesn't name, and the SST files the manifest doesn't list, and
+  logs each name. It deletes nothing else.
 
 ## Feature flags
 

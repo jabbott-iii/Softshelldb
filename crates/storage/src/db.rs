@@ -13,44 +13,63 @@
 // limitations under the License.
 
 //! [`Storage`], the storage engine as its callers use it: open a database,
-//! commit write batches, and take snapshots.
+//! commit write batches, flush, and take snapshots.
 //!
-//! Today it has the write half. [`Storage::open`] creates a new database
-//! only; reopening one, with its `IDENTITY`, `LOCK`, manifest, and
-//! recovery, comes with roadmap task M3.5, and reads and iterators with
-//! M3.6.
+//! Today it has the write half: [`Storage::open`] creates a database or
+//! recovers one, and commits go to the WAL and the memtable, which a flush
+//! thread writes to SST files once full. Reads and iterators come with
+//! roadmap task M3.6.
 
 use std::fmt;
-use std::hash::{BuildHasher, RandomState};
 use std::path::Path;
 use std::sync::Arc;
 
-use softshell_core::clock::SystemClock;
 use softshell_core::error::Chain;
-use softshell_core::id::{Id, IdGenerator};
 use softshell_core::limits::Limits;
 use softshell_core::log;
-use softshell_core::rng::Pcg32;
-use softshell_platform::vfs::Vfs;
+use softshell_platform::error::VfsErrorKind;
+use softshell_platform::vfs::{FileLock, Vfs};
 
 use crate::batch::WriteBatch;
 use crate::commit::{CommitTicket, Shared, SyncPolicy};
 use crate::error::StorageError;
 use crate::key::Sequence;
-use crate::wal::{SegmentHeader, SegmentWriter};
+use crate::manifest::ROTATE_BYTES;
+use crate::recovery::recover;
+use crate::tree::Tree;
+
+/// The file in the database directory that an open [`Storage`] holds an
+/// exclusive lock on. It holds no data.
+pub const LOCK_FILE: &str = "LOCK";
 
 /// How a [`Storage`] is opened.
 ///
 /// Make one with [`StorageOptions::default`] and set the fields that need
 /// another value. Later roadmap tasks add fields, so new ones may come in
 /// any release.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct StorageOptions {
     /// The limits every key and value must fit. A commit with a longer key
     /// or value is refused, because replay, which reads the WAL under these
-    /// limits, would refuse it. Default: [`Limits::default`].
+    /// limits, would refuse it. Open a database with limits at least as
+    /// large as those it was written with. Default: [`Limits::default`].
     pub limits: Limits,
+    /// The size the active memtable's data reaches before the next commit
+    /// switches to a new memtable and WAL segment, and the full one is
+    /// flushed to an SST file. It counts every key and value the memtable
+    /// holds ([`MemTable::data_bytes`](crate::memtable::MemTable::data_bytes)).
+    /// 0 switches before every commit. Default: 64 MiB.
+    pub memtable_bytes: usize,
+}
+
+impl Default for StorageOptions {
+    fn default() -> Self {
+        Self {
+            limits: Limits::default(),
+            memtable_bytes: 64 * 1024 * 1024,
+        }
+    }
 }
 
 /// A view of the database at one sequence number: every commit up to it,
@@ -73,12 +92,14 @@ impl Snapshot {
     }
 }
 
-/// An open database: the storage engine's write path, group commit, and
-/// snapshots.
+/// An open database: the storage engine's write path, group commit,
+/// flushes, and snapshots.
 ///
 /// A `Storage` is [`Send`] and [`Sync`]: threads share one through an
 /// `Arc`, and any of them may commit. Commits are numbered in the order
-/// their appends take the commit queue's lock.
+/// their appends take the commit queue's lock. While it is open, it holds
+/// an exclusive lock on the directory's [`LOCK_FILE`], so no other
+/// `Storage`, in this process or another, opens the same database.
 ///
 /// ```
 /// use std::path::Path;
@@ -104,38 +125,82 @@ impl Snapshot {
 /// ```
 pub struct Storage {
     shared: Arc<Shared>,
+    /// The lock on [`LOCK_FILE`], released once the storage is closed.
+    lock: Option<FileLock>,
     /// Whether [`close`](Self::close) has run, so dropping does nothing.
     closed: bool,
 }
 
 impl Storage {
-    /// Creates a new database in `dir`, through `vfs`.
+    /// Opens the database in `dir`, through `vfs`, or creates one if `dir`
+    /// holds none, and starts the flush thread.
     ///
-    /// It creates `dir` and its parents if they are missing, gives the
-    /// database a random ID, and starts WAL segment 1, `000001.wal`. Until
-    /// roadmap task M3.5, the ID is kept in memory only, and an existing
-    /// database can't be opened.
+    /// It creates `dir` and its parents if they are missing, and locks
+    /// [`LOCK_FILE`] in it. A new database gets a random ID, kept in its
+    /// `IDENTITY` file. An existing one is recovered: the manifest that
+    /// `CURRENT` names gives its SST files, and every WAL segment it still
+    /// needs is replayed and flushed to a level-0 SST file, so every commit
+    /// that was durable before a close or a crash is there again. A torn
+    /// tail at the end of the newest segment, which a crash leaves, is
+    /// dropped and logged at `warn`. Open then writes a new manifest,
+    /// starts a new WAL segment, and deletes every file the database no
+    /// longer needs, `tmp/` included, logging each at `info`.
     ///
     /// # Errors
     ///
-    /// [`StorageError::Io`] when `dir` can't be created, or the segment
-    /// can't be created because it already exists or the OS refuses.
+    /// - [`StorageError::Locked`] when another `Storage` holds the lock.
+    /// - [`StorageError::Corruption`] when a file it reads is damaged or
+    ///   missing, or belongs to another database: `CURRENT` missing in a
+    ///   directory with WAL segments or SST files, `IDENTITY`, the
+    ///   manifest, or a listed SST file missing, or a WAL segment or the
+    ///   manifest damaged anywhere but in a torn tail.
+    /// - [`StorageError::Limit`] when the manifest or the WAL holds a key
+    ///   or value longer than [`StorageOptions::limits`] allows, or the
+    ///   manifest is larger than
+    ///   [`MAX_MANIFEST_BYTES`](crate::manifest::MAX_MANIFEST_BYTES).
+    /// - [`StorageError::Io`] when a file can't be read, written, synced,
+    ///   or deleted.
+    /// - [`StorageError::Thread`] when the flush thread can't start.
     pub fn open(
         vfs: Arc<dyn Vfs>,
         dir: &Path,
         options: StorageOptions,
     ) -> Result<Self, StorageError> {
         vfs.create_dir_all(dir).map_err(StorageError::Io)?;
-        let header = SegmentHeader {
-            database: random_id(),
-            number: 1,
-        };
-        let wal = SegmentWriter::create(&*vfs, dir, header)?;
+        let lock = vfs
+            .lock_exclusive(&dir.join(LOCK_FILE))
+            .map_err(|err| match err.kind() {
+                VfsErrorKind::Locked => StorageError::Locked(err),
+                _ => StorageError::Io(err),
+            })?;
+        let recovered = recover(&*vfs, dir, &options.limits)?;
         // A second handle on the segment syncs it, so appends through the
         // first go on during a sync.
-        let sync_file = vfs.open_append(wal.path()).map_err(StorageError::Io)?;
+        let sync_file = vfs
+            .open_append(recovered.wal.path())
+            .map_err(StorageError::Io)?;
+        let tree = Tree::new(
+            Arc::clone(&vfs),
+            dir,
+            recovered.database,
+            options.limits,
+            recovered.versions,
+            recovered.manifest,
+            recovered.wal.number(),
+            ROTATE_BYTES,
+        );
+        let shared = Arc::new(Shared::new(
+            tree,
+            recovered.wal,
+            sync_file,
+            recovered.last,
+            options.limits,
+            options.memtable_bytes,
+        ));
+        shared.start_flusher()?;
         Ok(Self {
-            shared: Arc::new(Shared::new(wal, sync_file, options.limits)),
+            shared,
+            lock: Some(lock),
             closed: false,
         })
     }
@@ -152,6 +217,13 @@ impl Storage {
     /// The first [`SyncPolicy::Interval`] commit starts the WAL syncer
     /// thread, which runs until the storage is closed.
     ///
+    /// When the active memtable's data has reached
+    /// [`StorageOptions::memtable_bytes`], the commit first switches to a
+    /// new memtable and WAL segment: it syncs the old segment, creates the
+    /// new one, and queues the full memtable for the flush thread. Nothing
+    /// slows commits while memtables wait for it until roadmap task M4.2
+    /// adds backpressure.
+    ///
     /// # Errors
     ///
     /// Nothing is written after any of these but the last two:
@@ -163,8 +235,10 @@ impl Storage {
     /// - [`StorageError::Limit`] for a key or value longer than
     ///   [`StorageOptions::limits`] allows.
     /// - [`StorageError::Thread`] when the syncer thread can't start.
-    /// - [`StorageError::Halted`] when an earlier write or sync failed.
-    /// - [`StorageError::Io`] when the WAL write fails. Writes are then
+    /// - [`StorageError::Halted`] when an earlier write, sync, or flush
+    ///   failed.
+    /// - [`StorageError::Io`] when the WAL write fails, or a switch fails
+    ///   to sync the old segment or create the new one. Writes are then
     ///   halted, and later ones return `Halted`.
     pub fn append(
         &self,
@@ -183,6 +257,26 @@ impl Storage {
     /// Those of `append` and `wait`.
     pub fn write(&self, batch: WriteBatch, sync: SyncPolicy) -> Result<Sequence, StorageError> {
         self.append(batch, sync)?.wait()
+    }
+
+    /// Flushes every commit appended so far to SST files: switches to a
+    /// new memtable and WAL segment, if the active memtable holds anything,
+    /// then waits until the flush thread has written every memtable
+    /// switched out so far to a level-0 SST file, recorded it in the
+    /// manifest, and deleted the WAL segments it made obsolete.
+    ///
+    /// # Errors
+    ///
+    /// - [`StorageError::Halted`] when an earlier write, sync, or flush
+    ///   failed, or the flush thread stopped with memtables left.
+    /// - [`StorageError::Io`] when the switch fails, or when the flush
+    ///   thread stopped on an I/O error that no earlier call returned:
+    ///   writing or syncing an SST file, the manifest, or `CURRENT`.
+    ///   Writes are then halted.
+    /// - [`StorageError::Limit`] when a version in the memtable makes an
+    ///   SST block larger than [`Limits::max_decompressed_bytes`] allows.
+    pub fn flush(&self) -> Result<(), StorageError> {
+        self.shared.flush()
     }
 
     /// The visible state: every commit that has reached its durability
@@ -204,8 +298,11 @@ impl Storage {
         }
     }
 
-    /// Stops the WAL syncer thread, then syncs the WAL, so every commit
-    /// appended so far is durable, under every policy.
+    /// Stops the flush thread, once it finishes the flush it is running,
+    /// and the WAL syncer thread, then syncs the WAL, so every commit
+    /// appended so far is durable, under every policy, and releases the
+    /// lock. Memtables left unflushed are in the WAL, and the next open
+    /// flushes them.
     ///
     /// Dropping a `Storage` does the same, and logs an error it can't
     /// return. Tickets still waiting are served by the final sync.
@@ -225,8 +322,13 @@ impl Storage {
             return Ok(());
         }
         self.closed = true;
+        self.shared.stop_flusher();
         self.shared.stop_syncer();
-        self.shared.sync_all()
+        let result = self.shared.sync_all();
+        // Released only after the final sync, so no other open replays the
+        // WAL while it may still change.
+        drop(self.lock.take());
+        result
     }
 }
 
@@ -245,17 +347,4 @@ impl fmt::Debug for Storage {
             .field("appended", &self.shared.appended())
             .finish_non_exhaustive()
     }
-}
-
-/// A random database ID. Its random bits come from a [`Pcg32`] seeded by
-/// the standard library's [`RandomState`], whose keys the standard library
-/// seeds from the OS on every target. `OsEntropy` would be the usual
-/// source, but it is built on Linux only until roadmap tasks M1.3 and M1.4.
-/// The ID needs to be unlikely to collide, not secret.
-fn random_id() -> Id {
-    let seed = |n: u64| RandomState::new().hash_one(n);
-    let entropy = Pcg32::new(seed(0), seed(1));
-    IdGenerator::new(SystemClock, entropy)
-        .next_id()
-        .expect("a `Pcg32` never fails as an `Entropy` source")
 }

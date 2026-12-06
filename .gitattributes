@@ -1,8 +1,10 @@
-# SDOC, keycode, SLZ, record framing, WAL, and SST fixtures and fuzz seeds are bytes, not text. Git
-# must never change their line endings, even on a Windows checkout with `core.autocrlf`, where a
-# 0x0A byte (the SDOC Object tag, or any byte of a keycode key, an SLZ stream, the bytes it
-# decompresses to, a framed file, a WAL segment, a WAL batch record, an SST file, an SST block, or
-# an SST footer) would otherwise become 0x0D 0x0A in any file without a NUL byte.
+# SDOC, keycode, SLZ, record framing, WAL, SST, manifest, `CURRENT`, and `IDENTITY` fixtures and
+# fuzz seeds are bytes, not text. Git must never change their line endings, even on a Windows
+# checkout with `core.autocrlf`, where a 0x0A byte (the SDOC Object tag, or any byte of a keycode
+# key, an SLZ stream, the bytes it decompresses to, a framed file, a WAL segment, a WAL batch
+# record, an SST file, an SST block, an SST footer, a manifest, or an `IDENTITY` file) would
+# otherwise become 0x0D 0x0A in any file without a NUL byte. `CURRENT` is text, but its checksum
+# covers its 0x0A line endings, so it is kept byte for byte too.
 *.sdoc binary
 *.keycode binary
 *.slz binary
@@ -13,3 +15,6 @@
 *.sst binary
 *.block binary
 *.footer binary
+*.manifest binary
+*.current binary
+*.identity binary
