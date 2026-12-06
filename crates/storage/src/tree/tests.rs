@@ -173,10 +173,14 @@ fn a_failed_delete_of_an_obsolete_segment_is_only_logged() {
     assert!(flushed.unwrap());
     assert_eq!(logs.len(), 1, "{logs:?}");
     assert_eq!(logs[0].level, LogLevel::Warn);
+    // `join` puts the OS's separator in the path, `\` on Windows, so the
+    // expected path is joined the same way.
+    let expected = format!(
+        "couldn't delete {}, which the database no longer needs; the next open deletes it: ",
+        dir().join("000001.wal").display()
+    );
     assert!(
-        logs[0].message.starts_with(
-            "couldn't delete db/000001.wal, which the database no longer needs; the next open deletes it: "
-        ),
+        logs[0].message.starts_with(&expected),
         "{}",
         logs[0].message
     );
@@ -200,13 +204,12 @@ fn a_flush_past_the_rotation_size_starts_a_new_manifest() {
         .iter()
         .map(|entry| (entry.level, entry.message.as_str()))
         .collect();
-    assert_eq!(
-        messages,
-        [(
-            LogLevel::Info,
-            "manifest db/MANIFEST-000002 passed 0 bytes; the database now uses db/MANIFEST-000005"
-        )]
+    let expected = format!(
+        "manifest {} passed 0 bytes; the database now uses {}",
+        dir().join(manifest_name(2)).display(),
+        dir().join(manifest_name(5)).display()
     );
+    assert_eq!(messages, [(LogLevel::Info, expected.as_str())]);
     assert!(exists(&*vfs, CURRENT_FILE));
 }
 

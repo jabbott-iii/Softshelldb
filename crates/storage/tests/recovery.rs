@@ -195,6 +195,13 @@ fn logged(logs: &[log::Entry], level: Level) -> Vec<&str> {
         .collect()
 }
 
+/// The message open logs when it deletes `path` for the reason `why`. The
+/// engine joins paths, which puts the OS's separator in them, `\` on
+/// Windows, so the caller passes a path joined the same way.
+fn deleted(path: &Path, why: &str) -> String {
+    format!("deleted {}: {why}", path.display())
+}
+
 #[test]
 fn a_database_reopens_with_every_commit_after_a_clean_close() {
     let vfs = Arc::new(MemVfs::new());
@@ -247,8 +254,8 @@ fn a_database_reopens_with_every_commit_after_a_clean_close() {
     assert_eq!(
         logged(&logs, Level::Info),
         [
-            "deleted db/000001.wal: its commits are in SST files",
-            "deleted db/MANIFEST-000002: `CURRENT` doesn't name it",
+            deleted(&dir().join("000001.wal"), "its commits are in SST files"),
+            deleted(&dir().join("MANIFEST-000002"), "`CURRENT` doesn't name it"),
         ]
     );
     assert!(logged(&logs, Level::Warn).is_empty(), "{logs:?}");
@@ -368,7 +375,8 @@ fn a_torn_tail_is_dropped_logged_and_never_read_again() {
     assert_eq!(
         logged(&logs, Level::Warn),
         [format!(
-            "WAL segment db/000001.wal ends in a torn tail at offset {synced}: replay dropped its last {} bytes",
+            "WAL segment {} ends in a torn tail at offset {synced}: replay dropped its last {} bytes",
+            dir().join("000001.wal").display(),
             kept - synced
         )]
     );
@@ -563,11 +571,14 @@ fn open_deletes_the_files_no_version_needs_and_keeps_the_rest() {
     assert_eq!(
         logged(&logs, Level::Info),
         [
-            "deleted db/tmp/000090.sst: a write never finished it",
-            "deleted db/000001.wal: its commits are in SST files",
-            "deleted db/MANIFEST-000002: `CURRENT` doesn't name it",
-            "deleted db/MANIFEST-000092: `CURRENT` doesn't name it",
-            "deleted db/000091.sst: the manifest doesn't list it",
+            deleted(
+                &dir().join("tmp").join("000090.sst"),
+                "a write never finished it"
+            ),
+            deleted(&dir().join("000001.wal"), "its commits are in SST files"),
+            deleted(&dir().join("MANIFEST-000002"), "`CURRENT` doesn't name it"),
+            deleted(&dir().join("MANIFEST-000092"), "`CURRENT` doesn't name it"),
+            deleted(&dir().join("000091.sst"), "the manifest doesn't list it"),
         ]
     );
     // New files take numbers past every one found.

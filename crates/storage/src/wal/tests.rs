@@ -493,9 +493,14 @@ fn a_segment_is_its_framed_header_then_each_batch() {
 fn writer_debug_shows_where_it_is_and_no_data() {
     let vfs = mem();
     let mut wal = SegmentWriter::create(&vfs, dir(), header(7)).unwrap();
+    // `join` puts the OS's separator in the path, `\` on Windows, so the
+    // expected path is joined the same way.
     assert_eq!(
         format!("{wal:?}"),
-        "SegmentWriter { path: \"db/000007.wal\", number: 7, offset: 39, last: None, .. }"
+        format!(
+            "SegmentWriter {{ path: {:?}, number: 7, offset: 39, last: None, .. }}",
+            path(7)
+        )
     );
     let mut batch = WriteBatch::new(MAX_BATCH_BYTES, &Limits::default());
     batch.put(b"secret", b"hidden").unwrap();
@@ -503,7 +508,10 @@ fn writer_debug_shows_where_it_is_and_no_data() {
     // 39, then a fragment header (7) and the record (12 + 1 + 1 + 6 + 1 + 6).
     assert_eq!(
         format!("{wal:?}"),
-        "SegmentWriter { path: \"db/000007.wal\", number: 7, offset: 73, last: Some(Sequence(3)), .. }"
+        format!(
+            "SegmentWriter {{ path: {:?}, number: 7, offset: 73, last: Some(Sequence(3)), .. }}",
+            path(7)
+        )
     );
 }
 
@@ -839,7 +847,8 @@ fn a_torn_tail_ends_the_newest_segment_and_is_logged() {
         .map(|entry| (entry.level, entry.target.as_str(), entry.message.as_str()))
         .collect();
     let message = format!(
-        "WAL segment db/000001.wal ends in a torn tail at offset {synced}: replay dropped its last {} bytes",
+        "WAL segment {} ends in a torn tail at offset {synced}: replay dropped its last {} bytes",
+        path(1).display(),
         cut_len - synced
     );
     assert_eq!(

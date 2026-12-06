@@ -995,9 +995,14 @@ fn a_new_manifest_replays_to_the_version_set_it_was_made_from() {
     assert_eq!(writer.path(), dir().join("MANIFEST-000016"));
     let size = writer.size();
     assert_eq!(vfs.file_size(writer.path()).unwrap(), size);
+    // `join` puts the OS's separator in the path, `\` on Windows, so the
+    // expected path is joined the same way.
     assert_eq!(
         format!("{writer:?}"),
-        format!("ManifestWriter {{ path: \"db/MANIFEST-000016\", number: 16, size: {size}, .. }}")
+        format!(
+            "ManifestWriter {{ path: {:?}, number: 16, size: {size}, .. }}",
+            dir().join("MANIFEST-000016")
+        )
     );
     let replayed = read_manifest(&vfs, writer.path(), DB, &Limits::default()).unwrap();
     assert_eq!(
@@ -1160,7 +1165,8 @@ fn replay_drops_a_torn_last_edit_and_logs_it() {
             LogLevel::Warn,
             "softshell_storage::manifest",
             format!(
-                "manifest db/MANIFEST-000002 ends in a torn edit at offset {synced}: replay dropped its last {} bytes",
+                "manifest {} ends in a torn edit at offset {synced}: replay dropped its last {} bytes",
+                path.display(),
                 cut_len - synced
             )
         )]
