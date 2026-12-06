@@ -37,8 +37,8 @@ use crate::key::Sequence;
 /// Why a storage operation failed.
 ///
 /// The variants keep apart the kinds of error that a caller handles
-/// differently. Roadmap tasks M3.3 and later add `Halted`, `Locked`,
-/// `Stalled`, and `Closed`, so new variants may come in any release.
+/// differently. Roadmap tasks M3.5 and later add `Locked`, `Stalled`, and
+/// `Closed`, so new variants may come in any release.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum StorageError {
@@ -72,6 +72,16 @@ pub enum StorageError {
     },
     /// A caller passed something the engine doesn't take.
     InvalidInput(InvalidInput),
+    /// Writes are refused, because an earlier write or sync of the WAL
+    /// failed: the engine never retries one, since a retry can report
+    /// success for data that never reached the disk (ADR-0011). Reads go
+    /// on. Reopen the database to recover from the WAL.
+    Halted,
+    /// The OS couldn't start a thread the engine needs, such as the WAL
+    /// syncer that the [`Interval`](crate::commit::SyncPolicy::Interval)
+    /// policy starts. A caller handles it as an I/O error. Nothing was
+    /// written.
+    Thread(std::io::Error),
 }
 
 impl fmt::Display for StorageError {
@@ -105,6 +115,10 @@ impl fmt::Display for StorageError {
                 }
             }
             Self::InvalidInput(input) => write!(f, "invalid input: {input}"),
+            Self::Halted => f.write_str(
+                "writes are halted after an earlier write or sync of the WAL failed; reopen the database",
+            ),
+            Self::Thread(_) => f.write_str("couldn't start a storage engine thread"),
         }
     }
 }
@@ -114,7 +128,8 @@ impl Error for StorageError {
         match self {
             Self::Corruption { detail, .. } => detail.cause(),
             Self::Io(error) => Some(error),
-            Self::Limit { .. } | Self::InvalidInput(_) => None,
+            Self::Thread(error) => Some(error),
+            Self::Limit { .. } | Self::InvalidInput(_) | Self::Halted => None,
         }
     }
 }
@@ -337,6 +352,11 @@ pub enum InvalidInput {
         /// The first sequence number given.
         found: Sequence,
     },
+    /// A commit's [`SyncPolicy::Interval`](crate::commit::SyncPolicy::Interval)
+    /// has a zero interval, which would sync without pause.
+    /// [`SyncPolicy::Always`](crate::commit::SyncPolicy::Always) syncs
+    /// before each commit returns.
+    ZeroInterval,
 }
 
 impl fmt::Display for InvalidInput {
@@ -356,6 +376,7 @@ impl fmt::Display for InvalidInput {
                 f,
                 "a write batch starts at sequence number {found}, which isn't after the memtable's last, {last}"
             ),
+            Self::ZeroInterval => f.write_str("an interval sync policy with an interval of zero"),
         }
     }
 }
@@ -531,12 +552,36 @@ mod tests {
                 },
                 "invalid input: a write batch starts at sequence number 7, which isn't after the memtable's last, 7",
             ),
+            (
+                InvalidInput::ZeroInterval,
+                "invalid input: an interval sync policy with an interval of zero",
+            ),
         ];
         for (input, expected) in cases {
             let err = StorageError::InvalidInput(input);
             assert_eq!(err.to_string(), expected);
             assert!(err.source().is_none());
         }
+    }
+
+    #[test]
+    fn halted_says_to_reopen() {
+        let err = StorageError::Halted;
+        assert_eq!(
+            err.to_string(),
+            "writes are halted after an earlier write or sync of the WAL failed; reopen the database"
+        );
+        assert!(err.source().is_none());
+    }
+
+    #[test]
+    fn a_thread_error_keeps_the_os_error() {
+        let err = StorageError::Thread(std::io::Error::other("out of threads"));
+        assert_eq!(err.to_string(), "couldn't start a storage engine thread");
+        assert_eq!(
+            err.source().map(ToString::to_string),
+            Some("out of threads".to_owned())
+        );
     }
 
     #[test]

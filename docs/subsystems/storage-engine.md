@@ -36,8 +36,8 @@ both lean on `unsafe` code or memory-mapped files in practice, which ADR-0003 ru
 
 ## Modules
 
-M3.1 built `key`, `error`, `batch`, and `wal`, and M3.2 built `memtable`. The task column names the
-task that builds each of the others.
+M3.1 built `key`, `error`, `batch`, and `wal`, M3.2 built `memtable`, and M3.3 built `commit` and
+the write half of `db`. The task column names the task that builds each of the others.
 
 | Module | Provides | Task |
 | :- | :- | :- |
@@ -58,7 +58,9 @@ task that builds each of the others.
 
 ## The public interface
 
-M3.3 builds the write half and M3.6 the read half; M4.4 adds the maintenance calls.
+M3.3 built the write half as sketched here: `open`, `append`, `write`, `snapshot`, `writer_view`,
+and `close`, in the `db` module, with `CommitTicket` and `SyncPolicy` in `commit`. M3.6 builds the
+read half, and M4.4 adds the maintenance calls.
 
 ```rust
 pub struct Storage { /* … */ }
@@ -97,7 +99,30 @@ impl CommitTicket {
 `StorageError` keeps the kinds that "Errors" in [`docs/01-architecture.md`](../01-architecture.md)
 lists apart: `Corruption { file, offset, detail }`, `Io`, `Limit`, `InvalidInput`, `Halted`, and
 `Locked`, plus `Stalled` (a commit waited longer than `stall_timeout`) and `Closed`. M3.1 built the
-first four, which the WAL needs; the `db` module adds the others (M3.3–M4.4).
+first four, which the WAL needs, and M3.3 built `Halted`; the `db` module adds the others
+(M3.5–M4.4). M3.3 also added `Thread(io::Error)`: the OS couldn't start a thread the engine needs,
+such as the WAL syncer, which a caller handles as an I/O error.
+
+The code settles what the sketch left open:
+
+- **Opening, until M3.5:** `open` creates a new database only, as the user chose on December 5,
+  2026. It creates `dir`, gives the database a random ID that it keeps in memory, and starts WAL
+  segment 1. If segment 1 exists, `SegmentWriter::create` fails with `Io` and `AlreadyExists`.
+  M3.5 replaces it with the open that reads `IDENTITY` and recovers. The ID's random bits come from
+  a `Pcg32` seeded by the standard library's `RandomState`, because `OsEntropy` is built on Linux
+  only until M1.3 and M1.4.
+- **Options:** `StorageOptions` has one field so far, `limits`. It is `#[non_exhaustive]`, so later
+  tasks add the rest of "Options" without breaking callers.
+- **Batches and limits:** `append` and `write` take the `WriteBatch` by value. `append` refuses an
+  empty batch, an `Interval` of zero, and any key or value longer than `StorageOptions::limits`
+  allows, before it writes anything. A batch carries the limits it was made with, which can be
+  larger than the engine's, and replay reads the WAL under the engine's: a commit it would refuse
+  would keep the database from opening.
+- **Snapshots:** in M3.3 a `Snapshot` is a sequence number, which `sequence()` returns. M3.6 makes
+  it pin the memtables and adds reads at it.
+- **Closing:** `close(self)` stops the WAL syncer thread, then syncs the WAL, so every commit
+  appended is durable under every policy. Dropping a `Storage` does the same, and logs an error it
+  can't return. A `CommitTicket` still waiting when it closes is served by that final sync.
 
 ## Internal keys and sequence numbers
 
@@ -157,9 +182,9 @@ The code settles what the design above left open:
 
 ## Sync policies and the meaning of durable
 
-M3.3 builds this. Every commit has a durability point. The commit becomes visible to new readers,
-and `CommitTicket::wait` returns, only when that commit and every earlier commit have reached
-theirs, so visibility always advances in commit order.
+Built in M3.3 as described here, in the `commit` module. Every commit has a durability point. The
+commit becomes visible to new readers, and `CommitTicket::wait` returns, only when that commit and
+every earlier commit have reached theirs, so visibility always advances in commit order.
 
 | Policy | Durability point | Survives a process crash | Survives a power loss |
 | :- | :- | :- | :- |
@@ -176,6 +201,20 @@ theirs, so visibility always advances in commit order.
   record.
 - `Interval` and `Never` trade the power-loss guarantee for throughput. The caller chooses them;
   the crash tests check each policy against its row of this table.
+
+The code settles what the table left open:
+
+- **A policy per commit:** `append` and `write` take the policy with each commit, so `SyncPolicy`
+  has no `Default` here. The `sync` row in "Options" is the default the facade applies.
+- **No default interval:** every `Interval` names its `Duration`, as the user chose on December 5,
+  2026, and an interval of zero is refused with `InvalidInput::ZeroInterval`.
+- **The syncer thread:** the first `Interval` commit starts it, named `softshell-wal-syncer`. If
+  the OS can't start it, that commit fails with `Thread` before anything is written. The thread
+  sleeps until the soonest due time among the `Interval` commits not yet synced, where a commit's
+  due time is when it was appended plus its interval, and then syncs. Any sync that covers the last
+  `Interval` commit clears the due time. An interval too long for `Instant::checked_add` sets no
+  due time, so that commit is synced only by another commit's sync or by close. `close` stops
+  the thread and joins it.
 
 ## Write batches and the WAL
 
@@ -311,7 +350,8 @@ A batch record that doesn't decode is `Corruption` at the record's offset with
 
 ## The memtable
 
-Built in M3.2 as described here, in the `memtable` module; M3.3 builds the switch to a new memtable.
+Built in M3.2 as described here, in the `memtable` module. M3.5 builds the switch to a new
+memtable, with flushing; the user moved it there from M3.3 on December 5, 2026.
 The memtable is a persistent B-tree of internal keys (ADR-0009). An insert copies the nodes on the
 path from the root to the changed leaf and shares every other node through `Arc`, so a snapshot of
 the memtable is one `Arc` clone of its root, and a reader keeps a stable view while the writer goes
@@ -370,14 +410,15 @@ The code settles what the design above left open:
 - **The count:** `data_bytes` adds each version's internal key, its user key plus the 8-byte
   trailer, and a put's value. A tombstone of an empty key still counts 8 bytes, so a stream of them
   fills a memtable too. The tree's own nodes aren't counted. Comparing the count with
-  `memtable_bytes` is the write path's job, in M3.3.
+  `memtable_bytes` is the write path's job, from M3.5.
 - **Reads:** `get` returns a tombstone as a version, because it means the key is gone and older
   sources must not be searched. `range` returns every version, whatever its sequence number; the
   merging iterator in M3.6 skips the versions a snapshot can't see.
 
 ## The write path
 
-M3.3 builds this; [`docs/01-architecture.md`](../01-architecture.md#the-write-path) draws it.
+Built in M3.3, in the `commit` module, as described here except where the notes below say
+otherwise; [`docs/01-architecture.md`](../01-architecture.md#the-write-path) draws it.
 
 1. Under the commit queue mutex, `append` assigns sequence numbers, encodes the batch, writes it to
    the active WAL segment, inserts it into the active memtable, and publishes the new memtable root
@@ -389,9 +430,33 @@ M3.3 builds this; [`docs/01-architecture.md`](../01-architecture.md#the-write-pa
 3. The visible sequence number advances, in commit order, past each commit that reached its
    durability point.
 
+The code settles what the steps above left open:
+
+- **Sequence numbers:** the first commit's first operation gets 1, and a batch of n operations
+  takes n consecutive numbers. A batch that doesn't fit at or below `Sequence::MAX` is refused with
+  `InvalidInput::SequenceOutOfRange` before anything is written.
+- **Two locks:** the commit queue mutex guards the WAL writer and the memtable. A second mutex
+  guards the commit progress: the last sequence number appended, synced, and visible, the commits
+  waiting, and the handle that syncs. Code that takes both takes the queue first. The queue mutex
+  is held across the WAL append, which keeps the WAL in commit order, and no mutex is held across a
+  sync.
+- **Two WAL handles:** the `SegmentWriter` appends through one handle, and the leader syncs
+  through a second, opened on the same segment with `Vfs::open_append`, so appends go on while a
+  sync runs. The `Vfs` contract makes this safe: a sync makes every byte appended to the file
+  durable, through any handle ([`platform.md`](platform.md)). The leader takes the sync handle out
+  of the commit progress while it syncs, so at most one sync runs at a time.
+- **Who leads:** any waiting ticket whose commit isn't visible yet, and that finds no sync running,
+  leads one, whatever its own policy. So a `Never` commit waiting behind an `Always` commit whose
+  ticket was dropped still gets the sync it needs. A sync covers every commit appended when it
+  starts, and a sync that ends after a later one never moves the synced number back.
+- **The writer view:** `writer_view` is the last sequence number appended, and `snapshot` the
+  visible one. Publishing the memtable to readers comes with reads, in M3.6.
+- **One memtable and one segment:** M3.3 never switches either. The switch when the memtable's
+  `data_bytes` reaches `memtable_bytes` comes with flushing, in M3.5.
+
 ## Halting on a failed write or sync
 
-M3.3 builds this for the WAL, M3.5 for the manifest and flushes, and M4.1 for compaction.
+Built for the WAL in M3.3. M3.5 builds it for the manifest and flushes, and M4.1 for compaction.
 
 When a write or sync of the WAL or the manifest fails, the engine never retries it: on Linux a
 failed sync can leave pages marked clean, so a retry may report success for data that never
@@ -404,6 +469,12 @@ reached the disk (ADR-0011). The commit that hit the failure returns `Io`. From 
 
 A failed write or sync of an SST during a flush or a compaction halts writes the same way. The
 half-written file is in `tmp/`, nothing references it, and the next open removes it.
+
+In M3.3, a failed WAL append returns `Io` to the commit that hit it, and a failed sync returns `Io`
+to the ticket that led it. Every ticket waiting then, and every later `append`, returns `Halted`,
+under every policy. A mutex poisoned by a panic on another thread halts writes the same way.
+`snapshot` and `writer_view` keep working, and `close` returns `Halted` without syncing. Reopening
+comes with M3.5.
 
 ## SST files
 
@@ -566,7 +637,7 @@ M4.4 builds this.
 
 | Option | Default |
 | :- | :- |
-| `sync` | `SyncPolicy::Always` |
+| `sync` | `SyncPolicy::Always`, applied by the facade; `Storage` takes a policy with each commit |
 | `memtable_bytes` | 64 MiB |
 | `max_immutable_memtables` | 2 |
 | `max_batch_bytes` | 64 MiB |
@@ -615,6 +686,7 @@ seeds from `fuzz/corpus/<target>/`.
 | 3 | `visibility_after_sync`: a `FaultVfs` holds a sync open, and a reader on another thread must not see the commit until it returns | M3.3 |
 | 3 | `group_commit_shares_syncs`: 16 threads commit while the first sync is held; exactly 2 syncs serve the 16 commits | M3.3 |
 | 4 | `halt_on_sync_error` and `halt_on_flush_error`: `FaultVfs` fails one sync or write; every later write returns `Halted`, reads still work, and reopen recovers | M3.3, M3.5 |
+| 3, 4 | The rest of `crates/storage/tests/write_path.rs`: halting after a failed WAL write and a failed `Interval` sync, the syncer's timing, commit order across policies, dropped tickets, close, and a crash after a sync | M3.3 |
 | 5 | `corruption`: flips each byte of each file type in turn, then opens and reads | M3.7 |
 | 5 | Fuzz targets `wal_segment`, `wal_batch`, `sst_block`, `sst_footer`, `sst_file`, `manifest`, `current_file`, and `identity_file` | M3.1, M3.4, M3.5 |
 | 5 | `fixtures_v1`: reads every committed fixture of every version and checks its contents | M3.1, M3.4, M3.5 |

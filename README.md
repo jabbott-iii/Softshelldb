@@ -16,7 +16,7 @@ Rust's standard library.
 **Milestone M0, foundation and guardrails.** The design and the plan
 were written again on December 2, 2026, after the earlier code was
 removed. Roadmap tasks M0.1 through M0.7, M1.1, M1.2, M1.5, M2.1
-through M2.5, M3.1, and M3.2 are ticked: the workspace's 13 crates build, pinned to Rust
+through M2.5, and M3.1 through M3.3 are ticked: the workspace's 13 crates build, pinned to Rust
 1.100.1, with no third-party crates and no `unsafe` code. The foundation
 crate, `softshell-core`, has every module its spec plans: checked byte
 readers, varints, errors, limits, CRC-32C checksums, hashes, a seeded
@@ -46,12 +46,17 @@ write-ahead log that records them, whose segments it replays in order
 after a crash, refusing a segment from another database or format
 version; and the memtable, a copy-on-write B-tree that holds the newest
 writes in memory in key order, whose snapshots never change while the
-writer goes on. The other crates are still stubs. M0.8, the CI workflow on four
+writer goes on. Over them, its write path numbers each commit and makes
+it visible only once it is durable under the sync policy it chose,
+shares one sync among the commits waiting for it (group commit), and
+halts writes after a failed write or sync instead of retrying. The other
+crates are still stubs. M0.8, the CI workflow on four
 runners, waits on its first run from a pull request, and M0.9, which
 publishes the crate names on crates.io, waits on the maintainer. M1.3
 and M1.4, the real filesystem on macOS and Windows, wait on M0.8. The
-next task is M3.3, the storage engine's write path, which first needs a
-decision on whether the `Interval` sync policy has a default interval.
+next task is M3.4: the sorted string table (SST) files that the storage
+engine will write full memtables to, with bloom filters, which let a
+lookup skip a file that can't hold its key.
 The design, the decisions behind it, and the task-by-task plan are in
 [`docs/`](docs):
 

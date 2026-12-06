@@ -19,6 +19,9 @@
 //! commits. Today it has the engine's first layer: sequence numbers and internal keys, write
 //! batches, the write-ahead log (WAL) that records each batch before it is applied, with its
 //! replay after a crash, and the memtable, which holds the newest writes in memory in key order.
+//! Over them, it has the write path: commits numbered in order, synced with group commit under a
+//! choice of sync policies, and visible to snapshots only once durable. Sorted files, reopening a
+//! database, and reads come with later roadmap tasks.
 //!
 //! It depends on `softshell-core`, `softshell-platform`, whose `Vfs` trait is its only way to
 //! files, and `softshell-codec`, whose record framing the WAL uses. It contains no `unsafe` code.
@@ -43,6 +46,10 @@
 //!   [`memtable::MemTable::get`] finds a key's newest version at a sequence number, and
 //!   [`memtable::MemTable::range`] walks the versions of a range of user keys in either
 //!   direction.
+//! - The write path: [`db::Storage`] creates a database and commits batches.
+//!   [`db::Storage::append`] numbers a commit and writes it to the WAL and the memtable, and its
+//!   [`commit::CommitTicket`] waits until the commit is durable, as its [`commit::SyncPolicy`]
+//!   says. [`db::Snapshot`] is the state a reader sees: every commit up to a sequence number.
 //! - Errors: [`error::StorageError`], whose variants keep corruption, I/O, limit, and usage
 //!   errors apart, and [`error::CorruptionDetail`], which says what is wrong with a file.
 //!
@@ -113,10 +120,20 @@
 //! - A [`memtable::MemTable`] takes batches in sequence-number order only: each must start after
 //!   the last number it holds. A clone costs one `Arc` clone and never changes, so a reader thread
 //!   can keep one while the writer goes on applying batches to the original.
-//! - [`batch::WriteBatch`]'s, [`wal::SegmentWriter`]'s, and the memtable types' `Debug`, and every
-//!   error's `Display`, show no byte of a key or a value, so they are safe to log.
+//! - A commit becomes visible only once it and every commit before it are durable, so a
+//!   [`commit::SyncPolicy::Never`] commit behind an unsynced [`commit::SyncPolicy::Always`] one
+//!   waits for that sync. After a failed WAL write or sync, every later commit returns
+//!   [`error::StorageError::Halted`], and the engine never retries the sync (ADR-0011).
+//! - [`db::Storage::open`] creates a new database only, until roadmap task M3.5 adds reopening
+//!   one and recovery. Close it with [`db::Storage::close`], which syncs every commit; dropping
+//!   it does the same but can only log an error.
+//! - [`batch::WriteBatch`]'s, [`wal::SegmentWriter`]'s, the memtable types', and the write
+//!   path's types' `Debug`, and every error's `Display`, show no byte of a key or a value, so they
+//!   are safe to log.
 
 pub mod batch;
+pub mod commit;
+pub mod db;
 pub mod error;
 pub mod key;
 pub mod memtable;

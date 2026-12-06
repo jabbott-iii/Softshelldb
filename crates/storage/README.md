@@ -21,8 +21,13 @@ reads the segments back in order after a crash. It refuses a segment from anothe
 another format version, and tells a torn tail, which a crash leaves at the end of the newest
 segment, apart from corruption. The memtable (roadmap task M3.2) holds the newest writes in memory
 in key order, in a copy-on-write B-tree: a snapshot of it costs one reference-count increment and
-never changes while the writer goes on. The write path, sorted files, and recovery come with the
-rest of milestones M3 and M4, and a later version will be the first published with code. The
+never changes while the writer goes on. The write path (roadmap task M3.3) numbers each commit,
+writes it to the WAL and the memtable, and makes it visible only once it is durable, under a sync
+policy each commit chooses: `Always` syncs before the commit returns, with one sync shared by every
+commit waiting for it (group commit), `Interval` syncs within a set time, and `Never` leaves
+syncing to close. A failed write or sync halts writes instead of retrying. Sorted files, reopening
+a database with recovery, and reads come with the rest of milestones M3 and M4, and a later version
+will be the first published with code. The
 [roadmap](https://github.com/jabbott-iii/softshellDB/blob/main/docs/roadmap.md) tracks the work.
 
 ## Usage

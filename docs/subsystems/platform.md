@@ -68,6 +68,10 @@ pub trait RandomAccessFile: Send + Sync {
 - Nothing is durable until `sync_data`. A created, renamed, or removed file is durable only
   after `sync_dir` on its directory. On NTFS the metadata journal may make it durable sooner;
   `FaultVfs`'s `Ntfs` profile models that, and the engine never relies on it.
+- `sync_data` makes every byte appended to the file durable, through this handle or any other,
+  because the OS's sync acts on the file rather than on the handle. So one thread may sync through
+  a second handle while another appends through the first, as the storage engine's group commit
+  does from M3.3. `FaultVfs` models it, and M1.3 and M1.4 check it on macOS and Windows.
 - `VfsError` names the operation that failed, as an `OpKind`, and its path, plus the target of a
   rename. It keeps the OS's `io::Error` as its source, so the OS error code isn't lost, and
   `kind()` returns `VfsErrorKind::Io` with the `io::ErrorKind`. A lock already held is its own
@@ -149,7 +153,8 @@ M1.1 built `MemVfs`, in the module `mem`, and M1.5 built `FaultVfs`, in the modu
   crates' tests. docs.rs builds with the feature, so the API reference shows it.
 
 Built in M1.5 as sketched here, except that `crash` returns a `Result`: it rewrites the wrapped
-`Vfs`, which can fail on a real disk.
+`Vfs`, which can fail on a real disk. M3.3 added `hold_sync`, for the storage engine's
+group-commit tests.
 
 ```rust
 pub struct FaultVfs { /* the wrapped Vfs, a copy of each file, durable names, a schedule */ }
@@ -159,6 +164,12 @@ impl FaultVfs {
     pub fn crash(&self, tear: Tear) -> Result<(), VfsError>; // drop or tear unsynced writes
     pub fn fail_at(&self, op: OpKind, nth: u64, kind: io::ErrorKind);
     pub fn op_count(&self) -> u64;                           // operations so far, for crash points
+    pub fn hold_sync(&self, nth: u64) -> SyncHold;           // M3.3: hold a sync until released
+}
+
+impl SyncHold {
+    pub fn wait_reached(&self, timeout: Duration) -> bool;    // has the held sync started?
+    pub fn release(self);                                    // let it go on; dropping does too
 }
 
 pub enum DirProfile { Unix, Ntfs }
@@ -176,6 +187,8 @@ impl Tear { pub const SECTOR: u32 = 512; }
 - `fail_at` makes the `nth` call of one kind of operation fail with the given error, so tests
   can check ADR-0011's rule that a failed sync halts writes.
 - `op_count` lets `cargo xtask crash --exhaustive` crash once at each operation in turn.
+- `hold_sync` makes the `nth` `sync_data` wait until the test releases it, so a test can hold a
+  sync open while other threads commit, and count how many syncs serve them.
 
 The code settles what the sketch leaves open:
 
@@ -200,7 +213,10 @@ The code settles what the sketch leaves open:
   touches it is durable, with its contents then.
 - `FaultVfs` holds one lock from the start of each operation to its end, so operations and
   crashes happen one at a time. Only `read_exact_at` releases it before reading, so many threads
-  still read at once.
+  still read at once, and a held sync releases it while it waits, so other operations go on.
+- `hold_sync`'s `nth` counts `sync_data` calls on any file, from 1, the next one. A held sync is
+  counted in `op_count` when it is made, and once released it goes on as any other sync: it fails
+  if `fail_at` scheduled it, or if a crash came while it waited.
 
 ## OS-seeded randomness
 
@@ -260,7 +276,8 @@ impl softshell_core::id::Entropy for OsEntropy { /* fill(&mut self, buf) */ }
   directory sync after a rename fails, and a lock that leaves the lock file's contents alone.
 - `fault::tests` checks the rest of `FaultVfs`: a failure of each kind of operation, stale
   handles and released locks after a crash, files that were in the wrapped `Vfs` first, a rename
-  durable in only one directory, and `op_count`. `fault::tests::random_steps_match_a_model` runs
+  durable in only one directory, `op_count`, held syncs, and a sync through a second handle.
+  `fault::tests::random_steps_match_a_model` runs
   random creates, appends, syncs, removes, renames, and crashes, under both profiles and with both
   kinds of `Tear`, against a model of what each name and file should hold after each step.
 - What a test can't observe, such as whether a sync reached the drive's stable storage, M1.3 and

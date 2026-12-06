@@ -174,7 +174,10 @@ pub trait WritableFile: Send {
     fn append(&mut self, bytes: &[u8]) -> Result<(), VfsError>;
 
     /// Makes the file's contents so far, and the size needed to read them,
-    /// durable.
+    /// durable: every byte appended to the file, through this handle or any
+    /// other, as the OS's sync acts on the file rather than the handle. So
+    /// one thread may sync through a second handle while another appends
+    /// through the first.
     ///
     /// # Errors
     ///

@@ -474,6 +474,10 @@ durable), and ADR-0018 (our own test tools).
   - Note (from M1.5): 2026-12-04: two more `cfg` lines name Linux for `OsVfs`'s sake:
     `parent_dir` in `crates/platform/src/vfs.rs`, and the `fault_over_os_vfs` run in
     `tests/conformance.rs`. Widen them with the others.
+  - Note (from M3.3): 2026-12-05: the storage engine syncs the WAL through a second handle on
+    the segment while appends go on through the first, which the `Vfs` contract allows: a sync
+    makes every byte appended to the file durable, through any handle (`WritableFile::sync_data`
+    in `crates/platform/src/vfs.rs`). Check that this holds for `F_FULLFSYNC` on macOS.
   - Depends: M1.2, M0.8
   - Decide first: if the pinned standard library doesn't issue `F_FULLFSYNC`, or `sync_all` on a
     directory fails on APFS, how does the engine reach durability on macOS without `unsafe`? Stop
@@ -499,6 +503,10 @@ durable), and ADR-0018 (our own test tools).
     `std::os::unix::fs::FileExt`; the Windows half needs its own `read_exact_at` over `seek_read`
     and its own `sync_dir`. `parent_dir` and the check that refuses reads ending past `i64::MAX`
     don't depend on the OS. Widen the same `cfg` lines that M1.3 widens.
+  - Note (from M3.3): 2026-12-05: the storage engine syncs the WAL through a second handle on
+    the segment while appends go on through the first, which the `Vfs` contract allows: a sync
+    makes every byte appended to the file durable, through any handle (`WritableFile::sync_data`
+    in `crates/platform/src/vfs.rs`). Check that this holds for `FlushFileBuffers` on Windows.
   - Depends: M1.2, M0.8
   - Decide first: if `FlushFileBuffers` on a directory opened with `FILE_FLAG_BACKUP_SEMANTICS`
     fails or doesn't make a rename durable, should `sync_dir` rely on NTFS's journal, or should
@@ -882,7 +890,7 @@ durable), ADR-0016 (checksums and versioned formats), and ADR-0018 (our own test
       snapshot never changes.
   - Verify: `cargo test -p softshell-storage --offline --locked` (expect every result `ok`)
 
-- [ ] **M3.3 — storage: the write path, group commit, and snapshots**
+- [x] **M3.3 — storage: the write path, group commit, and snapshots**
   - Note (from M1.5): 2026-12-04: `visibility_after_sync` needs a `FaultVfs` that holds a sync
     open, and M1.5 built none: it has `crash`, `fail_at`, and `op_count`. `FaultVfs` holds its
     state lock for the whole of every operation but `read_exact_at`. A held sync must release
@@ -900,6 +908,24 @@ durable), ADR-0016 (checksums and versioned formats), and ADR-0018 (our own test
     `SegmentWriter::append`, `apply` can fail only with `InvalidInput::SequenceNotAfter`, which a
     commit step that numbers each batch after the last one never triggers. Compare
     `MemTable::data_bytes` with `memtable_bytes` to start a new memtable.
+  - Note: 2026-12-05: the user decided three questions. `SyncPolicy::Interval` has no default:
+    every caller passes its `Duration`, and a zero duration is invalid input. Until M3.5, open
+    only creates a database: it makes the directory, gives the database a random ID held in
+    memory, and starts WAL segment 1, failing if that segment exists. And switching to a new
+    memtable and WAL segment when the memtable fills moves to M3.5, with flushing (the user's
+    choice), so M3.3 keeps one memtable and one segment.
+  - Note: 2026-12-05: built and verified on Linux x86_64 with rustc 1.100.1.
+    `cargo test -p softshell-storage --offline --locked` passed 124 tests and doc tests, 15 of
+    them in `tests/write_path.rs`, and `cargo xtask ci` passed all 9 checks. `tests/write_path.rs`
+    ran 200 more times, 100 of them pinned to one CPU with `taskset -c 0`, with no failure.
+  - Note: 2026-12-05: `FaultVfs::hold_sync(nth)` in `softshell-platform` holds the `nth`
+    `sync_data` open with `FaultVfs`'s lock released, as M1.5's note asked. The group-commit leader
+    syncs through a second handle on the segment, from `Vfs::open_append`, so appends go on during
+    a sync, and the `Vfs` contract now says a sync covers bytes appended through any handle. The
+    writer view is a sequence number, not the memtable clone that M3.2's note suggests, because
+    nothing reads the memtable through `Storage` until M3.6. The notes under "Sync policies and the
+    meaning of durable", "The write path", and "Halting on a failed write or sync" in
+    [`subsystems/storage-engine.md`](subsystems/storage-engine.md) record the rest.
   - Depends: M3.1, M3.2
   - Decide first: should `SyncPolicy::Interval` have a default interval, or must every caller
     pass one?
@@ -951,6 +977,17 @@ durable), ADR-0016 (checksums and versioned formats), and ADR-0018 (our own test
     stop replaying that segment, for example by flushing what it replayed and recording a
     `log_number` past it, before the new segment exists. A newer segment makes it an earlier one,
     and its torn tail `Corruption`.
+  - Note (from M3.3): 2026-12-05: the user moved switching to a new memtable and WAL segment, when
+    the active memtable's `data_bytes` reaches `memtable_bytes`, here from M3.3, to build and test
+    it with flushing (the user's choice). M3.3's `Storage::open` only creates a database, with a
+    random ID held in memory and WAL segment 1; this task replaces it with the full open.
+  - Note (from M3.3): 2026-12-05: `commit::Shared` holds a second handle on the active segment,
+    from `Vfs::open_append`, which the group-commit leader syncs through. A new segment needs a new
+    sync handle. A sync covers every commit appended when it started, so the switch waits for a
+    sync running on the old handle, syncs the old segment, and only then puts in the new handle.
+    The random database ID comes from a `Pcg32` seeded by `RandomState`, because
+    `OsEntropy` is built on Linux only; once M1.3 and M1.4 build it on macOS and Windows,
+    `IDENTITY`'s ID can come from it. `StorageOptions` has only `limits` so far.
   - Depends: M3.3, M3.4
   - Do:
     - Build the manifest, `CURRENT`, `IDENTITY`, `LOCK`, flushing, and recovery on open, as
@@ -971,6 +1008,10 @@ durable), ADR-0016 (checksums and versioned formats), and ADR-0018 (our own test
     `Iter` of `Entry` values that borrow the memtable. So the merging iterator keeps its own clone
     of each memtable, skips versions newer than the snapshot, and calls `.rev()` for a reverse scan.
     `MemTable::get` returns a tombstone as an `Entry`, which ends the search of older sources.
+  - Note (from M3.3): 2026-12-05: `Snapshot` holds only a sequence number: `snapshot` returns the
+    visible one, and `writer_view` the last one appended. The active memtable sits in the commit
+    queue mutex in `commit::Shared`, so making a snapshot pin the memtables, and publishing a clone
+    of the active one after each append as M3.2's note suggests, is this task's.
   - Depends: M3.5
   - Do:
     - Build `Storage::get` and `Storage::iter` over a merging iterator, forward and reverse, as
@@ -1162,6 +1203,9 @@ ADR-0012 (one ordered key space and the catalog), and ADR-0019 (standard-library
   - Verify: `cargo test -p softshell-txn --offline --locked` (expect every result `ok`)
 
 - [ ] **M5.3 — txn + bench: commit pipelining and the durable-commit budget**
+  - Note (from M3.3): 2026-12-05: `FaultVfs::hold_sync(nth)` holds the `nth` `sync_data` open
+    until the test releases it, with `FaultVfs`'s lock released so other threads' operations go
+    on, for `pipelining_order`. `SyncHold::wait_reached` tells the test when the held sync starts.
   - Depends: M5.2, M4.5
   - Do:
     - Release the writer lock before the sync, as "Commit pipelining and the durable-commit

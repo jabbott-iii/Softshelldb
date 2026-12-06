@@ -33,7 +33,8 @@ use std::ffi::OsString;
 use std::fmt;
 use std::io;
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
+use std::time::Duration;
 
 use crate::error::{VfsError, VfsErrorKind};
 use crate::vfs::{FileLock, OpKind, RandomAccessFile, Vfs, WritableFile, parent_dir};
@@ -53,6 +54,9 @@ use crate::vfs::{FileLock, OpKind, RandomAccessFile, Vfs, WritableFile, parent_d
 ///   third [`WritableFile::sync_data`].
 /// - [`op_count`](FaultVfs::op_count) counts the operations so far, so a
 ///   test can fail or crash at each one in turn.
+/// - [`hold_sync`](FaultVfs::hold_sync) holds a chosen
+///   [`WritableFile::sync_data`] open until the test lets it go, so a test
+///   can check what other threads see while a sync is in progress.
 ///
 /// A crash also ends the simulated process. Every handle opened before it
 /// fails from then on, and every lock taken before it is released, as the
@@ -302,6 +306,55 @@ impl FaultVfs {
         lock(&self.state).ops
     }
 
+    /// Holds the `nth` [`WritableFile::sync_data`] call from now on open:
+    /// the thread that makes it waits, before the sync starts, until the
+    /// returned [`SyncHold`] is released or dropped. `nth` counts from 1,
+    /// the next sync, across every file, as [`fail_at`](Self::fail_at)
+    /// counts [`OpKind::SyncData`].
+    ///
+    /// While the thread waits, `FaultVfs`'s lock is free, so other threads'
+    /// operations go on, appends to the same file included. The held call
+    /// counts in [`op_count`](Self::op_count) when it is made. A failure
+    /// that `fail_at` scheduled for it, or a [`crash`](Self::crash) while
+    /// it waits, takes effect once it is released. If the hold is released
+    /// before the call is made, the call doesn't wait.
+    ///
+    /// ```
+    /// use std::path::Path;
+    /// use std::thread;
+    /// use std::time::Duration;
+    ///
+    /// use softshell_platform::fault::{DirProfile, FaultVfs};
+    /// use softshell_platform::mem::MemVfs;
+    /// use softshell_platform::vfs::Vfs;
+    ///
+    /// let vfs = FaultVfs::new(MemVfs::new(), DirProfile::Unix);
+    /// vfs.create_dir_all(Path::new("db"))?;
+    /// let mut wal = vfs.create_new(Path::new("db/000001.wal"))?;
+    /// wal.append(b"commit 1;")?;
+    ///
+    /// let hold = vfs.hold_sync(1);
+    /// let syncer = thread::spawn(move || wal.sync_data());
+    /// assert!(hold.wait_reached(Duration::from_secs(10)));
+    /// // The sync hasn't started: nothing is durable yet.
+    /// hold.release();
+    /// syncer.join().map_err(|_| "the syncing thread panicked")??;
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    ///
+    /// # Panics
+    ///
+    /// If `nth` is 0.
+    pub fn hold_sync(&self, nth: u64) -> SyncHold {
+        assert!(nth > 0, "`nth` counts from 1, the next sync");
+        let gate = Arc::new(Gate::default());
+        lock(&self.state).holds.push(PendingHold {
+            remaining: nth,
+            gate: Arc::clone(&gate),
+        });
+        SyncHold { gate }
+    }
+
     /// Counts one operation of kind `op` on `path`, and fails it if a
     /// failure is due. The lock is held until the operation is done, so
     /// operations and crashes happen one at a time.
@@ -456,6 +509,91 @@ impl fmt::Debug for FaultVfs {
     }
 }
 
+/// A [`WritableFile::sync_data`] call that [`FaultVfs::hold_sync`] holds
+/// open. [`release`](Self::release) lets it go on, and so does dropping
+/// the hold.
+#[must_use = "dropping a `SyncHold` releases it at once"]
+pub struct SyncHold {
+    gate: Arc<Gate>,
+}
+
+impl SyncHold {
+    /// Waits until a thread is held at this sync, for at most `timeout`,
+    /// and returns whether one is.
+    pub fn wait_reached(&self, timeout: Duration) -> bool {
+        let state = lock(&self.gate.state);
+        let (state, _) = self
+            .gate
+            .changed
+            .wait_timeout_while(state, timeout, |state| *state == GateState::Armed)
+            .unwrap_or_else(PoisonError::into_inner);
+        *state == GateState::Reached
+    }
+
+    /// Lets the held sync go on, or the sync to come not wait at all.
+    pub fn release(self) {
+        // `Drop` releases the gate.
+    }
+}
+
+impl Drop for SyncHold {
+    fn drop(&mut self) {
+        *lock(&self.gate.state) = GateState::Released;
+        self.gate.changed.notify_all();
+    }
+}
+
+impl fmt::Debug for SyncHold {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SyncHold")
+            .field("state", &*lock(&self.gate.state))
+            .finish()
+    }
+}
+
+/// Where a [`SyncHold`] stands, shared with the thread it holds.
+#[derive(Default)]
+struct Gate {
+    state: Mutex<GateState>,
+    changed: Condvar,
+}
+
+impl Gate {
+    /// Called by the held thread: marks the gate reached, then waits until
+    /// it is released.
+    fn pass(&self) {
+        let mut state = lock(&self.state);
+        if *state == GateState::Armed {
+            *state = GateState::Reached;
+            self.changed.notify_all();
+        }
+        while *state != GateState::Released {
+            state = self
+                .changed
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum GateState {
+    /// No thread has reached the sync yet.
+    #[default]
+    Armed,
+    /// A thread waits at it.
+    Reached,
+    /// The hold is released: the sync goes on, or won't wait.
+    Released,
+}
+
+/// A hold that [`FaultVfs::hold_sync`] scheduled.
+struct PendingHold {
+    /// The syncs until it holds one, the held one included: at least 1.
+    remaining: u64,
+    gate: Arc<Gate>,
+}
+
 /// How `FaultVfs` names a path: its components without `.`, so `./db/a`
 /// and `db/a` are one key.
 fn key(path: &Path) -> PathBuf {
@@ -507,6 +645,8 @@ struct State {
     /// The operations so far.
     ops: u64,
     schedule: Vec<Scheduled>,
+    /// The holds that haven't reached their sync yet.
+    holds: Vec<PendingHold>,
     /// Each lock taken since the last crash, if its caller still holds it.
     locks: Vec<Weak<LockSlot>>,
 }
@@ -544,6 +684,22 @@ impl State {
             Some(kind) => Err(io::Error::new(kind, "injected by FaultVfs")),
             None => Ok(()),
         }
+    }
+
+    /// Counts one sync for every pending hold, and returns the gate of the
+    /// first hold due on it, if one is. Two holds due on one sync hold it
+    /// once, until the first scheduled is released.
+    fn take_hold(&mut self) -> Option<Arc<Gate>> {
+        let mut due = None;
+        self.holds.retain_mut(|hold| {
+            hold.remaining = hold.remaining.saturating_sub(1);
+            if hold.remaining > 0 {
+                return true;
+            }
+            due.get_or_insert_with(|| Arc::clone(&hold.gate));
+            false
+        });
+        due
     }
 
     /// Fails if a crash happened since a handle opened in `epoch`.
@@ -682,20 +838,30 @@ impl Image {
     }
 }
 
-/// Counts one operation of kind `op` by a handle opened in `epoch`, and
-/// fails it if a failure is due or a crash has happened since.
+/// Counts one operation of kind `op` by a handle opened in `epoch`, waits
+/// with the lock released if a [`SyncHold`] holds it, and then fails it if
+/// a failure is due or a crash has happened since.
 fn start<'s>(
     state: &'s Mutex<State>,
     epoch: u64,
     path: &Path,
     op: OpKind,
 ) -> Result<MutexGuard<'s, State>, VfsError> {
-    let mut state = lock(state);
-    state
-        .begin(op)
-        .and_then(|()| state.check_epoch(epoch))
+    let mut guard = lock(state);
+    let due = guard.begin(op);
+    let hold = if op == OpKind::SyncData {
+        guard.take_hold()
+    } else {
+        None
+    };
+    if let Some(gate) = hold {
+        drop(guard);
+        gate.pass();
+        guard = lock(state);
+    }
+    due.and_then(|()| guard.check_epoch(epoch))
         .map_err(|error| VfsError::io(op, path, error))?;
-    Ok(state)
+    Ok(guard)
 }
 
 struct FaultWritableFile {
@@ -1302,6 +1468,144 @@ mod tests {
         let reader = vfs.open_read(&db("b")).unwrap();
         reader.read_exact_at(0, &mut [0; 1]).unwrap();
         assert_eq!((reader.len(), vfs.op_count()), (1, 12));
+    }
+
+    /// How long a test waits for another thread before it fails.
+    const WAIT: Duration = Duration::from_secs(10);
+
+    /// Syncs `file` on a new thread, and returns a receiver of the result.
+    fn sync_on_a_thread(
+        mut file: Box<dyn WritableFile>,
+    ) -> std::sync::mpsc::Receiver<Result<(), VfsError>> {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || sender.send(file.sync_data()));
+        receiver
+    }
+
+    #[test]
+    fn a_held_sync_waits_until_released_while_other_operations_go_on() {
+        let vfs = fault_vfs(DirProfile::Unix);
+        let path = db("a");
+        let mut file = vfs.create_new(&path).unwrap();
+        vfs.sync_dir(Path::new("db")).unwrap();
+        file.append(b"one;").unwrap();
+
+        let hold = vfs.hold_sync(1);
+        assert_eq!(format!("{hold:?}"), "SyncHold { state: Armed }");
+        let synced = sync_on_a_thread(file);
+        assert!(hold.wait_reached(WAIT));
+        assert_eq!(format!("{hold:?}"), "SyncHold { state: Reached }");
+        assert!(synced.try_recv().is_err(), "the held sync returned");
+        // The lock is free: a second handle appends to the same file.
+        let mut second = vfs.open_append(&path).unwrap();
+        second.append(b"two;").unwrap();
+        assert_eq!(vfs.file_size(&path).unwrap(), 8);
+        // The held sync counted when it was made: `create_dir_all`,
+        // `create_new`, `sync_dir`, `append`, the sync, `open_append`,
+        // `append`, and `file_size`.
+        assert_eq!(vfs.op_count(), 8);
+
+        hold.release();
+        synced.recv_timeout(WAIT).unwrap().unwrap();
+        // It started after both appends, so it made both durable.
+        vfs.crash(Tear::DropAll).unwrap();
+        assert_eq!(contents(&vfs, &path).unwrap(), b"one;two;");
+    }
+
+    #[test]
+    fn a_held_sync_fails_after_release_when_scheduled_or_crashed() {
+        let vfs = fault_vfs(DirProfile::Unix);
+        let path = db("a");
+        let full = VfsErrorKind::Io(io::ErrorKind::StorageFull);
+
+        let mut file = vfs.create_new(&path).unwrap();
+        vfs.sync_dir(Path::new("db")).unwrap();
+        file.append(b"x").unwrap();
+        vfs.fail_at(OpKind::SyncData, 1, io::ErrorKind::StorageFull);
+        let hold = vfs.hold_sync(1);
+        let synced = sync_on_a_thread(file);
+        assert!(hold.wait_reached(WAIT));
+        hold.release();
+        assert_fails(
+            synced.recv_timeout(WAIT).unwrap(),
+            OpKind::SyncData,
+            &path,
+            full,
+        );
+
+        // A crash while the sync waits makes it fail as a stale handle.
+        let mut file = vfs.open_append(&path).unwrap();
+        file.append(b"y").unwrap();
+        let hold = vfs.hold_sync(1);
+        let synced = sync_on_a_thread(file);
+        assert!(hold.wait_reached(WAIT));
+        vfs.crash(Tear::DropAll).unwrap();
+        drop(hold);
+        assert_fails(
+            synced.recv_timeout(WAIT).unwrap(),
+            OpKind::SyncData,
+            &path,
+            STALE,
+        );
+        // Neither sync made `x` or `y` durable.
+        assert_eq!(contents(&vfs, &path).unwrap(), b"");
+    }
+
+    #[test]
+    fn a_hold_counts_syncs_from_the_next_one_across_files() {
+        let vfs = fault_vfs(DirProfile::Unix);
+        let mut a = vfs.create_new(&db("a")).unwrap();
+        let b = vfs.create_new(&db("b")).unwrap();
+
+        let hold = vfs.hold_sync(2);
+        // A sync of `dir` isn't a `sync_data`, and doesn't count.
+        vfs.sync_dir(Path::new("db")).unwrap();
+        a.sync_data().unwrap();
+        assert!(!hold.wait_reached(Duration::ZERO));
+        let synced = sync_on_a_thread(b);
+        assert!(hold.wait_reached(WAIT));
+        hold.release();
+        synced.recv_timeout(WAIT).unwrap().unwrap();
+
+        // Two holds due on one sync hold it until the first is released.
+        let first = vfs.hold_sync(1);
+        let second = vfs.hold_sync(1);
+        let synced = sync_on_a_thread(a);
+        assert!(first.wait_reached(WAIT));
+        assert!(!second.wait_reached(Duration::ZERO));
+        first.release();
+        synced.recv_timeout(WAIT).unwrap().unwrap();
+
+        // A hold released before its sync is made doesn't hold it.
+        vfs.hold_sync(1).release();
+        let synced = sync_on_a_thread(vfs.open_append(&db("a")).unwrap());
+        synced.recv_timeout(WAIT).unwrap().unwrap();
+        drop(second);
+    }
+
+    #[test]
+    #[should_panic(expected = "`nth` counts from 1, the next sync")]
+    fn hold_sync_refuses_zero() {
+        let _hold = fault_vfs(DirProfile::Unix).hold_sync(0);
+    }
+
+    #[test]
+    fn a_sync_through_any_handle_makes_the_whole_file_durable() {
+        for profile in PROFILES {
+            let vfs = fault_vfs(profile);
+            let path = db("a");
+            let mut writer = vfs.create_new(&path).unwrap();
+            vfs.sync_dir(Path::new("db")).unwrap();
+            let mut syncer = vfs.open_append(&path).unwrap();
+            writer.append(b"appended through the first handle").unwrap();
+            syncer.sync_data().unwrap();
+            writer.append(b"; not synced").unwrap();
+            vfs.crash(Tear::DropAll).unwrap();
+            assert_eq!(
+                contents(&vfs, &path).unwrap(),
+                b"appended through the first handle"
+            );
+        }
     }
 
     #[test]

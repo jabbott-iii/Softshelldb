@@ -1,0 +1,544 @@
+// Copyright 2026 Joseph Anthony Abbott III
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! The commit step: sequence numbers, the commit queue, group commit, and
+//! the visible sequence number.
+//!
+//! A commit goes through two stages. Appending it, under the commit queue's
+//! lock, gives its operations the next sequence numbers, writes its batch
+//! to the WAL, and applies it to the memtable. Then it waits for its
+//! durability point, which its [`SyncPolicy`] sets. The visible sequence
+//! number, which readers' snapshots take, advances past a commit only once
+//! that commit and every one before it have reached their durability
+//! points, so visibility follows commit order (ADR-0011, a commit is
+//! visible only after it is durable).
+//!
+//! Group commit: no thread syncs the WAL on a schedule for
+//! [`SyncPolicy::Always`] commits. The first waiting [`CommitTicket`] that
+//! finds no sync running becomes the leader. It syncs once, through a
+//! second handle on the WAL segment, so appends go on while it syncs, and
+//! that one sync covers every commit appended before it started. The other
+//! waiters sleep until it is done. A failed write or sync is never retried:
+//! it halts writes until the database is reopened.
+
+#![deny(clippy::indexing_slicing, clippy::arithmetic_side_effects)]
+
+#[cfg(test)]
+mod tests;
+
+use std::collections::VecDeque;
+use std::fmt;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use softshell_core::error::Chain;
+use softshell_core::limits::Limits;
+use softshell_core::log;
+use softshell_platform::vfs::WritableFile;
+
+use crate::batch::WriteBatch;
+use crate::error::{InvalidInput, Measure, StorageError};
+use crate::key::Sequence;
+use crate::memtable::MemTable;
+use crate::wal::SegmentWriter;
+
+/// When a commit is durable: the point it must reach before it becomes
+/// visible and its [`CommitTicket::wait`] returns.
+///
+/// Each commit chooses its own policy. Whatever it chooses, it becomes
+/// visible only after every commit before it, and recovery restores a
+/// prefix of the commit order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SyncPolicy {
+    /// Durable once a WAL sync that covers the commit returns, so it
+    /// survives a power loss. Group commit shares one sync among every
+    /// commit waiting for it.
+    Always,
+    /// Durable once its batch is written to the WAL file, which survives a
+    /// process crash. A syncer thread then syncs the WAL within this
+    /// interval, so a power loss can lose the commits of about the last
+    /// interval. The interval must not be zero. One too long for
+    /// [`Instant`] to hold never fires, and the commit is synced by the
+    /// next sync that covers it.
+    Interval(Duration),
+    /// Durable once its batch is written to the WAL file, which survives a
+    /// process crash. Nothing syncs it but a later sync that covers it,
+    /// such as the one at close, so a power loss can lose any commit since
+    /// the last sync.
+    Never,
+}
+
+/// A commit that has been appended, and that [`wait`](Self::wait) waits
+/// on until it is durable and visible.
+///
+/// Dropping a ticket doesn't undo the commit: its batch is in the WAL, and
+/// it becomes visible once a later sync covers it, such as the one that
+/// the next waiting commit leads.
+#[must_use = "a commit isn't acknowledged until its ticket's `wait` returns"]
+pub struct CommitTicket {
+    shared: Arc<Shared>,
+    /// The sequence number of the commit's last operation.
+    last: Sequence,
+}
+
+impl CommitTicket {
+    /// Blocks until this commit and every one before it have reached their
+    /// durability points, and returns the commit's last sequence number,
+    /// which is then visible. Under [`SyncPolicy::Always`], or behind an
+    /// earlier `Always` commit, the first waiter that finds no sync running
+    /// syncs the WAL for every waiter.
+    ///
+    /// # Errors
+    ///
+    /// - [`StorageError::Io`] when the sync this call led failed. Writes
+    ///   are then halted.
+    /// - [`StorageError::Halted`] when writes halted before the commit
+    ///   became visible.
+    pub fn wait(self) -> Result<Sequence, StorageError> {
+        let shared = &*self.shared;
+        let mut progress = lock(&shared.progress)?;
+        loop {
+            if progress.visible >= self.last {
+                return Ok(self.last);
+            }
+            if progress.halted {
+                return Err(StorageError::Halted);
+            }
+            // A commit at or before `last` is waiting for a sync, because
+            // the others reach their durability points when appended.
+            progress = match progress.sync_file.take() {
+                Some(file) => shared.lead_sync(progress, file)?,
+                None => wait(&shared.changed, progress)?,
+            };
+        }
+    }
+}
+
+impl fmt::Debug for CommitTicket {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CommitTicket")
+            .field("last", &self.last)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The commit state that a storage engine, its tickets, and its WAL syncer
+/// share.
+///
+/// Lock order: `queue`, then `progress`. No lock is held across a file
+/// operation except `queue`, across the WAL append.
+pub(crate) struct Shared {
+    /// The limits every key and value must fit, so that replay reads back
+    /// every batch the engine writes.
+    limits: Limits,
+    /// The commit queue: the active WAL segment and memtable.
+    queue: Mutex<Queue>,
+    /// Where each commit stands between its append and its visibility.
+    progress: Mutex<Progress>,
+    /// Signaled when a sync ends, or writes halt.
+    changed: Condvar,
+    /// Signaled when the syncer's deadline comes sooner, or it must stop.
+    syncer_wake: Condvar,
+    /// The WAL syncer thread, once a [`SyncPolicy::Interval`] commit has
+    /// started it. Taken by no other lock.
+    syncer: Mutex<Option<JoinHandle<()>>>,
+}
+
+/// What appending changes.
+struct Queue {
+    wal: SegmentWriter,
+    memtable: MemTable,
+}
+
+/// Where the appended commits stand.
+struct Progress {
+    /// A second handle on the WAL segment, which syncs it. A sync leader
+    /// takes it out while it syncs, so `None` means a sync is running.
+    sync_file: Option<Box<dyn WritableFile>>,
+    /// The last sequence number appended to the WAL.
+    appended: Sequence,
+    /// The last sequence number that a successful sync covers.
+    synced: Sequence,
+    /// The visible sequence number: every commit up to it has reached its
+    /// durability point.
+    visible: Sequence,
+    /// The commits after `visible`, in commit order.
+    pending: VecDeque<Pending>,
+    /// The last sequence number of the last [`SyncPolicy::Interval`]
+    /// commit.
+    interval_last: Sequence,
+    /// When the syncer must sync, while an `Interval` commit isn't synced.
+    deadline: Option<Instant>,
+    /// A write or sync failed: refuse every write.
+    halted: bool,
+    /// The syncer thread must return.
+    stopping: bool,
+}
+
+/// A commit that isn't visible yet.
+#[derive(Clone, Copy, Debug)]
+struct Pending {
+    /// Its last sequence number.
+    last: Sequence,
+    /// Whether its durability point is a sync, or it reached it when
+    /// appended.
+    needs_sync: bool,
+}
+
+impl Shared {
+    /// The commit state for a new WAL segment `wal`, which `sync_file`, a
+    /// second handle on the same file, syncs, and an empty memtable.
+    pub(crate) fn new(
+        wal: SegmentWriter,
+        sync_file: Box<dyn WritableFile>,
+        limits: Limits,
+    ) -> Self {
+        Self {
+            limits,
+            queue: Mutex::new(Queue {
+                wal,
+                memtable: MemTable::new(),
+            }),
+            progress: Mutex::new(Progress {
+                sync_file: Some(sync_file),
+                appended: Sequence::ZERO,
+                synced: Sequence::ZERO,
+                visible: Sequence::ZERO,
+                pending: VecDeque::new(),
+                interval_last: Sequence::ZERO,
+                deadline: None,
+                halted: false,
+                stopping: false,
+            }),
+            changed: Condvar::new(),
+            syncer_wake: Condvar::new(),
+            syncer: Mutex::new(None),
+        }
+    }
+
+    /// Appends `batch` as the next commit, under `policy`, and returns its
+    /// ticket. See [`Storage::append`](crate::db::Storage::append).
+    pub(crate) fn append(
+        self: &Arc<Self>,
+        batch: &WriteBatch,
+        policy: SyncPolicy,
+    ) -> Result<CommitTicket, StorageError> {
+        check(batch, policy, &self.limits)?;
+        if let SyncPolicy::Interval(_) = policy {
+            self.start_syncer()?;
+        }
+        let mut queue = lock(&self.queue)?;
+        if lock(&self.progress)?.halted {
+            return Err(StorageError::Halted);
+        }
+        let held = queue.memtable.last_sequence();
+        let numbers = held
+            .checked_add(1)
+            .and_then(|first| Some((first, batch.last_sequence(first)?)));
+        let Some((first, last)) = numbers else {
+            // Only after 2^56 − 1 operations. When `held` is the last
+            // number there is, the batch's numbers would start past it, so
+            // the error counts from `held`, one operation more.
+            let (first, count) = match held.checked_add(1) {
+                Some(first) => (first, batch.len()),
+                None => (held, batch.len().saturating_add(1)),
+            };
+            return Err(StorageError::InvalidInput(
+                InvalidInput::SequenceOutOfRange { first, count },
+            ));
+        };
+        // `check` and the numbers above leave only an I/O error, after
+        // which how much of the record reached the file is unknown.
+        if let Err(error) = queue.wal.append(first, batch) {
+            self.halt();
+            return Err(error);
+        }
+        // `first` is after the memtable's last number, so this can't fail;
+        // if it did, the WAL would hold a batch the memtable doesn't.
+        if let Err(error) = queue.memtable.apply(first, batch) {
+            self.halt();
+            return Err(error);
+        }
+        // Registered under the queue's lock, so commits are pending in
+        // commit order.
+        let wake_syncer = lock(&self.progress)?.register(last, policy, Instant::now());
+        drop(queue);
+        if wake_syncer {
+            self.syncer_wake.notify_all();
+        }
+        Ok(CommitTicket {
+            shared: Arc::clone(self),
+            last,
+        })
+    }
+
+    /// The visible sequence number.
+    pub(crate) fn visible(&self) -> Sequence {
+        lock_even_if_poisoned(&self.progress).visible
+    }
+
+    /// The last sequence number appended.
+    pub(crate) fn appended(&self) -> Sequence {
+        lock_even_if_poisoned(&self.progress).appended
+    }
+
+    /// Syncs the WAL until every commit appended so far is synced, leading
+    /// a sync or waiting for the one running.
+    ///
+    /// # Errors
+    ///
+    /// [`StorageError::Io`] when the sync it led failed, and
+    /// [`StorageError::Halted`] when writes are halted, so commits may be
+    /// left unsynced.
+    pub(crate) fn sync_all(&self) -> Result<(), StorageError> {
+        let mut progress = lock(&self.progress)?;
+        loop {
+            if progress.halted {
+                return Err(StorageError::Halted);
+            }
+            if progress.synced >= progress.appended {
+                return Ok(());
+            }
+            progress = match progress.sync_file.take() {
+                Some(file) => self.lead_sync(progress, file)?,
+                None => wait(&self.changed, progress)?,
+            };
+        }
+    }
+
+    /// Starts the WAL syncer thread, unless it has started.
+    ///
+    /// # Errors
+    ///
+    /// [`StorageError::Thread`] when the OS can't start it.
+    fn start_syncer(self: &Arc<Self>) -> Result<(), StorageError> {
+        let mut syncer = lock_even_if_poisoned(&self.syncer);
+        if syncer.is_none() {
+            let shared = Arc::clone(self);
+            let handle = thread::Builder::new()
+                .name("softshell-wal-syncer".to_owned())
+                .spawn(move || shared.run_syncer())
+                .map_err(StorageError::Thread)?;
+            *syncer = Some(handle);
+        }
+        Ok(())
+    }
+
+    /// Stops the WAL syncer thread, if it started, and waits for it to
+    /// return.
+    pub(crate) fn stop_syncer(&self) {
+        lock_even_if_poisoned(&self.progress).stopping = true;
+        self.syncer_wake.notify_all();
+        let handle = lock_even_if_poisoned(&self.syncer).take();
+        if let Some(handle) = handle
+            && handle.join().is_err()
+        {
+            log::error!("the WAL syncer thread panicked");
+        }
+    }
+
+    /// The WAL syncer thread's body: it syncs the WAL when an
+    /// [`SyncPolicy::Interval`] commit's interval runs out, until writes
+    /// halt or [`stop_syncer`](Self::stop_syncer) is called.
+    fn run_syncer(&self) {
+        match self.syncer_loop() {
+            // A failed sync halted writes, and later writes report it.
+            Ok(()) | Err(StorageError::Halted) => {}
+            Err(error) => log::error!(
+                "the WAL syncer stopped, and writes are halted: {}",
+                Chain::new(&error)
+            ),
+        }
+    }
+
+    fn syncer_loop(&self) -> Result<(), StorageError> {
+        let mut progress = lock(&self.progress)?;
+        loop {
+            if progress.stopping || progress.halted {
+                return Ok(());
+            }
+            progress = match progress.deadline {
+                None => wait(&self.syncer_wake, progress)?,
+                Some(due) => {
+                    let now = Instant::now();
+                    if now < due {
+                        let timeout = due.saturating_duration_since(now);
+                        self.syncer_wake
+                            .wait_timeout(progress, timeout)
+                            .map_err(|_| StorageError::Halted)?
+                            .0
+                    } else {
+                        match progress.sync_file.take() {
+                            Some(file) => self.lead_sync(progress, file)?,
+                            // Another leader is syncing; it may cover the
+                            // `Interval` commits, which clears the deadline.
+                            None => wait(&self.changed, progress)?,
+                        }
+                    }
+                }
+            };
+        }
+    }
+
+    /// Syncs the WAL as the group-commit leader through `file`, which the
+    /// caller took from `progress.sync_file`, covering every commit
+    /// appended so far, with `progress`'s lock released during the sync.
+    /// Puts `file` back afterward.
+    ///
+    /// # Errors
+    ///
+    /// [`StorageError::Io`] when the sync fails, which halts writes.
+    fn lead_sync<'a>(
+        &'a self,
+        progress: MutexGuard<'a, Progress>,
+        mut file: Box<dyn WritableFile>,
+    ) -> Result<MutexGuard<'a, Progress>, StorageError> {
+        let target = progress.appended;
+        drop(progress);
+        let result = file.sync_data();
+        let mut progress = match lock(&self.progress) {
+            Ok(progress) => progress,
+            Err(error) => {
+                // The handle is lost with the lock: wake every waiter, so
+                // each finds the lock poisoned too.
+                self.changed.notify_all();
+                return Err(error);
+            }
+        };
+        progress.sync_file = Some(file);
+        let outcome = match result {
+            Ok(()) => {
+                progress.synced(target);
+                Ok(())
+            }
+            Err(error) => {
+                progress.halted = true;
+                self.syncer_wake.notify_all();
+                Err(StorageError::Io(error))
+            }
+        };
+        self.changed.notify_all();
+        outcome.map(|()| progress)
+    }
+
+    /// Refuses every later write, and wakes the waiters and the syncer to
+    /// find out.
+    fn halt(&self) {
+        lock_even_if_poisoned(&self.progress).halted = true;
+        self.changed.notify_all();
+        self.syncer_wake.notify_all();
+    }
+}
+
+impl Progress {
+    /// Records the commit whose last sequence number is `last`, appended
+    /// under `policy` at `now`, and makes it visible if every commit before
+    /// it is. Returns whether the syncer's deadline came sooner.
+    fn register(&mut self, last: Sequence, policy: SyncPolicy, now: Instant) -> bool {
+        self.appended = last;
+        self.pending.push_back(Pending {
+            last,
+            needs_sync: policy == SyncPolicy::Always,
+        });
+        self.advance();
+        let SyncPolicy::Interval(interval) = policy else {
+            return false;
+        };
+        self.interval_last = last;
+        match now.checked_add(interval) {
+            Some(due) if self.deadline.is_none_or(|deadline| due < deadline) => {
+                self.deadline = Some(due);
+                true
+            }
+            Some(_) | None => false,
+        }
+    }
+
+    /// Records a successful sync that covers every commit up to `target`.
+    fn synced(&mut self, target: Sequence) {
+        self.synced = self.synced.max(target);
+        if self.interval_last <= self.synced {
+            self.deadline = None;
+        }
+        self.advance();
+    }
+
+    /// Moves the visible sequence number past each pending commit, in
+    /// order, that has reached its durability point.
+    fn advance(&mut self) {
+        while let Some(&Pending { last, needs_sync }) = self.pending.front() {
+            if needs_sync && last > self.synced {
+                break;
+            }
+            self.visible = last;
+            self.pending.pop_front();
+        }
+    }
+}
+
+/// Checks what a commit can be refused for before anything is written: an
+/// empty batch, a zero interval, and a key or value over `limits`, which
+/// replay would refuse.
+fn check(batch: &WriteBatch, policy: SyncPolicy, limits: &Limits) -> Result<(), StorageError> {
+    if batch.is_empty() {
+        return Err(StorageError::InvalidInput(InvalidInput::EmptyBatch));
+    }
+    if policy == SyncPolicy::Interval(Duration::ZERO) {
+        return Err(StorageError::InvalidInput(InvalidInput::ZeroInterval));
+    }
+    for op in batch {
+        check_len(Measure::Key, op.key().len(), limits.max_key_bytes)?;
+        if let Some(value) = op.value() {
+            check_len(Measure::Value, value.len(), limits.max_document_bytes)?;
+        }
+    }
+    Ok(())
+}
+
+fn check_len(what: Measure, len: usize, max: usize) -> Result<(), StorageError> {
+    if len <= max {
+        return Ok(());
+    }
+    // A `usize` always fits the `u64` of the 64-bit targets (ADR-0006).
+    let bytes = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
+    Err(StorageError::Limit {
+        what,
+        max: bytes(max),
+        found: bytes(len),
+        location: None,
+    })
+}
+
+/// Locks `mutex`. A panic while it was held may have left the commit state
+/// half changed, so a poisoned lock halts writes.
+fn lock<T>(mutex: &Mutex<T>) -> Result<MutexGuard<'_, T>, StorageError> {
+    mutex.lock().map_err(|_| StorageError::Halted)
+}
+
+/// Locks `mutex` to read or set one field whose every value is consistent
+/// on its own, even after a panic elsewhere.
+fn lock_even_if_poisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Waits on `condvar` with `guard`'s lock released.
+fn wait<'a, T>(
+    condvar: &Condvar,
+    guard: MutexGuard<'a, T>,
+) -> Result<MutexGuard<'a, T>, StorageError> {
+    condvar.wait(guard).map_err(|_| StorageError::Halted)
+}

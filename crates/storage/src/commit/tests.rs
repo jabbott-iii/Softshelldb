@@ -1,0 +1,200 @@
+// Copyright 2026 Joseph Anthony Abbott III
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use std::path::Path;
+
+use softshell_core::id::Id;
+use softshell_platform::mem::MemVfs;
+use softshell_platform::vfs::Vfs;
+
+use super::*;
+use crate::memtable::Entry;
+use crate::wal::SegmentHeader;
+
+fn seq(n: u64) -> Sequence {
+    Sequence::new(n).unwrap()
+}
+
+/// Commit state with nothing appended, and no WAL handle to sync.
+fn progress() -> Progress {
+    Progress {
+        sync_file: None,
+        appended: Sequence::ZERO,
+        synced: Sequence::ZERO,
+        visible: Sequence::ZERO,
+        pending: VecDeque::new(),
+        interval_last: Sequence::ZERO,
+        deadline: None,
+        halted: false,
+        stopping: false,
+    }
+}
+
+fn later(now: Instant, by: Duration) -> Instant {
+    now.checked_add(by).unwrap()
+}
+
+/// Commit state over a new WAL segment in a `MemVfs`.
+fn shared() -> Arc<Shared> {
+    let vfs = MemVfs::new();
+    let dir = Path::new("db");
+    vfs.create_dir_all(dir).unwrap();
+    let header = SegmentHeader {
+        database: Id::from_u128(1),
+        number: 1,
+    };
+    let wal = SegmentWriter::create(&vfs, dir, header).unwrap();
+    let sync_file = vfs.open_append(wal.path()).unwrap();
+    Arc::new(Shared::new(wal, sync_file, Limits::default()))
+}
+
+fn put(key: &[u8], value: &[u8]) -> WriteBatch {
+    let mut batch = WriteBatch::new(1 << 20, &Limits::default());
+    batch.put(key, value).unwrap();
+    batch
+}
+
+fn version(entry: Option<Entry<'_>>) -> Option<(u64, Option<Vec<u8>>)> {
+    entry.map(|entry| (entry.sequence().get(), entry.value().map(<[u8]>::to_vec)))
+}
+
+#[test]
+fn visibility_follows_commit_order_across_policies() {
+    let now = Instant::now();
+    let mut p = progress();
+    let hour = SyncPolicy::Interval(Duration::from_secs(3600));
+    // Commits that reach their durability points when appended are visible
+    // at once, while nothing before them waits.
+    p.register(seq(2), SyncPolicy::Never, now);
+    p.register(seq(3), hour, now);
+    assert_eq!((p.appended, p.visible), (seq(3), seq(3)));
+
+    // Behind an `Always` commit, they wait for its sync.
+    p.register(seq(5), SyncPolicy::Always, now);
+    p.register(seq(6), SyncPolicy::Never, now);
+    p.register(seq(8), SyncPolicy::Always, now);
+    p.register(seq(9), hour, now);
+    assert_eq!((p.appended, p.visible), (seq(9), seq(3)));
+
+    // A sync that covers the first `Always` commit only shows it and the
+    // commit behind it.
+    p.synced(seq(6));
+    assert_eq!((p.synced, p.visible), (seq(6), seq(6)));
+    p.synced(seq(9));
+    assert_eq!((p.synced, p.visible), (seq(9), seq(9)));
+    assert!(p.pending.is_empty());
+
+    // A sync that ends after a later one never moves `synced` back.
+    p.synced(seq(7));
+    assert_eq!((p.synced, p.visible), (seq(9), seq(9)));
+}
+
+#[test]
+fn the_syncer_deadline_is_the_soonest_interval_due() {
+    let now = Instant::now();
+    let mut p = progress();
+    let interval = |secs| SyncPolicy::Interval(Duration::from_secs(secs));
+
+    assert!(p.register(seq(1), interval(10), now));
+    assert_eq!(p.deadline, Some(later(now, Duration::from_secs(10))));
+    // A later due time leaves the deadline, and a sooner one moves it.
+    assert!(!p.register(seq(2), interval(20), now));
+    assert_eq!(p.deadline, Some(later(now, Duration::from_secs(10))));
+    assert!(p.register(seq(3), interval(1), now));
+    assert_eq!(p.deadline, Some(later(now, Duration::from_secs(1))));
+    // An interval too long for `Instant` sets no deadline, and the other
+    // policies none at all.
+    assert!(!p.register(seq(4), SyncPolicy::Interval(Duration::MAX), now));
+    assert!(!p.register(seq(5), SyncPolicy::Always, now));
+    assert!(!p.register(seq(6), SyncPolicy::Never, now));
+    assert_eq!(p.deadline, Some(later(now, Duration::from_secs(1))));
+    assert_eq!(p.interval_last, seq(4));
+
+    // A sync clears it only once it covers the last `Interval` commit.
+    p.synced(seq(3));
+    assert_eq!(p.deadline, Some(later(now, Duration::from_secs(1))));
+    p.synced(seq(4));
+    assert_eq!(p.deadline, None);
+    // With no deadline, the first `Interval` commit sets one.
+    let too_long = SyncPolicy::Interval(Duration::MAX);
+    assert!(!p.register(seq(7), too_long, now));
+    assert_eq!(p.deadline, None);
+    assert!(p.register(seq(8), interval(30), now));
+    assert_eq!(p.deadline, Some(later(now, Duration::from_secs(30))));
+}
+
+#[test]
+fn appends_write_the_wal_and_the_memtable_in_commit_order() {
+    let shared = shared();
+    let mut two = put(b"tide", b"low");
+    two.put(b"tide", b"high").unwrap();
+    let first = shared.append(&two, SyncPolicy::Always).unwrap();
+    let second = shared
+        .append(&put(b"moon", b"full"), SyncPolicy::Never)
+        .unwrap();
+    assert_eq!(first.wait().unwrap(), seq(2));
+    assert_eq!(second.wait().unwrap(), seq(3));
+
+    let queue = lock(&shared.queue).unwrap();
+    let memtable = &queue.memtable;
+    assert_eq!(memtable.len(), 3);
+    assert_eq!(
+        version(memtable.get(b"tide", Sequence::MAX)),
+        Some((2, Some(b"high".to_vec())))
+    );
+    assert_eq!(
+        version(memtable.get(b"tide", seq(1))),
+        Some((1, Some(b"low".to_vec())))
+    );
+    assert_eq!(
+        version(memtable.get(b"moon", Sequence::MAX)),
+        Some((3, Some(b"full".to_vec())))
+    );
+    assert!(format!("{:?}", queue.wal).contains("last: Some(Sequence(3))"));
+}
+
+#[test]
+fn sequence_numbers_run_out_after_the_last_one() {
+    let shared = shared();
+    let mut two = put(b"a", b"1");
+    two.put(b"b", b"2").unwrap();
+    // A memtable that already holds the number before the last.
+    let before_last = Sequence::new(Sequence::MAX.get() - 1).unwrap();
+    lock(&shared.queue)
+        .unwrap()
+        .memtable
+        .apply(before_last, &put(b"x", b"y"))
+        .unwrap();
+    // One number is left: a batch of two doesn't fit.
+    assert!(matches!(
+        shared.append(&two, SyncPolicy::Always),
+        Err(StorageError::InvalidInput(InvalidInput::SequenceOutOfRange { first, count: 2 }))
+            if first == Sequence::MAX
+    ));
+    // It fits a batch of one.
+    lock(&shared.queue)
+        .unwrap()
+        .memtable
+        .apply(Sequence::MAX, &put(b"x", b"z"))
+        .unwrap();
+    // None is left: the error counts from the last number held.
+    assert!(matches!(
+        shared.append(&put(b"c", b"3"), SyncPolicy::Never),
+        Err(StorageError::InvalidInput(InvalidInput::SequenceOutOfRange { first, count: 2 }))
+            if first == Sequence::MAX
+    ));
+    // Neither reached the WAL.
+    assert_eq!(shared.appended(), Sequence::ZERO);
+    assert!(format!("{:?}", lock(&shared.queue).unwrap().wal).contains("last: None"));
+}
