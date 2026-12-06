@@ -74,16 +74,18 @@ crates.io).
     `cargo tree --workspace --edges normal,build,dev --target all --prefix none` (expect only
     workspace packages)
 
-- [ ] **M0.9 — ci: reserve the crate names on crates.io**
+- [x] **M0.9 — ci: reserve the crate names on crates.io**
   - Note: 2026-12-02: the user moved the crates.io half of the release workflow, and
     `make release`, here from M8.5, and chose to publish the 10 user-facing crates as empty 0.1.0
     crates (ADR-0021, the user's choice). It is listed after M0.1 because it is done now.
   - Note (from M0.2): 2026-12-03: the workspace version is still 0.1.0, and `make release` tags
     `HEAD`. A `v0.1.0` tag on a commit that includes M0.2 would publish `softshell-core` 0.1.0
     with code, not empty. The last commit before M0.2 is `6697bae`.
-  - ⏳ needs the maintainer: the `crates-io` environment with `CARGO_REGISTRY_TOKEN` and the tag
-    ruleset ("Release secrets and settings" in `05-release.md`), then `make release
-    VERSION=v0.1.0`, a successful `Release` run, and the 10 crates on crates.io at 0.1.0
+  - Note: 2026-12-06: the maintainer pushed the tag `v0.1.0` on `6697bae`. The `Release` run it
+    started on December 3, 2026, 47037959486, passed both jobs, "Check the tag" and "Publish the
+    crates", and the maintainer confirmed that crates.io lists the 10 crates at 0.1.0. The
+    dry-run and `make release VERSION=v0.1.0 DRY_RUN=1` checks below no longer apply: `HEAD` is
+    past 0.1.0, and `origin` already has the tag.
   - Depends: M0.1
   - Do:
     - Add `.github/workflows/release.yml` and the root `Makefile`, as ADR-0021 and "Release

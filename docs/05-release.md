@@ -1,9 +1,8 @@
 # 05 — Versioning and release
 
 This document says what a release contains, how versions are numbered, how on-disk formats stay
-compatible, and how a release is made. No release exists yet. M0.9 builds the release workflow
-that publishes the crates, M8.5 adds the rest of the pipeline, and the maintainer starts every
-release by hand.
+compatible, and how a release is made. M0.9 built the release workflow that publishes the crates,
+M8.5 adds the rest of the pipeline, and the maintainer starts every release by hand.
 
 ## What gets released
 

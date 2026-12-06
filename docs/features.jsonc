@@ -35,9 +35,9 @@
     {
       "name": "Crate names on crates.io",
       "area": "Release",
-      "summary": "softshellDB's 10 published crates will hold their names on crates.io as empty 0.1.0 crates. A workflow will publish them when the maintainer pushes a version tag with `make release`, after it checks the tag and runs the checks.",
+      "summary": "softshellDB's 10 published crates hold their names on crates.io, where version 0.1.0 of each is an empty placeholder. A workflow publishes them when the maintainer pushes a version tag with `make release`, after it checks the tag and runs the checks.",
       "tasks": ["M0.9"],
-      "ticked": []
+      "ticked": ["M0.9"]
     },
     {
       "name": "Foundation library",
