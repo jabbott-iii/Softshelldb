@@ -849,7 +849,30 @@ durable), ADR-0016 (checksums and versioned formats), and ADR-0018 (our own test
     `cargo xtask fuzz-smoke --target wal_segment --secs 60` and
     `cargo xtask fuzz-smoke --target wal_batch --secs 60` (expect no findings)
 
-- [ ] **M3.2 — storage: the memtable**
+- [x] **M3.2 — storage: the memtable**
+  - Note: 2026-12-05: built and verified on Linux x86_64 with rustc 1.100.1, in the `memtable`
+    module. "The memtable" in [`subsystems/storage-engine.md`](subsystems/storage-engine.md) now
+    records how the code settles what the spec left open. `MemTable` is a B+tree whose nodes hold
+    up to 32 entries and split into 16 and 17; a clone is the snapshot. `Arc::make_mut` copies a
+    node only while a snapshot shares it, so a later insert of a batch changes in place the nodes
+    that an earlier insert of it copied. `apply(first, &batch)` takes batches in sequence-number
+    order only, refusing one that doesn't start after the last number held with
+    `InvalidInput::SequenceNotAfter`, a new variant; a gap is allowed. `data_bytes` counts each
+    version's internal key, trailer included, and a put's value, but not the tree's nodes.
+  - Note: 2026-12-05: the storage crate has 24 new unit tests and 2 new doc tests. They check the
+    tree's invariants after 20,000 inserts in ascending, descending, and shuffled order (four
+    levels), the exact split points (with ascending keys, the root leaf splits on insert 33 and the
+    root branch on insert 529), and the exact number of nodes an insert creates, with a snapshot
+    held and without. `memtable_model` runs 100 workloads of up to 1,000 batches (about 4,500
+    versions), takes snapshots along the way, and checks each one after every later batch: its
+    versions in both directions, 200 point reads, and 12 ranges walked from both ends. It takes
+    about 8 s in a debug build on an Intel Core i7-11800H. Both passed with `SOFTSHELL_SEED` set to
+    1, 2, 3, 12345, and `0xdeadbeef`.
+  - Note: 2026-12-05: the project has no mutation tool, so 27 small bugs were put in by hand, such
+    as a cursor that skips a child, a split that promotes the wrong separator, a node copied when no
+    snapshot shares it, or a read at a sequence number that skips the version written at it. Each
+    one failed a test. Four failed only `memtable_model`: one where a range's start falls past the
+    end of a leaf, and three in walking backward across leaves.
   - Depends: M0.6
   - Do:
     - Build the persistent copy-on-write B-tree memtable, as "The memtable" in
@@ -871,6 +894,12 @@ durable), ADR-0016 (checksums and versioned formats), and ADR-0018 (our own test
     newer segment exists, replay reads the old one as an earlier segment, where a torn tail is
     `Corruption`, so the database wouldn't open. `WriteBatch::new` clamps its bound to
     `MAX_BATCH_BYTES`, 64 MiB.
+  - Note (from M3.2): 2026-12-05: call `MemTable::apply(first, &batch)` after the WAL append, and
+    publish the writer view as a clone of the active memtable. The clone makes the next batch's
+    first insert copy its path, which is the cost ADR-0009 accepts. After a successful
+    `SegmentWriter::append`, `apply` can fail only with `InvalidInput::SequenceNotAfter`, which a
+    commit step that numbers each batch after the last one never triggers. Compare
+    `MemTable::data_bytes` with `memtable_bytes` to start a new memtable.
   - Depends: M3.1, M3.2
   - Decide first: should `SyncPolicy::Interval` have a default interval, or must every caller
     pass one?
@@ -937,6 +966,11 @@ durable), ADR-0016 (checksums and versioned formats), and ADR-0018 (our own test
     `cargo xtask fuzz-smoke --target manifest --secs 60` (expect no findings)
 
 - [ ] **M3.6 — storage: iterators and range scans**
+  - Note (from M3.2): 2026-12-05: `MemTable::range` takes `RangeBounds<[u8]>` over user keys and
+    returns every version in internal-key order, whatever its sequence number, as a double-ended
+    `Iter` of `Entry` values that borrow the memtable. So the merging iterator keeps its own clone
+    of each memtable, skips versions newer than the snapshot, and calls `.rev()` for a reverse scan.
+    `MemTable::get` returns a tombstone as an `Entry`, which ends the search of older sources.
   - Depends: M3.5
   - Do:
     - Build `Storage::get` and `Storage::iter` over a merging iterator, forward and reverse, as
@@ -1027,6 +1061,12 @@ cache), and ADR-0016 (checksums and versioned formats).
   - Verify: `cargo test -p softshell-storage --offline --locked` (expect every result `ok`)
 
 - [ ] **M4.3 — storage: the block cache and table cache**
+  - Note (from M3.2): 2026-12-05: `memtable_insert_allocations` in "Tests" in
+    [`subsystems/storage-engine.md`](subsystems/storage-engine.md) now allows one node per tree
+    level plus one for each node an insert adds by splitting. Its old bound, one node per level
+    plus one, fails when splits cascade: a leaf and its full parent both split, for example. M3.2's
+    unit tests count the nodes an insert creates by comparing node addresses before and after, so
+    the exact count to expect is there.
   - Depends: M3.6
   - Do:
     - Build the sharded block cache and the table cache, as "Caches" in

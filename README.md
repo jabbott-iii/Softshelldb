@@ -16,7 +16,7 @@ Rust's standard library.
 **Milestone M0, foundation and guardrails.** The design and the plan
 were written again on December 2, 2026, after the earlier code was
 removed. Roadmap tasks M0.1 through M0.7, M1.1, M1.2, M1.5, M2.1
-through M2.5, and M3.1 are ticked: the workspace's 13 crates build, pinned to Rust
+through M2.5, M3.1, and M3.2 are ticked: the workspace's 13 crates build, pinned to Rust
 1.100.1, with no third-party crates and no `unsafe` code. The foundation
 crate, `softshell-core`, has every module its spec plans: checked byte
 readers, varints, errors, limits, CRC-32C checksums, hashes, a seeded
@@ -41,14 +41,17 @@ implementation over the real filesystem on Linux, and a conformance
 suite that both pass. On Linux it also reads OS randomness for IDs. For
 crash tests, it has `FaultVfs`, which simulates a power loss by keeping
 only what was synced, and makes chosen file operations fail. The storage
-engine, `softshell-storage`, has its first layer: write batches, and the
+engine, `softshell-storage`, has its first layer: write batches; the
 write-ahead log that records them, whose segments it replays in order
 after a crash, refusing a segment from another database or format
-version. The other crates are still stubs. M0.8, the CI workflow on four
+version; and the memtable, a copy-on-write B-tree that holds the newest
+writes in memory in key order, whose snapshots never change while the
+writer goes on. The other crates are still stubs. M0.8, the CI workflow on four
 runners, waits on its first run from a pull request, and M0.9, which
 publishes the crate names on crates.io, waits on the maintainer. M1.3
 and M1.4, the real filesystem on macOS and Windows, wait on M0.8. The
-next task is M3.2, the storage engine's memtable.
+next task is M3.3, the storage engine's write path, which first needs a
+decision on whether the `Interval` sync policy has a default interval.
 The design, the decisions behind it, and the task-by-task plan are in
 [`docs/`](docs):
 

@@ -17,8 +17,8 @@
 //! `softshell-storage` will be the storage engine: a log-structured merge tree (LSM tree) that
 //! keeps ordered byte keys and values on disk, with atomic write batches, snapshots, and durable
 //! commits. Today it has the engine's first layer: sequence numbers and internal keys, write
-//! batches, and the write-ahead log (WAL) that records each batch before it is applied, with its
-//! replay after a crash.
+//! batches, the write-ahead log (WAL) that records each batch before it is applied, with its
+//! replay after a crash, and the memtable, which holds the newest writes in memory in key order.
 //!
 //! It depends on `softshell-core`, `softshell-platform`, whose `Vfs` trait is its only way to
 //! files, and `softshell-codec`, whose record framing the WAL uses. It contains no `unsafe` code.
@@ -38,6 +38,11 @@
 //! - The WAL: [`wal::SegmentWriter`] creates a segment and appends batches to it, and
 //!   [`wal::Replayer`] reads segments back in order, checking each, and reports a
 //!   [`wal::TornTail`] that a crash left at the end of the newest.
+//! - The memtable: [`memtable::MemTable`], every version that the applied batches wrote, in
+//!   internal-key order, in a persistent copy-on-write B-tree whose clones are snapshots.
+//!   [`memtable::MemTable::get`] finds a key's newest version at a sequence number, and
+//!   [`memtable::MemTable::range`] walks the versions of a range of user keys in either
+//!   direction.
 //! - Errors: [`error::StorageError`], whose variants keep corruption, I/O, limit, and usage
 //!   errors apart, and [`error::CorruptionDetail`], which says what is wrong with a file.
 //!
@@ -105,10 +110,14 @@
 //! - Never append after a [`wal::TornTail`]: start a new segment, so the torn one stays the last
 //!   it was. A segment that is no longer the newest is read as whole, and any damage in it is
 //!   corruption.
-//! - [`batch::WriteBatch`]'s and [`wal::SegmentWriter`]'s `Debug`, and every error's `Display`,
-//!   show no byte of a key or a value, so they are safe to log.
+//! - A [`memtable::MemTable`] takes batches in sequence-number order only: each must start after
+//!   the last number it holds. A clone costs one `Arc` clone and never changes, so a reader thread
+//!   can keep one while the writer goes on applying batches to the original.
+//! - [`batch::WriteBatch`]'s, [`wal::SegmentWriter`]'s, and the memtable types' `Debug`, and every
+//!   error's `Display`, show no byte of a key or a value, so they are safe to log.
 
 pub mod batch;
 pub mod error;
 pub mod key;
+pub mod memtable;
 pub mod wal;

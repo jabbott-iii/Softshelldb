@@ -328,6 +328,15 @@ pub enum InvalidInput {
         /// The first sequence number given.
         found: Sequence,
     },
+    /// A batch applied to a memtable doesn't start after the last
+    /// sequence number the memtable holds, so its versions could repeat
+    /// or come before ones already there.
+    SequenceNotAfter {
+        /// The memtable's last sequence number.
+        last: Sequence,
+        /// The first sequence number given.
+        found: Sequence,
+    },
 }
 
 impl fmt::Display for InvalidInput {
@@ -342,6 +351,10 @@ impl fmt::Display for InvalidInput {
             Self::SequenceGap { expected, found } => write!(
                 f,
                 "a write batch starts at sequence number {found}, not at {expected}, right after the segment's last batch"
+            ),
+            Self::SequenceNotAfter { last, found } => write!(
+                f,
+                "a write batch starts at sequence number {found}, which isn't after the memtable's last, {last}"
             ),
         }
     }
@@ -510,6 +523,13 @@ mod tests {
                     found: seq(9),
                 },
                 "invalid input: a write batch starts at sequence number 9, not at 5, right after the segment's last batch",
+            ),
+            (
+                InvalidInput::SequenceNotAfter {
+                    last: seq(7),
+                    found: seq(7),
+                },
+                "invalid input: a write batch starts at sequence number 7, which isn't after the memtable's last, 7",
             ),
         ];
         for (input, expected) in cases {

@@ -36,8 +36,8 @@ both lean on `unsafe` code or memory-mapped files in practice, which ADR-0003 ru
 
 ## Modules
 
-M3.1 built `key`, `error`, `batch`, and `wal`. The task column names the task that builds each of
-the others.
+M3.1 built `key`, `error`, `batch`, and `wal`, and M3.2 built `memtable`. The task column names the
+task that builds each of the others.
 
 | Module | Provides | Task |
 | :- | :- | :- |
@@ -311,16 +311,69 @@ A batch record that doesn't decode is `Corruption` at the record's offset with
 
 ## The memtable
 
-M3.2 builds this. The memtable is a persistent B-tree of internal keys (ADR-0009). An insert
-copies the nodes on the path from the root to the changed leaf and shares every other node through
-`Arc`, so a snapshot of the memtable is one `Arc` clone of its root, and a reader keeps a stable
-view while the writer goes on.
+Built in M3.2 as described here, in the `memtable` module; M3.3 builds the switch to a new memtable.
+The memtable is a persistent B-tree of internal keys (ADR-0009). An insert copies the nodes on the
+path from the root to the changed leaf and shares every other node through `Arc`, so a snapshot of
+the memtable is one `Arc` clone of its root, and a reader keeps a stable view while the writer goes
+on.
 
 - Each node holds up to 32 entries. An insert allocates at most one node per level of the tree,
   plus one more when a node splits.
 - The memtable counts the bytes of its keys and values. When the count passes `memtable_bytes`, it
   becomes immutable: a new memtable and a new WAL segment start, and the flush thread is signaled.
   The old segment is synced before the first commit in the new segment can become visible.
+
+```rust
+// softshell_storage::memtable
+#[derive(Clone)] // a clone is a snapshot
+pub struct MemTable { /* … */ }
+impl MemTable {
+    pub fn new() -> MemTable;
+    /// Adds the versions `batch` writes, numbered from `first`; returns the last number.
+    pub fn apply(&mut self, first: Sequence, batch: &WriteBatch) -> Result<Sequence, StorageError>;
+    /// The newest version of `user_key` at or below `at`: a value or a tombstone.
+    pub fn get(&self, user_key: &[u8], at: Sequence) -> Option<Entry<'_>>;
+    /// Every version of the user keys in the range, by user key then newest first; double-ended.
+    pub fn range<R: RangeBounds<[u8]>>(&self, user_keys: R) -> Iter<'_>;
+    pub fn iter(&self) -> Iter<'_>;
+    pub fn len(&self) -> usize;
+    pub fn data_bytes(&self) -> usize;
+    pub fn last_sequence(&self) -> Sequence;
+}
+impl<'a> Entry<'a> {
+    pub fn key(&self) -> &'a InternalKey;
+    pub fn user_key(&self) -> &'a [u8];
+    pub fn sequence(&self) -> Sequence;
+    pub fn kind(&self) -> ValueKind;
+    pub fn value(&self) -> Option<&'a [u8]>; // None for a tombstone
+}
+```
+
+The code settles what the design above left open:
+
+- **The tree:** a B+tree. Leaves hold the versions. A branch holds its children and, for each child
+  after the first, the first version under it, which steers a search. A node that passes 32 entries
+  splits into 16 and 17, and the memtable never removes a version, so every node but the root holds
+  at least 16.
+- **What an insert copies:** `Arc::make_mut` copies a node only when a snapshot shares it, and
+  changes it in place otherwise. So an insert while a snapshot is held creates one node for each
+  level the tree had, plus one for each node it adds by splitting: a split node's new half, or a new
+  root. With no snapshot held, it creates only the nodes it adds. Within one batch, a later insert
+  changes in place the nodes that an earlier insert copied, and copies only the shared nodes left
+  on its own path. Versions share their key and value bytes through an `Arc`, so copying a leaf copies at
+  most 32 pointers, never the data.
+- **Sequence order:** `apply` takes batches in sequence-number order only. A batch must start after
+  the last number the memtable holds, or it is refused with `InvalidInput::SequenceNotAfter`; a gap
+  is allowed. So no two versions in a memtable have the same internal key. An empty batch, or
+  numbers out of range, are refused as `WriteBatch::encode` refuses them, and a refused batch
+  changes nothing.
+- **The count:** `data_bytes` adds each version's internal key, its user key plus the 8-byte
+  trailer, and a put's value. A tombstone of an empty key still counts 8 bytes, so a stream of them
+  fills a memtable too. The tree's own nodes aren't counted. Comparing the count with
+  `memtable_bytes` is the write path's job, in M3.3.
+- **Reads:** `get` returns a tombstone as a version, because it means the key is gone and older
+  sources must not be searched. `range` returns every version, whatever its sequence number; the
+  merging iterator in M3.6 skips the versions a snapshot can't see.
 
 ## The write path
 
@@ -586,4 +639,5 @@ they use `BackgroundMode::Inline`, a `MemVfs` that counts calls, and fixed seeds
   divided by the bytes callers wrote, stays within the write-amplification budget.
 - `op_counts::memtable_insert_allocations`: under the `dev` feature, the memtable counts the nodes
   each insert creates (a plain counter, not an allocator hook, which would need `unsafe`), and an
-  insert creates at most one node per tree level plus one.
+  insert creates at most one node per tree level, plus one for each node it adds by splitting, as
+  "The memtable" says.

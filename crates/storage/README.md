@@ -19,8 +19,10 @@ puts and deletes that commit together, bounded in size. The write-ahead log (WAL
 segment files of checksummed records: `SegmentWriter` appends batches to a segment, and `Replayer`
 reads the segments back in order after a crash. It refuses a segment from another database or of
 another format version, and tells a torn tail, which a crash leaves at the end of the newest
-segment, apart from corruption. The memtable, the write path, sorted files, and recovery come with
-the rest of milestones M3 and M4, and a later version will be the first published with code. The
+segment, apart from corruption. The memtable (roadmap task M3.2) holds the newest writes in memory
+in key order, in a copy-on-write B-tree: a snapshot of it costs one reference-count increment and
+never changes while the writer goes on. The write path, sorted files, and recovery come with the
+rest of milestones M3 and M4, and a later version will be the first published with code. The
 [roadmap](https://github.com/jabbott-iii/softshellDB/blob/main/docs/roadmap.md) tracks the work.
 
 ## Usage
