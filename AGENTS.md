@@ -23,7 +23,7 @@ run, and leave its `⏳ needs <OS>` line in place. `/next-task` does this for yo
 | `Cargo.toml`, `Cargo.lock`, or a new crate | [`docs/02-dependency-policy.md`](docs/02-dependency-policy.md) and the dependency matrix in `docs/01-architecture.md` |
 | OS behavior, syncing, locking, or paths | [`docs/03-platforms.md`](docs/03-platforms.md) |
 | Tests, fuzzing, crash tests, benchmarks, or CI | [`docs/04-quality.md`](docs/04-quality.md) |
-| Versions, on-disk formats, or releases | [`docs/05-release.md`](docs/05-release.md) |
+| Versions, on-disk formats, or releases | [`docs/05-release.md`](docs/05-release.md) and [`CHANGELOG.md`](CHANGELOG.md) |
 | `crates/core` | [`docs/subsystems/core.md`](docs/subsystems/core.md) |
 | `crates/platform` | [`docs/subsystems/platform.md`](docs/subsystems/platform.md) |
 | `crates/codec` | [`docs/subsystems/codec.md`](docs/subsystems/codec.md) |

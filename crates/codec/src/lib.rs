@@ -129,3 +129,8 @@ pub mod value;
 mod macros;
 #[cfg(test)]
 mod test_values;
+
+// The README's examples are compiled as doc tests too.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct ReadmeDoctests;

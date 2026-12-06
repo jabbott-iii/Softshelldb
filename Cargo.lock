@@ -4,34 +4,34 @@ version = 4
 
 [[package]]
 name = "softshell-bench"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "softshell-cli"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "softshell-codec"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "softshell-core",
 ]
 
 [[package]]
 name = "softshell-core"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "softshell-documents"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "softshell-expr"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "softshell-fuzz"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "softshell-codec",
  "softshell-core",
@@ -41,18 +41,18 @@ dependencies = [
 
 [[package]]
 name = "softshell-graph"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "softshell-platform"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "softshell-core",
 ]
 
 [[package]]
 name = "softshell-storage"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "softshell-codec",
  "softshell-core",
@@ -61,15 +61,15 @@ dependencies = [
 
 [[package]]
 name = "softshell-txn"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "softshelldb"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "xtask"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "softshell-codec",
  "softshell-core",

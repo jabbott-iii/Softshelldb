@@ -172,3 +172,8 @@ pub mod sst;
 mod tree;
 pub mod version;
 pub mod wal;
+
+// The README's examples are compiled as doc tests too.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct ReadmeDoctests;

@@ -102,8 +102,9 @@ The maintainer makes every release; a coding agent never tags, publishes, or pus
       create the GitHub release with the binaries and the release notes.
 5. Nothing in `xtask` uploads, publishes, or reads a secret.
 
-For the 0.1.0 placeholders of M0.9, steps 1 and 2 don't apply yet: no CI workflow or changelog
-exists before M0.8 and M8.5.
+For the 0.1.0 placeholders of M0.9, steps 1 and 2 didn't apply: no CI workflow or changelog
+existed yet. The per-OS checklist in step 1 can't run in full before M8.3, because its steps need
+`cargo xtask crash` (M3.8) and `softshell check` (M4.6).
 
 ## Release secrets and settings
 
@@ -136,8 +137,9 @@ The `crates` job needs one secret, which only the maintainer creates and stores:
 
 ## Changelog
 
-`CHANGELOG.md`, which M8.5 creates, lists for each release what was added, changed, fixed, and
-fixed for security, and every format change with its new version number.
+[`CHANGELOG.md`](../CHANGELOG.md), at the root of the repository, lists for each release what was
+added, changed, fixed, and fixed for security, and every format change with its new version
+number.
 
 ## Crash reporting
 

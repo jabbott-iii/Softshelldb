@@ -111,3 +111,8 @@ pub mod mem;
 #[cfg(target_os = "linux")]
 pub mod os;
 pub mod vfs;
+
+// The README's examples are compiled as doc tests too.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct ReadmeDoctests;

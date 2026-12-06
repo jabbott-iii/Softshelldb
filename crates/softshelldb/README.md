@@ -11,14 +11,15 @@ an application depends on this crate alone.
 
 ## Status
 
-Version 0.1.0 is an empty placeholder that holds this name on crates.io. It contains no code.
-Roadmap tasks M5.4, M5.5, M6.6, and M7.4 will build it, and a later version will be the first with
-code. The [roadmap](https://github.com/jabbott-iii/softshellDB/blob/main/docs/roadmap.md) tracks the
-work.
+Versions 0.1.0 and 0.2.0 are empty: they hold this name on crates.io and contain no code. Roadmap
+tasks M5.4, M5.5, M6.6, and M7.4 will build it, and a later version will be the first with code. The
+[changelog](https://github.com/jabbott-iii/softshellDB/blob/main/CHANGELOG.md) lists what each
+version contains, and the
+[roadmap](https://github.com/jabbott-iii/softshellDB/blob/main/docs/roadmap.md) tracks the work.
 
 ## Usage
 
-Nothing to use yet: don't depend on version 0.1.0.
+Nothing to use yet: don't depend on this crate before a version with code.
 
 ## Documentation
 

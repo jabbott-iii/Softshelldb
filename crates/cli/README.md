@@ -10,9 +10,11 @@ engine in Rust for key-value, document, and graph data, built with no third-part
 
 ## Status
 
-Version 0.1.0 is an empty placeholder that holds this name on crates.io. It contains no code.
-Roadmap tasks M4.6, M6.7, and M7.5 will build it, and a later version will be the first with code.
-The [roadmap](https://github.com/jabbott-iii/softshellDB/blob/main/docs/roadmap.md) tracks the work.
+Versions 0.1.0 and 0.2.0 are empty: they hold this name on crates.io and contain no code. Roadmap
+tasks M4.6, M6.7, and M7.5 will build it, and a later version will be the first with code. The
+[changelog](https://github.com/jabbott-iii/softshellDB/blob/main/CHANGELOG.md) lists what each
+version contains, and the
+[roadmap](https://github.com/jabbott-iii/softshellDB/blob/main/docs/roadmap.md) tracks the work.
 
 ## Usage
 

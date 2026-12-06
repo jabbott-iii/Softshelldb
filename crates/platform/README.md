@@ -15,19 +15,61 @@ callers need.
 
 ## Status
 
-Version 0.1.0 is an empty placeholder that holds this name on crates.io. It contains no code.
-The repository is ahead of it: it has the `Vfs` trait, its file handles and errors, `MemVfs`, and
-a conformance suite that every implementation must pass (roadmap task M1.1). On Linux, it also has
-`OsVfs`, which passes that suite on the real filesystem, and `OsEntropy`, which reads
-`/dev/urandom` (M1.2). It also has `FaultVfs`, which wraps another `Vfs`, simulates a power loss
-by keeping only what was synced, and makes chosen calls fail (M1.5). Roadmap tasks M1.3 and M1.4
-will bring `OsVfs` and `OsEntropy` to macOS and Windows, and a later version will be the first
-published with code. The
+Version 0.2.0 is the first version with code, and its API will change before 1.0. It has the `Vfs`
+trait, its file handles and errors, and `MemVfs` (roadmap task M1.1). On Linux, it also has `OsVfs`,
+over the real filesystem, and `OsEntropy`, which reads `/dev/urandom` (M1.2). It also has
+`FaultVfs`, which wraps another `Vfs`, simulates a power loss by keeping only what was synced, and
+makes chosen calls fail (M1.5). Every implementation passes the same conformance suite. Roadmap
+tasks M1.3 and M1.4 will bring `OsVfs` and `OsEntropy` to macOS and Windows. Version 0.1.0 is an
+empty placeholder that held this name on crates.io. The
+[changelog](https://github.com/jabbott-iii/softshellDB/blob/main/CHANGELOG.md) lists what each
+version contains, and the
 [roadmap](https://github.com/jabbott-iii/softshellDB/blob/main/docs/roadmap.md) tracks the work.
 
 ## Usage
 
-Nothing to use yet: don't depend on version 0.1.0.
+Until `softshelldb` has code, you can try this crate on its own. Add it to `Cargo.toml`:
+
+```toml
+[dependencies]
+softshell-platform = "0.2.0"
+```
+
+Writing a file, making it durable, and reading part of it back:
+
+```rust
+use std::path::Path;
+
+use softshell_platform::mem::MemVfs;
+use softshell_platform::vfs::Vfs;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let vfs = MemVfs::new();
+    let dir = Path::new("db");
+    vfs.create_dir_all(dir)?;
+
+    let path = dir.join("000001.wal");
+    let mut file = vfs.create_new(&path)?;
+    file.append(b"hello, world")?;
+    file.sync_data()?; // the bytes are durable
+    vfs.sync_dir(dir)?; // and so is the new file's name
+
+    let reader = vfs.open_read(&path)?;
+    let mut buf = [0; 5];
+    reader.read_exact_at(7, &mut buf)?;
+    assert_eq!(&buf, b"world");
+    Ok(())
+}
+```
+
+- Appended bytes are durable only after `WritableFile::sync_data`, and a created or removed file
+  only after `Vfs::sync_dir` on its directory.
+- Never retry a failed sync. The OS may have dropped the data it was syncing, so a retry can
+  succeed without it reaching the disk; stop writing instead.
+- A `FileLock` is held until it is dropped, and it also excludes other handles in the same
+  process.
+
+"Using it safely" in the API reference lists the rest.
 
 ## Features
 
@@ -37,8 +79,8 @@ Nothing to use yet: don't depend on version 0.1.0.
 
 ## Platforms
 
-In the repository today, `OsVfs` and `OsEntropy` are compiled on Linux only, and the rest of the
-crate, `FaultVfs` included, on every supported OS. The design, which
+In version 0.2.0, `OsVfs` and `OsEntropy` are compiled on Linux only, and the rest of the crate,
+`FaultVfs` included, on every supported OS. The design, which
 [`docs/03-platforms.md`](https://github.com/jabbott-iii/softshellDB/blob/main/docs/03-platforms.md)
 specifies, gives each operation the same meaning on Linux, macOS, and Windows.
 

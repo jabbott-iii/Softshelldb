@@ -19,7 +19,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "Apache-2.0"
 repository = "https://github.com/jabbott-iii/softshellDB"
@@ -32,10 +32,10 @@ categories = ["database-implementations"]
 # that first needs it. crates.io needs a version on a path dependency, so
 # each `version` equals [workspace.package].version and is bumped with it.
 [workspace.dependencies]
-softshell-core = { path = "crates/core", version = "0.1.0" }
-softshell-platform = { path = "crates/platform", version = "0.1.0" }
-softshell-codec = { path = "crates/codec", version = "0.1.0" }
-softshell-storage = { path = "crates/storage", version = "0.1.0" }
+softshell-core = { path = "crates/core", version = "0.2.0" }
+softshell-platform = { path = "crates/platform", version = "0.2.0" }
+softshell-codec = { path = "crates/codec", version = "0.2.0" }
+softshell-storage = { path = "crates/storage", version = "0.2.0" }
 
 [workspace.lints.rust]
 # `forbid` can't be overridden by an `allow` further down (ADR-0003).

@@ -1631,6 +1631,8 @@ ADR-0018 (our own test tools).
     (`xtask/src/release.rs`), which M0.6 didn't port. It uses `cargo tree` to check that a
     release build of `softshelldb` or `softshell-cli` turns on neither the `dev` nor the
     `fault-injection` feature.
+  - Note: 2026-12-06: the user chose to create `CHANGELOG.md` for the 0.2.0 release, the first
+    with code, ahead of this task. This task keeps it current instead of creating it.
   - Depends: M8.3, M8.4
   - Do:
     - Add `.github/workflows/release.yml` and `CHANGELOG.md`, as "Release process" in

@@ -12,34 +12,102 @@ callers need.
 
 ## Status
 
-Version 0.1.0 is an empty placeholder that holds this name on crates.io. It contains no code.
-The repository is ahead of it: it has the engine's first layer (roadmap task M3.1). Sequence
-numbers and internal keys sort the versions of each user key newest first. A `WriteBatch` holds
-puts and deletes that commit together, bounded in size. The write-ahead log (WAL) is a series of
-segment files of checksummed records: `SegmentWriter` appends batches to a segment, and `Replayer`
-reads the segments back in order after a crash. It refuses a segment from another database or of
-another format version, and tells a torn tail, which a crash leaves at the end of the newest
-segment, apart from corruption. The memtable (roadmap task M3.2) holds the newest writes in memory
-in key order, in a copy-on-write B-tree: a snapshot of it costs one reference-count increment and
-never changes while the writer goes on. The write path (roadmap task M3.3) numbers each commit,
-writes it to the WAL and the memtable, and makes it visible only once it is durable, under a sync
-policy each commit chooses: `Always` syncs before the commit returns, with one sync shared by every
-commit waiting for it (group commit), `Interval` syncs within a set time, and `Never` leaves
-syncing to close. A failed write or sync halts writes instead of retrying. Sorted string tables
-(SSTs, roadmap task M3.4) are the immutable, checksummed files that full memtables will be flushed
-to: `TableWriter` writes one, and `Table` opens it, checks every block's place and size before
-reading it, and finds a key's newest version or walks a range. Each file's bloom filter lets a
-lookup skip it when it can't hold the key. Flushing and recovery (roadmap task M3.5) write each
-full memtable to an SST file on a background thread and record the live files in the manifest, a
-log of version edits. Opening a database again recovers every durable commit after a clean close
-or a crash, and a second open of the same directory fails while the first holds it. Reads come with
-the rest of milestone M3, and compaction with M4, and a later version will be the first published
-with code. The
+Version 0.2.0 is the first version with code, and its API will change before 1.0. It has the
+engine's write path and recovery:
+
+- Sequence numbers and internal keys sort the versions of each user key newest first. A
+  `WriteBatch` holds puts and deletes that commit together, bounded in size (roadmap task M3.1).
+- The write-ahead log (WAL) is a series of segment files of checksummed records. `SegmentWriter`
+  appends batches to a segment, and `Replayer` reads the segments back in order after a crash. It
+  refuses a segment from another database or of another format version, and tells a torn tail,
+  which a crash leaves at the end of the newest segment, apart from corruption (M3.1).
+- The memtable holds the newest writes in memory in key order, in a copy-on-write B-tree: a
+  snapshot of it costs one reference-count increment and never changes while the writer goes on
+  (M3.2).
+- `Storage`, the write path, numbers each commit, writes it to the WAL and the memtable, and makes
+  it visible only once it is durable, under a sync policy each commit chooses: `Always` syncs
+  before the commit returns, with one sync shared by every commit waiting for it (group commit),
+  `Interval` syncs within a set time, and `Never` leaves syncing to close. A failed write or sync
+  halts writes instead of retrying (M3.3).
+- Sorted string tables (SSTs) are the immutable, checksummed files that full memtables are flushed
+  to. `TableWriter` writes one, and `Table` opens it, checks every block's place and size before
+  reading it, and finds a key's newest version or walks a range. Each file's bloom filter lets a
+  lookup skip it when it can't hold the key (M3.4).
+- A background thread writes each full memtable to an SST file, and the manifest, a log of version
+  edits, records the live files. Opening a database again recovers every durable commit after a
+  clean close or a crash, and a second open of the same directory fails while the first holds it
+  (M3.5).
+
+Reading a key back through `Storage`, and range scans, come with roadmap task M3.6, and compaction
+with M4.1. The crash tests of M3.7 and M3.8 haven't run yet, so don't keep data in this version that
+you can't lose. Version 0.1.0 is an empty placeholder that held this name on crates.io. The
+[changelog](https://github.com/jabbott-iii/softshellDB/blob/main/CHANGELOG.md) lists what each
+version contains, and the
 [roadmap](https://github.com/jabbott-iii/softshellDB/blob/main/docs/roadmap.md) tracks the work.
 
 ## Usage
 
-Nothing to use yet: don't depend on version 0.1.0.
+Until `softshelldb` has code, you can try this crate on its own. Add it to `Cargo.toml`, with
+`softshell-core` for `Limits` and `softshell-platform` for the filesystem:
+
+```toml
+[dependencies]
+softshell-core = "0.2.0"
+softshell-platform = "0.2.0"
+softshell-storage = "0.2.0"
+```
+
+Committing a batch, closing the database, and recovering it:
+
+```rust
+use std::path::Path;
+use std::sync::Arc;
+
+use softshell_core::limits::Limits;
+use softshell_platform::mem::MemVfs;
+use softshell_storage::batch::WriteBatch;
+use softshell_storage::commit::SyncPolicy;
+use softshell_storage::db::{Storage, StorageOptions};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let vfs = Arc::new(MemVfs::new());
+    let dir = Path::new("db");
+
+    let storage = Storage::open(vfs.clone(), dir, StorageOptions::default())?;
+    let mut batch = WriteBatch::new(1 << 20, &Limits::default());
+    batch.put(b"tide", b"high")?;
+    batch.delete(b"moon")?;
+
+    // `write` returns once the commit is synced, and it is then visible.
+    let last = storage.write(batch, SyncPolicy::Always)?;
+    assert_eq!(storage.snapshot().sequence(), last);
+    storage.close()?;
+
+    // Opening the directory again recovers every durable commit.
+    let storage = Storage::open(vfs, dir, StorageOptions::default())?;
+    assert_eq!(storage.snapshot().sequence(), last);
+    storage.close()?;
+    Ok(())
+}
+```
+
+On Linux, `softshell_platform::os::OsVfs` puts the database on the real filesystem instead.
+
+- One `Storage` at a time may hold a directory: a second open fails with `StorageError::Locked`.
+  Close it with `Storage::close`, which syncs every commit; dropping it does the same but can only
+  log an error.
+- After a failed WAL write, sync, or flush, every later commit returns `StorageError::Halted`, and
+  the engine never retries. Reopen the database to recover.
+- Open a database with limits at least as large as those it was written with, or replay fails with
+  `StorageError::Limit`.
+
+"Using it safely" in the API reference lists the rest.
+
+## Platforms
+
+`Storage` reaches files only through the `Vfs` trait of `softshell-platform`. In version 0.2.0,
+that crate's `OsVfs`, over the real filesystem, exists on Linux only, so on macOS and Windows the
+engine runs over `MemVfs` alone until roadmap tasks M1.3 and M1.4.
 
 ## Documentation
 

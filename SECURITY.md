@@ -2,14 +2,16 @@
 
 ## Supported versions
 
-softshellDB is in its design phase; there is no release yet. Security fixes
-land on `main` and reach users in the next release. There are no
-maintenance branches before 1.0 (`docs/05-release.md`).
+softshellDB is under construction: 0.2.0 is its first release with code,
+and the crash tests, long fuzz runs, and security sweep on its roadmap
+haven't run yet (`CHANGELOG.md`). Security fixes land on `main` and reach
+users in the next release. There are no maintenance branches before 1.0
+(`docs/05-release.md`).
 
 | Version | Supported |
 | :- | :- |
 | `main` | :white_check_mark: |
-| The newest release, once there is one | :white_check_mark: |
+| The newest release | :white_check_mark: |
 | Earlier commits and releases | :x: |
 
 ## Reporting a vulnerability
