@@ -36,8 +36,9 @@ both lean on `unsafe` code or memory-mapped files in practice, which ADR-0003 ru
 
 ## Modules
 
-M3.1 built `key`, `error`, `batch`, and `wal`, M3.2 built `memtable`, and M3.3 built `commit` and
-the write half of `db`. The task column names the task that builds each of the others.
+M3.1 built `key`, `error`, `batch`, and `wal`, M3.2 built `memtable`, M3.3 built `commit` and the
+write half of `db`, and M3.4 built `sst` and `bloom`. The task column names the task that builds
+each of the others.
 
 | Module | Provides | Task |
 | :- | :- | :- |
@@ -478,8 +479,9 @@ comes with M3.5.
 
 ## SST files
 
-M3.4 builds this format, version 1. Files are written to `tmp/NNNNNN.sst`, synced, renamed into
-the database directory, and the directory is synced; only then may a version edit name them.
+Built in M3.4 as described here, in the `sst` and `bloom` modules, as format version 1. Files are
+written to `tmp/NNNNNN.sst`, synced, renamed into the database directory, and the directory is
+synced; only then may a version edit name them. M3.5 builds the version edits.
 
 ```text
 [data block 0] … [data block n]
@@ -506,6 +508,57 @@ the database directory, and the directory is synced; only then may a version edi
   file". It uses 10 bits per key and 7 probes: with `h = mix64(fnv1a64(user_key))`, where `mix64`
   is SplitMix64's finalizer, probe `i` is `(low32(h) + i × high32(h)) mod m`. The hash is part of
   the format, and changing it is a format change.
+
+The code settles what the format above left open:
+
+- **One encoding per file:** an entry's shared prefix length is always the longest prefix its key
+  shares with the key before it, and 0 at a restart point. The restart offsets are exactly the
+  offsets of entries 0, 16, 32, and so on. So the same entries always give the same bytes, and a
+  reader rejects any other encoding with `BadPrefix` or `BadRestarts`.
+- **Keys:** data and index blocks hold internal keys, in internal-key order; the metaindex holds
+  `filter` and `properties`, in byte order. A tombstone's value is empty. Each data block's index
+  key is the block's last internal key.
+- **Compression:** the 12.5% rule covers every block: the filter, properties, metaindex, and index
+  blocks too. A block is stored compressed when its SLZ stream, times 8, is at most its own length
+  times 7.
+- **The filter:** the filter block is the bit array alone, `m = 8 × ⌈max(10n, 64) / 8⌉` bits for
+  `n` distinct user keys. Bit `b` is bit `b mod 8` of byte `b / 8`, counting from the least
+  significant bit.
+- **The properties block:** the entry count, the smallest and largest sequence numbers, and the
+  data blocks' raw and stored sizes, as varints, then the smallest and largest internal keys, each
+  as a varint length and its bytes.
+- **The layout:** the blocks follow one another from offset 0 to the footer, with no gap and no
+  overlap, in the order the format shows. `Table::open` reads the footer first. It then checks
+  each handle before reading its block: that the block, with its trailer, sits where the layout
+  puts it (`Misplaced`) and ends before the block after it (`OutOfBounds`), and that its size is
+  at most `Limits::max_decompressed_bytes` (a `Limit` error). So it checks the index and
+  metaindex handles, then reads the metaindex; checks the properties and filter handles, then
+  reads the index; and checks every data block's handle before it reads the filter and the
+  properties. Data blocks are read when a lookup or an iterator reaches them.
+- **Checks at open:** the properties must agree with the rest of the file. There must be at least
+  one entry, and one for each data block. The largest key must be the index's last key, and the
+  stored data size must be the filter block's offset. The smallest key must not come after the
+  largest, and both keys' sequence numbers must lie within the sequence range. The entry count, the smallest key, the raw size, and the sequence range
+  can't be checked without reading every block, and M4.4's `check()` reads them all. Each data
+  block read must end with its index key and start after the index key before it
+  (`IndexMismatch`).
+- **Errors:** damage is `StorageError::Corruption` with the file, an offset, and
+  `CorruptionDetail::Sst`, or `BadMagic` and `UnsupportedVersion` with `Format::Sst`. The offset is
+  the footer's for the footer and its two handles, the metaindex block's for the filter and
+  properties handles, the index block's for the data handles, the properties block's for
+  `BadProperties`, and the block's own for everything inside a block. A key, value, or block over
+  the reader's limits is `StorageError::Limit` with the same file and offset, never corruption.
+- **The writer:** `TableWriter::add` takes versions in strictly increasing internal-key order,
+  with `None` as a tombstone's value, and refuses any other order with
+  `InvalidInput::KeyNotAfter`. It ends a data block once the block reaches `block_bytes`, and
+  earlier if the next entry would push it past `max_decompressed_bytes`, so every block it writes
+  is one a reader with the same limits accepts. `finish` refuses a table with no entries with
+  `InvalidInput::EmptyTable`. A writer dropped before `finish`, or one that fails, leaves its file
+  in `tmp/`, which M3.5's open removes.
+- **The reader:** `Table::get(user_key, at)` asks the filter first, then returns the newest version
+  of the key at or below sequence number `at`, a tombstone included. `Table::range` and
+  `Table::iter` return every version in internal-key order, from either end, and an iterator ends
+  after the first error it returns.
 
 ## The manifest, `CURRENT`, and `IDENTITY`
 
@@ -688,6 +741,7 @@ seeds from `fuzz/corpus/<target>/`.
 | 4 | `halt_on_sync_error` and `halt_on_flush_error`: `FaultVfs` fails one sync or write; every later write returns `Halted`, reads still work, and reopen recovers | M3.3, M3.5 |
 | 3, 4 | The rest of `crates/storage/tests/write_path.rs`: halting after a failed WAL write and a failed `Interval` sync, the syncer's timing, commit order across policies, dropped tickets, close, and a crash after a sync | M3.3 |
 | 5 | `corruption`: flips each byte of each file type in turn, then opens and reads | M3.7 |
+| 5 | `crates/storage/tests/sst.rs`: every one-byte change and every cut-off copy of a table is `Corruption`; a handle outside the file or over the limit is rejected before its block is read; each layout, checksum, metaindex, properties, and index check rejects a hand-built file; and `sst_model` reads random tables as a `BTreeMap` model does | M3.4 |
 | 5 | Fuzz targets `wal_segment`, `wal_batch`, `sst_block`, `sst_footer`, `sst_file`, `manifest`, `current_file`, and `identity_file` | M3.1, M3.4, M3.5 |
 | 5 | `fixtures_v1`: reads every committed fixture of every version and checks its contents | M3.1, M3.4, M3.5 |
 | 6, 7, 9 | `check()` after every install under the `dev` feature, and `compaction_invariants` over random workloads | M4.1, M4.4 |

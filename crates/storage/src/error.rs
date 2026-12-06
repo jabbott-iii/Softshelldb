@@ -33,6 +33,7 @@ use softshell_platform::error::VfsError;
 
 use crate::batch::BatchError;
 use crate::key::Sequence;
+use crate::sst::SstError;
 
 /// Why a storage operation failed.
 ///
@@ -156,6 +157,9 @@ pub enum Measure {
     Value,
     /// A write batch's encoded size, against the bound it was made with.
     Batch,
+    /// A block of an SST file, compressed or not, against
+    /// [`Limits::max_decompressed_bytes`](softshell_core::limits::Limits::max_decompressed_bytes).
+    Block,
 }
 
 impl fmt::Display for Measure {
@@ -164,27 +168,32 @@ impl fmt::Display for Measure {
             Self::Key => "key",
             Self::Value => "value",
             Self::Batch => "write batch",
+            Self::Block => "table block",
         })
     }
 }
 
 /// A file format of the engine, which a [`CorruptionDetail`] names.
 ///
-/// Roadmap tasks M3.4 and M3.5 add the SST, manifest, `CURRENT`, and
-/// `IDENTITY` formats, so new variants may come in any release.
+/// Roadmap task M3.5 adds the manifest, `CURRENT`, and `IDENTITY` formats,
+/// so new variants may come in any release.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Format {
     /// A write-ahead log (WAL) segment, `NNNNNN.wal`.
     Wal,
+    /// A sorted string table (SST), `NNNNNN.sst`.
+    Sst,
 }
 
 impl Format {
-    /// The magic bytes at the start of the format's header.
+    /// The format's magic bytes: at the start of a WAL segment's header,
+    /// and at the end of an SST file's footer.
     #[must_use]
     pub const fn magic(self) -> [u8; 4] {
         match self {
             Self::Wal => crate::wal::MAGIC,
+            Self::Sst => crate::sst::MAGIC,
         }
     }
 
@@ -193,6 +202,7 @@ impl Format {
     pub const fn version(self) -> u32 {
         match self {
             Self::Wal => crate::wal::VERSION,
+            Self::Sst => crate::sst::VERSION,
         }
     }
 }
@@ -201,6 +211,7 @@ impl fmt::Display for Format {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::Wal => "WAL segment",
+            Self::Sst => "SST file",
         })
     }
 }
@@ -219,12 +230,14 @@ pub enum CorruptionDetail {
     Framing(Damage),
     /// The file holds no records, so not even its header.
     MissingHeader,
-    /// The header doesn't start with the format's magic bytes.
+    /// A WAL segment's header doesn't start with the format's magic
+    /// bytes, or an SST file's footer doesn't end with them.
     BadMagic {
         /// The format the file should be in.
         format: Format,
     },
-    /// The header gives a format version this build doesn't read.
+    /// The header or footer gives a format version this build doesn't
+    /// read.
     UnsupportedVersion {
         /// The format the file should be in.
         format: Format,
@@ -260,6 +273,10 @@ pub enum CorruptionDetail {
         /// The batch's first sequence number.
         found: Sequence,
     },
+    /// A part of an SST file doesn't decode, or breaks a rule of the
+    /// format. Never [`SstError::TooLarge`], which is a
+    /// [`StorageError::Limit`].
+    Sst(SstError),
 }
 
 impl CorruptionDetail {
@@ -268,6 +285,7 @@ impl CorruptionDetail {
         match self {
             Self::MalformedHeader(error) => Some(error),
             Self::Batch(error) => Some(error),
+            Self::Sst(error) => Some(error),
             Self::Framing(_)
             | Self::MissingHeader
             | Self::BadMagic { .. }
@@ -286,11 +304,17 @@ impl fmt::Display for CorruptionDetail {
             Self::MissingHeader => f.write_str("the file has no header record"),
             Self::BadMagic { format } => {
                 let magic = format.magic();
-                write!(
-                    f,
-                    "the header doesn't start with `{}`, the magic of a {format}",
-                    magic.escape_ascii()
-                )
+                let magic = magic.escape_ascii();
+                match format {
+                    Format::Wal => write!(
+                        f,
+                        "the header doesn't start with `{magic}`, the magic of a {format}"
+                    ),
+                    Format::Sst => write!(
+                        f,
+                        "the footer doesn't end with `{magic}`, the magic of an {format}"
+                    ),
+                }
             }
             Self::UnsupportedVersion { format, found } => write!(
                 f,
@@ -313,6 +337,7 @@ impl fmt::Display for CorruptionDetail {
                 f,
                 "a write batch starts at sequence number {found}, not at {expected}, right after the batch before it"
             ),
+            Self::Sst(_) => f.write_str("a part of the SST file isn't valid"),
         }
     }
 }
@@ -357,6 +382,12 @@ pub enum InvalidInput {
     /// [`SyncPolicy::Always`](crate::commit::SyncPolicy::Always) syncs
     /// before each commit returns.
     ZeroInterval,
+    /// An entry added to an SST file doesn't come after the entry before
+    /// it in internal-key order: an SST holds each version once, sorted.
+    KeyNotAfter,
+    /// An SST file was finished with no entries. Every SST holds at least
+    /// one, so its smallest and largest keys exist.
+    EmptyTable,
 }
 
 impl fmt::Display for InvalidInput {
@@ -377,6 +408,10 @@ impl fmt::Display for InvalidInput {
                 "a write batch starts at sequence number {found}, which isn't after the memtable's last, {last}"
             ),
             Self::ZeroInterval => f.write_str("an interval sync policy with an interval of zero"),
+            Self::KeyNotAfter => f.write_str(
+                "an SST entry whose key doesn't come after the key of the entry before it",
+            ),
+            Self::EmptyTable => f.write_str("an SST file with no entries"),
         }
     }
 }
@@ -443,6 +478,19 @@ mod tests {
                 },
                 "corruption in db/000007.wal at offset 32768: a write batch starts at sequence number 13, not at 11, right after the batch before it",
             ),
+            (
+                CorruptionDetail::BadMagic {
+                    format: Format::Sst,
+                },
+                "corruption in db/000007.wal at offset 32768: the footer doesn't end with `SSST`, the magic of an SST file",
+            ),
+            (
+                CorruptionDetail::UnsupportedVersion {
+                    format: Format::Sst,
+                    found: 9,
+                },
+                "corruption in db/000007.wal at offset 32768: SST file format version 9 is not supported; this build reads version 1",
+            ),
         ];
         for (detail, expected) in cases {
             let err = corruption(detail);
@@ -464,10 +512,19 @@ mod tests {
             "corruption in db/000007.wal at offset 32768: the header record is malformed, at an offset within the record: unexpected end of input at offset 4: needed 4 bytes, 1 left"
         );
 
-        let err = corruption(CorruptionDetail::Batch(BatchError::Malformed(cut)));
+        let err = corruption(CorruptionDetail::Batch(BatchError::Malformed(cut.clone())));
         assert_eq!(
             Chain::new(&err).to_string(),
             "corruption in db/000007.wal at offset 32768: the record there isn't a valid write batch: the batch is malformed, at an offset within the record: unexpected end of input at offset 4: needed 4 bytes, 1 left"
+        );
+
+        let err = corruption(CorruptionDetail::Sst(SstError::Malformed {
+            part: crate::sst::Part::Index,
+            error: cut,
+        }));
+        assert_eq!(
+            Chain::new(&err).to_string(),
+            "corruption in db/000007.wal at offset 32768: a part of the SST file isn't valid: the index block is malformed, at an offset within its decompressed bytes: unexpected end of input at offset 4: needed 4 bytes, 1 left"
         );
     }
 
@@ -521,6 +578,19 @@ mod tests {
             "a write batch of 101 bytes is over the limit of 100 bytes"
         );
         assert!(err.source().is_none());
+        let err = StorageError::Limit {
+            what: Measure::Block,
+            max: 4096,
+            found: 70_000,
+            location: Some(Location {
+                file: PathBuf::from("db/000012.sst"),
+                offset: 1234,
+            }),
+        };
+        assert_eq!(
+            err.to_string(),
+            "a table block of 70000 bytes is over the limit of 4096 bytes, in db/000012.sst at offset 1234"
+        );
     }
 
     #[test]
@@ -555,6 +625,14 @@ mod tests {
             (
                 InvalidInput::ZeroInterval,
                 "invalid input: an interval sync policy with an interval of zero",
+            ),
+            (
+                InvalidInput::KeyNotAfter,
+                "invalid input: an SST entry whose key doesn't come after the key of the entry before it",
+            ),
+            (
+                InvalidInput::EmptyTable,
+                "invalid input: an SST file with no entries",
             ),
         ];
         for (input, expected) in cases {

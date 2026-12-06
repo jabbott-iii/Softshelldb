@@ -225,6 +225,21 @@ target for at least an hour. The `softshell-fuzz` crate in `fuzz/` is a binary w
   rebuild an equal batch. Tight limits may only turn a batch into a limit error, or give one in
   place of the defaults' error. And a batch built from the input's two halves, a put, a delete,
   and a put of an empty value, must encode and decode back, which tries the writer on every input.
+  `sst_block` decodes the bytes as a block's contents after decompression, three times: as a data,
+  an index, and a metaindex block. Tight limits may only turn a block into a limit error, or give
+  one in place of the defaults' error. A cursor over a block that decodes must walk its entries
+  forward, each key after the one before in the block's order, with no tombstone in a data block
+  holding a value. It must walk the same entries backward and find each one by seeking its key, and
+  the entries, added to a new block, must give the input again. `sst_footer` decodes the bytes as
+  a footer, and their start as a block handle, and whatever decodes must encode to the same bytes.
+  `sst_file` opens the bytes as a whole SST file and reads every entry. Tight limits may only turn
+  the read into a `Limit` error. A file that reads must hold one or more entries, in order, the
+  last one the largest key its properties give, and reading backward must give the same entries.
+  For the first 256 entries, `get` with the entry's key and sequence number must find what a search
+  of the entries finds, or nothing when the filter rules the key out: a damaged filter can drop a
+  key without the reader noticing. Two ranges, read from each end, must give the entries within
+  their bounds. And the entries, written again by the writer, must read back the same, which tries
+  the writer on every file that reads.
 - `--secs` sets the time each target spends on mutated inputs after its seeds: 60 by default, and
   0 for the seeds alone. Without `--target`, every target runs in turn. The fuzzer exits with code
   0 when nothing was found, 1 for a finding or a run that couldn't go on, and 2 for a command line

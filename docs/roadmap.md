@@ -939,7 +939,7 @@ durable), ADR-0016 (checksums and versioned formats), and ADR-0018 (our own test
       syncs), and `halt_on_sync_error` pass.
   - Verify: `cargo test -p softshell-storage --offline --locked` (expect every result `ok`)
 
-- [ ] **M3.4 — storage: SST files and bloom filters**
+- [x] **M3.4 — storage: SST files and bloom filters**
   - Note (from M0.2): `limits::tests::default_limits_let_a_maximum_document_decompress` in
     `softshell-core` sizes the largest one-entry data block from "SST files" in
     `subsystems/storage-engine.md`: a 4-byte keyspace prefix, an 8-byte internal key trailer,
@@ -953,6 +953,30 @@ durable), ADR-0016 (checksums and versioned formats), and ADR-0018 (our own test
   - Note (from M3.1): 2026-12-05: `InternalKey` has no parser yet. Reading one back from an SST
     block, with checks for its 8-byte trailer and a known kind, is this task's, and so is its
     fuzz coverage through the SST targets.
+  - Note: 2026-12-05: built and verified on Linux x86_64 with rustc 1.100.1, in the `sst` and
+    `bloom` modules, with `InternalKey::decode`, which reads a key back and checks its 8-byte
+    trailer and its kind, as M3.1's note asked. "SST files" in
+    [`subsystems/storage-engine.md`](subsystems/storage-engine.md) now records how the code settles
+    what the format left open: one encoding for each set of entries, the 12.5% rule on every
+    block, the filter's size and bit order, the properties' fields, the layout and the order
+    `Table::open` checks it in, and the offset each error names. The data block has exactly the
+    framing that M0.2's `default_limits_let_a_maximum_document_decompress` assumes, so neither that
+    test nor "Limits" in `subsystems/core.md` changed.
+  - Note: 2026-12-05: in `tests/sst.rs`, a `Vfs` that records every read shows that `Table::open`
+    rejects a handle outside the file, or over `max_decompressed_bytes`, before reading that block.
+    Every one-byte change (XOR with 0x01, 0x80, or 0xFF) and every cut-off copy of a written table
+    is `Corruption`, and `sst_model` reads 60 random tables as a `BTreeMap` model does, from both
+    ends. A second encoder in Python, written from the specs and not kept in the repository, wrote
+    the 12 fixtures in `tests/fixtures/sst/v1/`, each with a JSON file of its options and entries.
+    `fixtures_v1` reads all 12 and checks that `TableWriter` writes the same bytes. The largest,
+    `mixed-compression`, is 2,706 bytes, and `big-value` holds a 70,000-byte value in 302.
+  - Note: 2026-12-05: `cargo xtask fuzz-smoke --target sst_file --secs 60` ran 1,805,042 inputs in
+    60.1 s from `--seed 1796529980056990613`, `--target sst_block` ran 1,426,045 in 60.0 s from
+    `--seed 1796530040191736427`, and `--target sst_footer` ran 2,048,193 in 60.0 s from
+    `--seed 1796530141909093220`, all with no findings. The seeds are 18 files (the 12 fixtures and
+    6 invalid ones), 15 blocks (10 valid and 5 invalid), and 19 footers (the fixtures' 12 and 7
+    invalid). `.gitattributes` marks `*.sst`, `*.block`, and `*.footer` as `binary`. The storage
+    crate's tests and doc tests went from 124 to 200, and all pass.
   - Depends: M1.1, M2.3
   - Do:
     - Build the SST writer and reader, the block format, and the bloom filter, as "SST files" in
@@ -988,6 +1012,13 @@ durable), ADR-0016 (checksums and versioned formats), and ADR-0018 (our own test
     The random database ID comes from a `Pcg32` seeded by `RandomState`, because
     `OsEntropy` is built on Linux only; once M1.3 and M1.4 build it on macOS and Windows,
     `IDENTITY`'s ID can come from it. `StorageOptions` has only `limits` so far.
+  - Note (from M3.4): 2026-12-05: `TableWriter::create(vfs, dir, number, options, limits)` makes
+    `dir/tmp/` and creates `dir/tmp/NNNNNN.sst` there, failing if that file exists, and `finish`
+    renames it to `dir/NNNNNN.sst` with `rename_durable` and returns a `TableInfo`. Its
+    `TableProperties` hold what a version edit records: the smallest and largest internal keys and
+    the sequence range. A writer dropped before `finish`, or one that fails, leaves its file in
+    `tmp/`, so open must empty `tmp/` before any writer reuses a number. Open each live table with
+    `Table::open(vfs, path, limits)`, with limits at least as large as the writer's.
   - Depends: M3.3, M3.4
   - Do:
     - Build the manifest, `CURRENT`, `IDENTITY`, `LOCK`, flushing, and recovery on open, as
@@ -1008,6 +1039,11 @@ durable), ADR-0016 (checksums and versioned formats), and ADR-0018 (our own test
     `Iter` of `Entry` values that borrow the memtable. So the merging iterator keeps its own clone
     of each memtable, skips versions newer than the snapshot, and calls `.rev()` for a reverse scan.
     `MemTable::get` returns a tombstone as an `Entry`, which ends the search of older sources.
+  - Note (from M3.4): 2026-12-05: `Table::range` takes the same `RangeBounds<[u8]>` over user keys
+    and returns every version in internal-key order, as a double-ended `TableIter` that holds the
+    table through an `Arc`. Its items are `Result<TableEntry, StorageError>`, because a data block
+    is read and checked only when the iterator reaches it; after an error it ends. `Table::get`
+    returns a tombstone as a `TableEntry`, as `MemTable::get` does.
   - Note (from M3.3): 2026-12-05: `Snapshot` holds only a sequence number: `snapshot` returns the
     visible one, and `writer_view` the last one appended. The active memtable sits in the commit
     queue mutex in `commit::Shared`, so making a snapshot pin the memtables, and publishing a clone
@@ -1122,6 +1158,11 @@ cache), and ADR-0016 (checksums and versioned formats).
     result `ok`)
 
 - [ ] **M4.4 — storage: checkpoints, integrity checks, and stats**
+  - Note (from M3.4): 2026-12-05: `Table::open` checks only what it can without reading every data
+    block. So `check()` must read every block of each table and compare it with the properties: the
+    entry count, the smallest key, the raw data size, and the sequence range. It must also check
+    that the filter holds every user key: a lookup trusts the filter, and nothing else checks that
+    it does.
   - Depends: M4.1
   - Do:
     - Build `Storage::checkpoint`, `Storage::check`, `CheckReport`, and `StorageStats`, as

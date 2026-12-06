@@ -1,0 +1,9 @@
+{
+  "block_bytes": 4096,
+  "compression": "none",
+  "entries": [
+    ["put", {"$bytes": "ZWRnZQ=="}, 72057594037927935, {"$bytes": "bGFyZ2VzdA=="}],
+    ["delete", {"$bytes": "ZWRnZQ=="}, 1099511627776],
+    ["put", {"$bytes": "ZWRnZQ=="}, 0, {"$bytes": "emVybw=="}]
+  ]
+}

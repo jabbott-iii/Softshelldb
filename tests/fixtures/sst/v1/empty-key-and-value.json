@@ -1,0 +1,10 @@
+{
+  "block_bytes": 4096,
+  "compression": "slz",
+  "entries": [
+    ["put", {"$bytes": ""}, 3, {"$bytes": ""}],
+    ["delete", {"$bytes": ""}, 2],
+    ["put", {"$bytes": ""}, 1, {"$bytes": "b25l"}],
+    ["put", {"$bytes": "eA=="}, 4, {"$bytes": ""}]
+  ]
+}

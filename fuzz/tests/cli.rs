@@ -106,6 +106,9 @@ fn the_seeds_alone_pass_every_target_and_leave_no_files() {
         "framing",
         "wal_segment",
         "wal_batch",
+        "sst_block",
+        "sst_footer",
+        "sst_file",
     ];
     let dir = scratch("seeds", &targets);
     let run = fuzz(&dir, &["--secs", "0", "--seed", "5"]);
@@ -116,7 +119,7 @@ fn the_seeds_alone_pass_every_target_and_leave_no_files() {
         run.stdout
     );
     let lines: Vec<&str> = run.stdout.lines().collect();
-    assert_eq!(lines.len(), 17, "{lines:?}");
+    assert_eq!(lines.len(), 23, "{lines:?}");
     for target in targets {
         let (_, done) = clean_target(&lines, target, 0, 5);
         assert_eq!(
@@ -126,7 +129,7 @@ fn the_seeds_alone_pass_every_target_and_leave_no_files() {
         let crashes = dir.join("crashes").join(target);
         assert_eq!(fs::read_dir(crashes).unwrap().count(), 0);
     }
-    assert_eq!(lines[16], "fuzz: no findings");
+    assert_eq!(lines[22], "fuzz: no findings");
 }
 
 #[test]
@@ -153,7 +156,7 @@ fn an_unknown_target_is_a_command_line_error() {
     assert_eq!((run.code, run.stdout.as_str()), (Some(2), ""));
     assert!(
         run.stderr.starts_with(
-            "error: invalid value `xml` for `--target`: no such target; the targets are json, jsonc, sdoc, keycode, slz, framing, wal_segment, wal_batch\n\nusage: softshell-fuzz "
+            "error: invalid value `xml` for `--target`: no such target; the targets are json, jsonc, sdoc, keycode, slz, framing, wal_segment, wal_batch, sst_block, sst_footer, sst_file\n\nusage: softshell-fuzz "
         ),
         "{}",
         run.stderr
@@ -202,6 +205,21 @@ fn help_prints_the_usage_and_the_targets() {
     );
     assert!(
         run.stdout.contains("\n  wal_batch   WAL batch"),
+        "{}",
+        run.stdout
+    );
+    assert!(
+        run.stdout.contains("\n  sst_block   SST blocks"),
+        "{}",
+        run.stdout
+    );
+    assert!(
+        run.stdout.contains("\n  sst_footer  SST footers"),
+        "{}",
+        run.stdout
+    );
+    assert!(
+        run.stdout.contains("\n  sst_file    SST files"),
         "{}",
         run.stdout
     );

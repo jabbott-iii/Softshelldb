@@ -27,7 +27,50 @@ use std::cmp::Ordering;
 use std::fmt;
 
 /// The size of an internal key's trailer.
-const TRAILER_BYTES: usize = 8;
+pub(crate) const TRAILER_BYTES: usize = 8;
+
+/// The trailer of the version numbered `sequence`, of `kind`: the
+/// big-endian bitwise NOT of `(sequence << 8) | kind`.
+pub(crate) const fn trailer(sequence: Sequence, kind: ValueKind) -> [u8; TRAILER_BYTES] {
+    // `Sequence` holds at most 56 bits, so the shift loses none.
+    (!((sequence.get() << 8) | kind.to_byte() as u64)).to_be_bytes()
+}
+
+/// Compares two encoded internal keys as [`InternalKey`]'s order does: by
+/// user key, bytewise, then by trailer, so newer versions come first.
+///
+/// Bytes shorter than a trailer aren't internal keys; they compare bytewise
+/// against each other and before every internal key, which keeps the order
+/// total. Callers check keys with [`InternalKey::decode`] first.
+pub(crate) fn compare_encoded(a: &[u8], b: &[u8]) -> Ordering {
+    match (split_encoded(a), split_encoded(b)) {
+        (Some((a_key, a_trailer)), Some((b_key, b_trailer))) => {
+            a_key.cmp(b_key).then_with(|| a_trailer.cmp(b_trailer))
+        }
+        (None, None) => a.cmp(b),
+        (None, Some(_)) => Ordering::Less,
+        (Some(_), None) => Ordering::Greater,
+    }
+}
+
+/// The user key and the trailer of an encoded internal key, or `None` when
+/// the bytes are shorter than a trailer.
+fn split_encoded(bytes: &[u8]) -> Option<(&[u8], &[u8; TRAILER_BYTES])> {
+    bytes.split_last_chunk()
+}
+
+/// The kind of an encoded internal key, or `None` when the bytes aren't
+/// one: shorter than a trailer, or with an unknown kind.
+pub(crate) fn kind_of(bytes: &[u8]) -> Option<ValueKind> {
+    let (_, &[.., low]) = split_encoded(bytes)?;
+    ValueKind::from_byte(!low)
+}
+
+/// The user key of an encoded internal key: every byte but the trailer.
+/// Bytes shorter than a trailer are returned whole.
+pub(crate) fn user_key_of(bytes: &[u8]) -> &[u8] {
+    split_encoded(bytes).map_or(bytes, |(user_key, _)| user_key)
+}
 
 /// A position in commit order: the number the commit step gives each
 /// operation, one after another.
@@ -152,12 +195,34 @@ impl InternalKey {
     /// wrote, of `kind`.
     #[must_use]
     pub fn new(user_key: &[u8], sequence: Sequence, kind: ValueKind) -> Self {
-        // `Sequence` holds at most 56 bits, so the shift loses none.
-        let trailer = !((sequence.get() << 8) | u64::from(kind.to_byte()));
         let mut bytes = Vec::with_capacity(user_key.len().saturating_add(TRAILER_BYTES));
         bytes.extend_from_slice(user_key);
-        bytes.extend_from_slice(&trailer.to_be_bytes());
+        bytes.extend_from_slice(&trailer(sequence, kind));
         Self { bytes }
+    }
+
+    /// Reads an internal key back from its encoding, as
+    /// [`as_bytes`](Self::as_bytes) gives it: a user key, then an 8-byte
+    /// trailer whose low byte, inverted, is a [`ValueKind`].
+    ///
+    /// Returns `None` for bytes shorter than the trailer, or a trailer of
+    /// any other kind. Every 56-bit sequence number is accepted.
+    ///
+    /// ```
+    /// use softshell_storage::key::{InternalKey, Sequence, ValueKind};
+    ///
+    /// let key = InternalKey::new(b"tide", Sequence::MAX, ValueKind::Delete);
+    /// assert_eq!(InternalKey::decode(key.as_bytes()), Some(key));
+    /// assert_eq!(InternalKey::decode(b"short"), None);
+    /// // A trailer whose inverted low byte is 2 names no kind.
+    /// assert_eq!(InternalKey::decode(&[0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFD]), None);
+    /// ```
+    #[must_use]
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        kind_of(bytes)?;
+        Some(Self {
+            bytes: bytes.to_vec(),
+        })
     }
 
     /// The encoded key: the user key, then the trailer.
@@ -181,8 +246,8 @@ impl InternalKey {
     /// Whether this version holds a value or is a tombstone.
     #[must_use]
     pub fn kind(&self) -> ValueKind {
-        // `new` stores only the bytes of `ValueKind`, so the low byte of
-        // the inverted trailer is 0 or 1.
+        // `new` stores only the bytes of `ValueKind`, and `decode` accepts
+        // only those, so the low byte of the inverted trailer is 0 or 1.
         if (!self.trailer() & 0xFF) == u64::from(ValueKind::Put.to_byte()) {
             ValueKind::Put
         } else {
@@ -197,17 +262,14 @@ impl InternalKey {
 
     /// The user key and the trailer.
     fn split(&self) -> (&[u8], &[u8; TRAILER_BYTES]) {
-        self.bytes
-            .split_last_chunk()
-            .expect("`InternalKey::new` always appends the 8-byte trailer")
+        split_encoded(&self.bytes)
+            .expect("`InternalKey::new` and `decode` always hold the 8-byte trailer")
     }
 }
 
 impl Ord for InternalKey {
     fn cmp(&self, other: &Self) -> Ordering {
-        let (key, trailer) = self.split();
-        let (other_key, other_trailer) = other.split();
-        key.cmp(other_key).then_with(|| trailer.cmp(other_trailer))
+        compare_encoded(&self.bytes, &other.bytes)
     }
 }
 
@@ -384,6 +446,114 @@ mod tests {
                 }
                 Ok(())
             },
+        );
+    }
+
+    #[test]
+    fn decode_reads_back_what_new_encodes() {
+        check(
+            "an internal key decodes from its bytes to itself",
+            2_000,
+            random_version,
+            |(user_key, sequence, kind)| {
+                let key = InternalKey::new(user_key, *sequence, *kind);
+                match InternalKey::decode(key.as_bytes()) {
+                    Some(decoded) if decoded == key && decoded.as_bytes() == key.as_bytes() => {
+                        Ok(())
+                    }
+                    other => Err(format!("{key:?} decodes as {other:?}")),
+                }
+            },
+        );
+    }
+
+    #[test]
+    fn decode_refuses_bytes_shorter_than_a_trailer() {
+        for len in 0..8 {
+            assert_eq!(InternalKey::decode(&vec![0xFE; len]), None, "{len}");
+        }
+        // Eight bytes are a trailer with an empty user key.
+        let key = InternalKey::decode(&[0xFF; 7].into_iter().chain([0xFE]).collect::<Vec<_>>());
+        assert_eq!(
+            key,
+            Some(InternalKey::new(b"", Sequence::ZERO, ValueKind::Put))
+        );
+    }
+
+    #[test]
+    fn decode_refuses_every_kind_but_put_and_delete() {
+        for low in 0..=u8::MAX {
+            let mut bytes = b"k".to_vec();
+            bytes.extend_from_slice(&[0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xF8, low]);
+            let decoded = InternalKey::decode(&bytes);
+            match !low {
+                0 => assert_eq!(
+                    decoded,
+                    Some(InternalKey::new(b"k", seq(7), ValueKind::Delete))
+                ),
+                1 => assert_eq!(
+                    decoded,
+                    Some(InternalKey::new(b"k", seq(7), ValueKind::Put))
+                ),
+                _ => assert_eq!(decoded, None, "{low:#04x}"),
+            }
+        }
+    }
+
+    #[test]
+    fn encoded_keys_compare_as_internal_keys_do() {
+        check(
+            "compare_encoded agrees with InternalKey's order",
+            2_000,
+            |rng| (random_version(rng), random_version(rng)),
+            |((a_key, a_seq, a_kind), (b_key, b_seq, b_kind))| {
+                let a = InternalKey::new(a_key, *a_seq, *a_kind);
+                let b = InternalKey::new(b_key, *b_seq, *b_kind);
+                let encoded = compare_encoded(a.as_bytes(), b.as_bytes());
+                if encoded == a.cmp(&b) {
+                    Ok(())
+                } else {
+                    Err(format!("{a:?} vs {b:?}: {encoded:?}"))
+                }
+            },
+        );
+    }
+
+    #[test]
+    fn bytes_shorter_than_a_trailer_sort_first_and_bytewise() {
+        let key = InternalKey::new(b"", Sequence::MAX, ValueKind::Put);
+        assert_eq!(compare_encoded(b"zzzzzzz", key.as_bytes()), Ordering::Less);
+        assert_eq!(compare_encoded(key.as_bytes(), b""), Ordering::Greater);
+        assert_eq!(compare_encoded(b"a", b"b"), Ordering::Less);
+        assert_eq!(compare_encoded(b"b", b"a"), Ordering::Greater);
+        assert_eq!(compare_encoded(b"ab", b"ab"), Ordering::Equal);
+    }
+
+    #[test]
+    fn kind_of_and_user_key_of_read_encoded_keys() {
+        let put = InternalKey::new(b"ab", seq(3), ValueKind::Put);
+        let delete = InternalKey::new(b"", seq(3), ValueKind::Delete);
+        assert_eq!(kind_of(put.as_bytes()), Some(ValueKind::Put));
+        assert_eq!(kind_of(delete.as_bytes()), Some(ValueKind::Delete));
+        assert_eq!(kind_of(b"seven.."), None);
+        // The trailer's last byte holds the complement of the kind.
+        assert_eq!(
+            kind_of(&[0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, !2]),
+            None
+        );
+        // Eight `0xFF` bytes are the empty key's tombstone at sequence 0.
+        assert_eq!(kind_of(&[0xFF; 8]), Some(ValueKind::Delete));
+        assert_eq!(user_key_of(put.as_bytes()), b"ab");
+        assert_eq!(user_key_of(delete.as_bytes()), b"");
+        assert_eq!(user_key_of(b"short"), b"short");
+    }
+
+    #[test]
+    fn the_trailer_function_matches_new() {
+        let key = InternalKey::new(b"x", seq(0x0102), ValueKind::Delete);
+        assert_eq!(
+            &key.as_bytes()[1..],
+            trailer(seq(0x0102), ValueKind::Delete)
         );
     }
 

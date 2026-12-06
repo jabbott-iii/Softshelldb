@@ -21,7 +21,9 @@
 //! a panic or a hang.
 
 use std::borrow::Cow;
+use std::ops::Bound;
 use std::path::Path;
+use std::sync::Arc;
 
 use softshell_codec::framing::{
     self, BLOCK_BYTES, FilePosition, FramingError, FramingErrorKind, RecordTooLarge,
@@ -32,12 +34,19 @@ use softshell_codec::keycode::{self, KeyPart, KeycodeError, KeycodeErrorKind, Or
 use softshell_codec::sdoc::{self, SdocError, SdocErrorKind};
 use softshell_codec::slz::{self, SlzError, SlzErrorKind};
 use softshell_codec::value::{Object, Value};
+use softshell_core::bytes::ByteReader;
 use softshell_core::clock::Timestamp;
 use softshell_core::id::Id;
 use softshell_core::limits::Limits;
+use softshell_platform::mem::MemVfs;
+use softshell_platform::vfs::Vfs;
 use softshell_storage::batch::{BatchError, MAX_BATCH_BYTES, Op, WriteBatch};
 use softshell_storage::error::{CorruptionDetail, StorageError};
-use softshell_storage::key::Sequence;
+use softshell_storage::key::{InternalKey, Sequence, ValueKind};
+use softshell_storage::sst::{
+    Block, BlockBuilder, BlockCursor, BlockHandle, BlockKind, Footer, SstError, Table, TableEntry,
+    TableOptions, TableWriter,
+};
 use softshell_storage::wal::{Replayer, SegmentHeader, TornTail};
 
 /// One decoder to fuzz.
@@ -54,7 +63,7 @@ pub(crate) struct Target {
 }
 
 /// Every target, in the order a run without `--target` runs them.
-pub(crate) static TARGETS: [Target; 8] = [
+pub(crate) static TARGETS: [Target; 11] = [
     Target {
         name: "json",
         about: "JSON text, `softshell_codec::json::parse`",
@@ -94,6 +103,21 @@ pub(crate) static TARGETS: [Target; 8] = [
         name: "wal_batch",
         about: "WAL batch records, `softshell_storage::batch::WriteBatch::decode`",
         run: wal_batch_target,
+    },
+    Target {
+        name: "sst_block",
+        about: "SST blocks, `softshell_storage::sst::Block::decode` and `BlockCursor`",
+        run: sst_block_target,
+    },
+    Target {
+        name: "sst_footer",
+        about: "SST footers and block handles, `softshell_storage::sst::Footer::decode`",
+        run: sst_footer_target,
+    },
+    Target {
+        name: "sst_file",
+        about: "SST files, `softshell_storage::sst::Table::open`, `get`, and `range`",
+        run: sst_file_target,
     },
 ];
 
@@ -1006,11 +1030,346 @@ fn check_batch_builds(decode: DecodeBatch, input: &[u8]) -> Result<(), String> {
     }
 }
 
+/// SST blocks: the input is a block's contents, after decompression,
+/// read as a data, an index, and a metaindex block. Under tight limits a
+/// block may only gain a limit error, as [`check_block_limits`] says. A
+/// block that decodes must walk the same entries forward and backward, in
+/// its order, find each by seeking, and rebuild to the input exactly, as
+/// [`check_block_walks`] says.
+fn sst_block_target(input: &[u8]) -> Result<(), String> {
+    for kind in [BlockKind::Data, BlockKind::Index, BlockKind::Metaindex] {
+        let decoded = Block::decode(input.to_vec(), kind, &Limits::default());
+        check_block_limits(kind, input, decoded.as_ref())?;
+        if let Ok(block) = decoded {
+            check_block_walks(Arc::new(block), input)?;
+        }
+    }
+    Ok(())
+}
+
+/// Checks that tight limits only ever turn a block of `kind` into a limit
+/// error: a block that decodes under [`tight_limits`] must decode under
+/// the defaults, whose result is `default`, with as many entries, and one
+/// that fails under tight limits must fail with a limit error or the
+/// defaults' error.
+fn check_block_limits(
+    kind: BlockKind,
+    input: &[u8],
+    default: Result<&Block, &SstError>,
+) -> Result<(), String> {
+    match (
+        Block::decode(input.to_vec(), kind, &tight_limits()),
+        default,
+    ) {
+        (Ok(tight), Ok(block)) if tight.len() == block.len() => Ok(()),
+        (Ok(_), Ok(_)) => Err(format!("{kind:?}: tight limits change the entries decoded")),
+        (Ok(_), Err(err)) => Err(format!(
+            "{kind:?}: tight limits accept a block the defaults reject: {err}"
+        )),
+        (Err(err), Ok(_)) if !err.is_limit() => Err(format!(
+            "{kind:?}: tight limits reject a block the defaults accept, with an error that is not a limit: {err}"
+        )),
+        (Err(err), Err(default)) if !err.is_limit() && err != *default => Err(format!(
+            "{kind:?}: tight limits reject a block with another error that is not a limit: {err}, not {default}"
+        )),
+        (Err(_), _) => Ok(()),
+    }
+}
+
+/// A block entry's key and value, as a cursor reads them.
+type BlockEntry = (Vec<u8>, Vec<u8>);
+
+/// The keys and values a cursor reads from its position on, moving it
+/// with `step`: [`BlockCursor::advance`] or [`BlockCursor::retreat`].
+fn walk(
+    cursor: &mut BlockCursor,
+    step: fn(&mut BlockCursor) -> Result<(), SstError>,
+) -> Result<Vec<BlockEntry>, String> {
+    let mut entries = Vec::new();
+    while cursor.is_valid() {
+        entries.push((cursor.key().to_vec(), cursor.value().to_vec()));
+        step(cursor).map_err(|err| format!("a cursor fails in a decoded block: {err}"))?;
+    }
+    Ok(entries)
+}
+
+/// Checks a decoded `block` of the bytes `input`: a cursor walks its
+/// entries forward, as many as it has, each key after the one before in
+/// the block's order, and a tombstone's value empty in a data block; walks
+/// the same entries backward; seeks to each key and finds it; and the
+/// entries, added to a [`BlockBuilder`], give `input` again.
+fn check_block_walks(block: Arc<Block>, input: &[u8]) -> Result<(), String> {
+    let kind = block.kind();
+    let cursor_error =
+        |err: SstError| format!("{kind:?}: a cursor fails in a decoded block: {err}");
+    let mut cursor = BlockCursor::new(Arc::clone(&block));
+    cursor.seek_to_first().map_err(cursor_error)?;
+    let forward = walk(&mut cursor, BlockCursor::advance)?;
+    if forward.len() != block.len() {
+        return Err(format!(
+            "{kind:?}: a cursor walks {} entries of {}",
+            forward.len(),
+            block.len()
+        ));
+    }
+    for pair in forward.windows(2) {
+        let [(a, _), (b, _)] = pair else { continue };
+        let ordered = match kind {
+            BlockKind::Metaindex => a < b,
+            BlockKind::Data | BlockKind::Index => {
+                match (InternalKey::decode(a), InternalKey::decode(b)) {
+                    (Some(a), Some(b)) => a < b,
+                    _ => false,
+                }
+            }
+        };
+        if !ordered {
+            return Err(format!("{kind:?}: the keys walked aren't in order"));
+        }
+    }
+    if kind == BlockKind::Data {
+        let tombstone_value = forward.iter().any(|(key, value)| {
+            InternalKey::decode(key).is_some_and(|key| key.kind() == ValueKind::Delete)
+                && !value.is_empty()
+        });
+        if tombstone_value {
+            return Err("a decoded data block holds a tombstone with a value".to_owned());
+        }
+    }
+    cursor.seek_to_last().map_err(cursor_error)?;
+    let mut backward = walk(&mut cursor, BlockCursor::retreat)?;
+    backward.reverse();
+    if backward != forward {
+        return Err(format!("{kind:?}: walking backward reads other entries"));
+    }
+    for (key, value) in &forward {
+        cursor.seek(key).map_err(cursor_error)?;
+        if !cursor.is_valid()
+            || cursor.key() != key.as_slice()
+            || cursor.value() != value.as_slice()
+        {
+            return Err(format!("{kind:?}: seeking a key doesn't find its entry"));
+        }
+    }
+    let mut builder = BlockBuilder::new();
+    for (key, value) in &forward {
+        builder.add(key, value);
+    }
+    if builder.finish() != input {
+        return Err(format!("{kind:?}: the entries rebuild to other bytes"));
+    }
+    Ok(())
+}
+
+/// SST footers: the input is read as a footer, and its first bytes as a
+/// block handle. A footer that decodes must encode back to the input, and
+/// a handle to the bytes it was read from: each has one encoding.
+fn sst_footer_target(input: &[u8]) -> Result<(), String> {
+    if let Ok(footer) = Footer::decode(input)
+        && footer.encode().as_slice() != input
+    {
+        return Err("a decoded footer encodes to other bytes".to_owned());
+    }
+    let mut r = ByteReader::new(input);
+    if let Ok(handle) = BlockHandle::decode(&mut r)
+        && input.get(..r.position()) != Some(handle.encode().as_slice())
+    {
+        return Err("a decoded block handle encodes to other bytes".to_owned());
+    }
+    Ok(())
+}
+
+/// The path an `sst_file` input is opened at.
+const TABLE_PATH: &str = "000001.sst";
+
+/// An SST file opened, and every entry it holds, read forward.
+type ReadTable = (Table, Vec<TableEntry>);
+
+/// Opens `input` as an SST file under `limits`, and reads every entry.
+fn read_table(input: &[u8], limits: &Limits) -> Result<ReadTable, StorageError> {
+    let vfs = MemVfs::new();
+    let path = Path::new(TABLE_PATH);
+    let mut file = vfs.create_new(path).map_err(StorageError::Io)?;
+    file.append(input).map_err(StorageError::Io)?;
+    let table = Table::open(&vfs, path, limits)?;
+    let entries = table.iter().collect::<Result<Vec<_>, _>>()?;
+    Ok((table, entries))
+}
+
+/// SST files: the input is a whole file. Under tight limits it may only
+/// gain a limit error, as [`check_table_limits`] says. A file that opens
+/// and reads must read as [`check_table`] says, and its entries, written
+/// again by the writer, must read back the same.
+fn sst_file_target(input: &[u8]) -> Result<(), String> {
+    let default = read_table(input, &Limits::default());
+    check_table_limits(&default, &read_table(input, &tight_limits()))?;
+    match default {
+        Ok((table, entries)) => {
+            check_table(&table, &entries)?;
+            check_table_rewrites(&entries)
+        }
+        Err(_) => Ok(()),
+    }
+}
+
+/// Checks that tight limits only ever turn a read into a limit error:
+/// otherwise the file must read as under the defaults, as `default`, to
+/// the same entries or the same error.
+fn check_table_limits(
+    default: &Result<ReadTable, StorageError>,
+    tight: &Result<ReadTable, StorageError>,
+) -> Result<(), String> {
+    match (tight, default) {
+        (Err(StorageError::Limit { .. }), _) => Ok(()),
+        (Ok((_, tight)), Ok((_, read))) if tight == read => Ok(()),
+        (Ok(_), Ok(_)) => Err("tight limits change the entries read".to_owned()),
+        (Ok(_), Err(err)) => Err(format!(
+            "tight limits read a file the defaults reject: {err}"
+        )),
+        (Err(err), Ok(_)) => Err(format!(
+            "tight limits reject a file the defaults read, with an error that is not a limit: {err}"
+        )),
+        (Err(err), Err(default)) if err.to_string() != default.to_string() => Err(format!(
+            "tight limits reject a file with another error that is not a limit: {err}, not {default}"
+        )),
+        (Err(_), Err(_)) => Ok(()),
+    }
+}
+
+/// The entry `get(user_key, at)` must find among `entries`: the first at
+/// or after the newest version of `user_key` at `at`, if it is of
+/// `user_key`.
+fn expected_get<'a>(
+    entries: &'a [TableEntry],
+    user_key: &[u8],
+    at: Sequence,
+) -> Option<&'a TableEntry> {
+    let target = InternalKey::new(user_key, at, ValueKind::Put);
+    let index = entries.partition_point(|entry| entry.key() < &target);
+    entries
+        .get(index)
+        .filter(|entry| entry.user_key() == user_key)
+}
+
+/// The entries among `entries` whose user keys are within `bounds`.
+fn expected_range<'a>(
+    entries: &'a [TableEntry],
+    bounds: (Bound<&[u8]>, Bound<&[u8]>),
+) -> Vec<&'a TableEntry> {
+    entries
+        .iter()
+        .filter(|entry| std::ops::RangeBounds::contains(&bounds, entry.user_key()))
+        .collect()
+}
+
+/// Checks a `table` whose `entries` read forward without an error: there
+/// is one or more, each key after the one before; the last is the largest
+/// key the properties give; reading backward gives the same entries;
+/// `get` finds what [`expected_get`] does for each entry's key and
+/// sequence number, unless the filter rules the key out; and two ranges
+/// read, from each end, what [`expected_range`] gives.
+fn check_table(table: &Table, entries: &[TableEntry]) -> Result<(), String> {
+    let Some(last) = entries.last() else {
+        return Err("a file that opens holds no entries".to_owned());
+    };
+    if entries.windows(2).any(|pair| match pair {
+        [a, b] => a.key() >= b.key(),
+        _ => false,
+    }) {
+        return Err("the entries read aren't in order".to_owned());
+    }
+    if last.key() != &table.properties().largest {
+        return Err("the last entry isn't the largest key the properties give".to_owned());
+    }
+    let mut backward = table
+        .iter()
+        .rev()
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|err| format!("reading backward fails where reading forward doesn't: {err}"))?;
+    backward.reverse();
+    if backward != entries {
+        return Err("reading backward gives other entries".to_owned());
+    }
+    for entry in entries.iter().take(MAX_CHECKED_GETS) {
+        let user_key = entry.user_key();
+        let found = table
+            .get(user_key, entry.sequence())
+            .map_err(|err| format!("get fails where reading every entry doesn't: {err}"))?;
+        let expected = if table.may_contain(user_key) {
+            expected_get(entries, user_key, entry.sequence())
+        } else {
+            None
+        };
+        if found.as_ref() != expected {
+            return Err("get finds another entry than the entries read".to_owned());
+        }
+    }
+    let first = entries.first().map_or(&[][..], TableEntry::user_key);
+    let middle = entries
+        .get(entries.len() / 2)
+        .map_or(&[][..], TableEntry::user_key);
+    let ranges = [
+        (Bound::Excluded(first), Bound::Included(last.user_key())),
+        (Bound::Included(first), Bound::Excluded(middle)),
+    ];
+    for bounds in ranges {
+        let expected = expected_range(entries, bounds);
+        let forward = table
+            .range(bounds)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|err| format!("a range fails where reading every entry doesn't: {err}"))?;
+        let mut backward = table
+            .range(bounds)
+            .rev()
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|err| format!("a range fails where reading every entry doesn't: {err}"))?;
+        backward.reverse();
+        if !forward.iter().eq(expected.iter().copied()) || backward != forward {
+            return Err("a range reads other entries than the entries read".to_owned());
+        }
+    }
+    Ok(())
+}
+
+/// The most entries of a file whose `get` the `sst_file` target checks.
+const MAX_CHECKED_GETS: usize = 256;
+
+/// Checks that `entries`, written to a new file by [`TableWriter`] with
+/// the default options and limits, read back the same.
+fn check_table_rewrites(entries: &[TableEntry]) -> Result<(), String> {
+    let vfs = MemVfs::new();
+    let dir = Path::new("rewrite");
+    let limits = Limits::default();
+    let mut writer = TableWriter::create(&vfs, dir, 1, TableOptions::default(), &limits)
+        .map_err(|err| format!("the writer doesn't start: {err}"))?;
+    for entry in entries {
+        writer
+            .add(entry.user_key(), entry.sequence(), entry.value())
+            .map_err(|err| format!("the writer refuses an entry read: {err}"))?;
+    }
+    let info = writer
+        .finish()
+        .map_err(|err| format!("the writer doesn't finish: {err}"))?;
+    let table = Table::open(&vfs, &info.path, &limits)
+        .map_err(|err| format!("a rewritten file doesn't open: {err}"))?;
+    let read = table
+        .iter()
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|err| format!("a rewritten file doesn't read: {err}"))?;
+    if read != entries {
+        return Err("a rewritten file reads other entries".to_owned());
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::Path;
 
     use softshell_codec::value::Object;
+    use softshell_core::error::CoreError;
+    use softshell_storage::error::{Format, InvalidInput, Measure};
+    use softshell_storage::sst::Part;
 
     use super::*;
 
@@ -1056,7 +1415,10 @@ mod tests {
                 "slz",
                 "framing",
                 "wal_segment",
-                "wal_batch"
+                "wal_batch",
+                "sst_block",
+                "sst_footer",
+                "sst_file"
             ]
         );
         for target in TARGETS {
@@ -2261,5 +2623,570 @@ mod tests {
             assert_eq!(wal_segment_target(input), Ok(()), "{} bytes", input.len());
         }
         assert_eq!(wal_segment_target(&file), Ok(()));
+    }
+
+    /// The bytes of the seed `name` in `fuzz/corpus/<target>/`.
+    fn seed(target: &str, name: &str) -> Vec<u8> {
+        seeds(target)
+            .into_iter()
+            .find(|(seed, _)| seed == name)
+            .unwrap()
+            .1
+    }
+
+    /// The seeds of `target` that its decoder accepts, without the
+    /// `invalid-` ones.
+    fn valid_seeds(target: &str) -> Vec<(String, Vec<u8>)> {
+        seeds(target)
+            .into_iter()
+            .filter(|(name, _)| !name.starts_with("invalid-"))
+            .collect()
+    }
+
+    /// A data block holding one put whose user key is 300 bytes: over the
+    /// 256-byte key limit of [`tight_limits`].
+    fn block_over_tight_limits() -> Vec<u8> {
+        let key = InternalKey::new(&[b'K'; 300], Sequence::new(1).unwrap(), ValueKind::Put);
+        let mut builder = BlockBuilder::new();
+        builder.add(key.as_bytes(), b"v");
+        builder.finish()
+    }
+
+    #[test]
+    fn sst_block_seeds_decode_as_their_names_say() {
+        for (name, bytes) in valid_seeds("sst_block") {
+            let kind = match name.split('-').next() {
+                Some("data") => BlockKind::Data,
+                Some("index") => BlockKind::Index,
+                Some("metaindex") => BlockKind::Metaindex,
+                other => panic!("{name}: no block kind {other:?}"),
+            };
+            let block = Block::decode(bytes, kind, &Limits::default());
+            assert!(block.is_ok(), "{name}: {:?}", block.err());
+        }
+        let cases = [
+            (
+                "invalid-empty.block",
+                SstError::Malformed {
+                    part: Part::Data,
+                    error: CoreError::UnexpectedEnd {
+                        offset: 0,
+                        needed: 4,
+                        available: 0,
+                    },
+                },
+            ),
+            (
+                "invalid-no-restarts.block",
+                SstError::BadRestarts { part: Part::Data },
+            ),
+            (
+                "invalid-out-of-order.block",
+                SstError::OutOfOrder {
+                    part: Part::Data,
+                    offset: 13,
+                },
+            ),
+            (
+                "invalid-shared-at-a-restart.block",
+                SstError::BadPrefix {
+                    part: Part::Data,
+                    offset: 0,
+                },
+            ),
+        ];
+        for (name, expected) in cases {
+            let decoded =
+                Block::decode(seed("sst_block", name), BlockKind::Data, &Limits::default());
+            assert_eq!(decoded.err(), Some(expected), "{name}");
+        }
+        let truncated = seed("sst_block", "invalid-truncated.block");
+        let decoded = Block::decode(truncated, BlockKind::Data, &Limits::default());
+        assert!(
+            matches!(
+                decoded,
+                Err(SstError::Malformed {
+                    part: Part::Data,
+                    error: CoreError::UnexpectedEnd { .. }
+                })
+            ),
+            "{:?}",
+            decoded.err()
+        );
+    }
+
+    #[test]
+    fn sst_block_tight_limits_add_only_limit_errors() {
+        let over_tight = block_over_tight_limits();
+        let tight = Block::decode(over_tight.clone(), BlockKind::Data, &tight_limits());
+        assert!(
+            tight.as_ref().is_err_and(SstError::is_limit),
+            "{:?}",
+            tight.err()
+        );
+        let mut inputs = vec![over_tight, Vec::new(), vec![0; 4]];
+        inputs.extend(seeds("sst_block").into_iter().map(|(_, bytes)| bytes));
+        for input in inputs {
+            for kind in [BlockKind::Data, BlockKind::Index, BlockKind::Metaindex] {
+                let default = Block::decode(input.clone(), kind, &Limits::default());
+                assert_eq!(
+                    check_block_limits(kind, &input, default.as_ref()),
+                    Ok(()),
+                    "{kind:?} {input:02X?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn sst_block_tight_limits_that_change_an_answer_are_reported() {
+        let kind = BlockKind::Data;
+        let good = seed("sst_block", "data-restart-points.block");
+        let other = Block::decode(
+            seed("sst_block", "data-versions-of-one-key.block"),
+            kind,
+            &Limits::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            check_block_limits(kind, &good, Ok(&other)),
+            Err("Data: tight limits change the entries decoded".to_owned())
+        );
+        let restarts = SstError::BadRestarts { part: Part::Data };
+        assert_eq!(
+            check_block_limits(kind, &good, Err(&restarts)),
+            Err(format!(
+                "Data: tight limits accept a block the defaults reject: {restarts}"
+            ))
+        );
+        let bad = seed("sst_block", "invalid-shared-at-a-restart.block");
+        let prefix = SstError::BadPrefix {
+            part: Part::Data,
+            offset: 0,
+        };
+        assert_eq!(
+            check_block_limits(kind, &bad, Ok(&other)),
+            Err(format!(
+                "Data: tight limits reject a block the defaults accept, with an error that is not a limit: {prefix}"
+            ))
+        );
+        assert_eq!(
+            check_block_limits(kind, &bad, Err(&restarts)),
+            Err(format!(
+                "Data: tight limits reject a block with another error that is not a limit: {prefix}, not {restarts}"
+            ))
+        );
+        assert_eq!(check_block_limits(kind, &bad, Err(&prefix)), Ok(()));
+    }
+
+    #[test]
+    fn sst_block_walks_and_rebuilds_every_block_that_decodes() {
+        for (name, bytes) in seeds("sst_block") {
+            for kind in [BlockKind::Data, BlockKind::Index, BlockKind::Metaindex] {
+                if let Ok(block) = Block::decode(bytes.clone(), kind, &Limits::default()) {
+                    assert_eq!(
+                        check_block_walks(Arc::new(block), &bytes),
+                        Ok(()),
+                        "{name} {kind:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sst_block_rebuilding_to_other_bytes_is_reported() {
+        let bytes = seed("sst_block", "index-many-blocks.block");
+        let block =
+            Arc::new(Block::decode(bytes.clone(), BlockKind::Index, &Limits::default()).unwrap());
+        let longer = [bytes.as_slice(), b"x"].concat();
+        assert_eq!(
+            check_block_walks(block, &longer),
+            Err("Index: the entries rebuild to other bytes".to_owned())
+        );
+    }
+
+    #[test]
+    fn sst_block_input_that_decode_rejects_is_not_a_finding() {
+        let restart_points = seed("sst_block", "data-restart-points.block");
+        let mut inputs = vec![
+            vec![0xFF; 4],
+            vec![0xFF; 40],
+            restart_points[1..].to_vec(),
+            [restart_points.as_slice(), &[0]].concat(),
+        ];
+        inputs.extend(
+            seeds("sst_block")
+                .into_iter()
+                .filter(|(name, _)| name.starts_with("invalid-"))
+                .map(|(_, bytes)| bytes),
+        );
+        for input in inputs {
+            for kind in [BlockKind::Data, BlockKind::Index, BlockKind::Metaindex] {
+                assert!(
+                    Block::decode(input.clone(), kind, &Limits::default()).is_err(),
+                    "{kind:?} {input:02X?}"
+                );
+            }
+            assert_eq!(sst_block_target(&input), Ok(()), "{input:02X?}");
+        }
+    }
+
+    #[test]
+    fn sst_footer_seeds_decode_as_their_names_say() {
+        for (name, bytes) in valid_seeds("sst_footer") {
+            let footer = Footer::decode(&bytes).unwrap();
+            assert_eq!(footer.encode().as_slice(), bytes.as_slice(), "{name}");
+        }
+        let malformed = |error| CorruptionDetail::Sst(SstError::MalformedFooter(error));
+        let cases = [
+            (
+                "invalid-51-bytes.footer",
+                malformed(CoreError::UnexpectedEnd {
+                    offset: 0,
+                    needed: 52,
+                    available: 51,
+                }),
+            ),
+            (
+                "invalid-53-bytes.footer",
+                malformed(CoreError::TrailingBytes {
+                    offset: 52,
+                    count: 1,
+                }),
+            ),
+            (
+                "invalid-bad-checksum.footer",
+                CorruptionDetail::Sst(SstError::FooterChecksum),
+            ),
+            (
+                "invalid-bad-magic.footer",
+                CorruptionDetail::BadMagic {
+                    format: Format::Sst,
+                },
+            ),
+            (
+                "invalid-nonzero-padding.footer",
+                malformed(CoreError::TrailingBytes {
+                    offset: 19,
+                    count: 1,
+                }),
+            ),
+            (
+                "invalid-overlong-varint.footer",
+                malformed(CoreError::VarintNonMinimal { offset: 0 }),
+            ),
+            (
+                "invalid-version-2.footer",
+                CorruptionDetail::UnsupportedVersion {
+                    format: Format::Sst,
+                    found: 2,
+                },
+            ),
+        ];
+        for (name, expected) in cases {
+            assert_eq!(
+                Footer::decode(&seed("sst_footer", name)).err(),
+                Some(expected),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn sst_footer_input_that_decode_rejects_is_not_a_finding() {
+        let mut inputs = vec![Vec::new(), vec![0x80; 52], vec![0xFF; 3], vec![0; 52]];
+        inputs.extend(seeds("sst_footer").into_iter().map(|(_, bytes)| bytes));
+        for input in inputs {
+            assert_eq!(sst_footer_target(&input), Ok(()), "{input:02X?}");
+        }
+    }
+
+    /// The seed `name` of `sst_file`, opened and read under the defaults.
+    fn read_seed(name: &str) -> Result<ReadTable, StorageError> {
+        read_table(&seed("sst_file", name), &Limits::default())
+    }
+
+    /// A limit error, as tight limits give one.
+    fn key_limit() -> StorageError {
+        StorageError::Limit {
+            what: Measure::Key,
+            max: 1,
+            found: 2,
+            location: None,
+        }
+    }
+
+    #[test]
+    fn sst_file_seeds_read_as_their_names_say() {
+        for (name, _) in valid_seeds("sst_file") {
+            let read = read_seed(&name);
+            assert!(read.is_ok(), "{name}: {:?}", read.err());
+        }
+        let footer = 1013;
+        let corruption = |offset, detail| StorageError::Corruption {
+            file: TABLE_PATH.into(),
+            offset,
+            detail,
+        };
+        let cases = [
+            (
+                "invalid-bad-magic.sst",
+                corruption(
+                    footer,
+                    CorruptionDetail::BadMagic {
+                        format: Format::Sst,
+                    },
+                ),
+            ),
+            (
+                "invalid-empty.sst",
+                corruption(
+                    0,
+                    CorruptionDetail::Sst(SstError::MalformedFooter(CoreError::UnexpectedEnd {
+                        offset: 0,
+                        needed: 52,
+                        available: 0,
+                    })),
+                ),
+            ),
+            (
+                "invalid-flipped-data-byte.sst",
+                corruption(
+                    0,
+                    CorruptionDetail::Sst(SstError::BlockChecksum {
+                        part: Part::Data,
+                        handle: BlockHandle {
+                            offset: 0,
+                            size: 830,
+                        },
+                    }),
+                ),
+            ),
+            (
+                "invalid-index-past-the-end.sst",
+                corruption(
+                    footer,
+                    CorruptionDetail::Sst(SstError::OutOfBounds {
+                        part: Part::Index,
+                        handle: BlockHandle {
+                            offset: 1065,
+                            size: 10,
+                        },
+                        end: footer,
+                    }),
+                ),
+            ),
+            (
+                "invalid-short.sst",
+                corruption(
+                    0,
+                    CorruptionDetail::Sst(SstError::MalformedFooter(CoreError::UnexpectedEnd {
+                        offset: 0,
+                        needed: 52,
+                        available: 51,
+                    })),
+                ),
+            ),
+            (
+                "invalid-version-2.sst",
+                corruption(
+                    footer,
+                    CorruptionDetail::UnsupportedVersion {
+                        format: Format::Sst,
+                        found: 2,
+                    },
+                ),
+            ),
+        ];
+        for (name, expected) in cases {
+            let read = read_seed(name);
+            assert_eq!(
+                read.as_ref().err().map(ToString::to_string),
+                Some(expected.to_string()),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn sst_file_tight_limits_add_only_limit_errors() {
+        for name in ["long-shared-prefix.sst", "big-value.sst", "compressed.sst"] {
+            let tight = read_table(&seed("sst_file", name), &tight_limits());
+            assert!(
+                matches!(tight, Err(StorageError::Limit { .. })),
+                "{name}: {:?}",
+                tight.map(|(_, entries)| entries.len())
+            );
+        }
+        for (name, bytes) in seeds("sst_file") {
+            assert_eq!(
+                check_table_limits(
+                    &read_table(&bytes, &Limits::default()),
+                    &read_table(&bytes, &tight_limits())
+                ),
+                Ok(()),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn sst_file_tight_limits_that_change_an_answer_are_reported() {
+        let put = read_seed("one-put.sst");
+        let delete = read_seed("one-delete.sst");
+        let magic = read_seed("invalid-bad-magic.sst");
+        let version = read_seed("invalid-version-2.sst");
+        let text =
+            |read: &Result<ReadTable, StorageError>| read.as_ref().err().unwrap().to_string();
+        assert_eq!(
+            check_table_limits(&put, &delete),
+            Err("tight limits change the entries read".to_owned())
+        );
+        assert_eq!(
+            check_table_limits(&magic, &put),
+            Err(format!(
+                "tight limits read a file the defaults reject: {}",
+                text(&magic)
+            ))
+        );
+        assert_eq!(
+            check_table_limits(&put, &magic),
+            Err(format!(
+                "tight limits reject a file the defaults read, with an error that is not a limit: {}",
+                text(&magic)
+            ))
+        );
+        assert_eq!(
+            check_table_limits(&magic, &version),
+            Err(format!(
+                "tight limits reject a file with another error that is not a limit: {}, not {}",
+                text(&version),
+                text(&magic)
+            ))
+        );
+        assert_eq!(
+            check_table_limits(&magic, &read_seed("invalid-bad-magic.sst")),
+            Ok(())
+        );
+        assert_eq!(check_table_limits(&put, &read_seed("one-put.sst")), Ok(()));
+        assert_eq!(check_table_limits(&put, &Err(key_limit())), Ok(()));
+        assert_eq!(check_table_limits(&magic, &Err(key_limit())), Ok(()));
+    }
+
+    #[test]
+    fn expected_get_finds_the_newest_version_at_a_sequence() {
+        let (_, entries) = read_seed("versions-of-one-key.sst").unwrap();
+        let found = |user_key: &[u8], at| {
+            expected_get(&entries, user_key, Sequence::new(at).unwrap())
+                .map(|entry| (entry.sequence().get(), entry.kind()))
+        };
+        assert_eq!(found(b"key", 100), Some((90, ValueKind::Put)));
+        assert_eq!(found(b"key", 90), Some((90, ValueKind::Put)));
+        assert_eq!(found(b"key", 89), Some((70, ValueKind::Delete)));
+        assert_eq!(found(b"key", 50), Some((50, ValueKind::Put)));
+        assert_eq!(found(b"key", 10), Some((10, ValueKind::Put)));
+        assert_eq!(found(b"key", 9), None);
+        assert_eq!(found(b"ke", 100), None);
+        assert_eq!(found(b"kez", 100), None);
+    }
+
+    #[test]
+    fn expected_range_keeps_the_user_keys_within_its_bounds() {
+        let (_, entries) = read_seed("binary-keys.sst").unwrap();
+        let keys = |bounds| {
+            expected_range(&entries, bounds)
+                .into_iter()
+                .map(|entry| entry.user_key().to_vec())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            keys((Bound::Excluded(&b""[..]), Bound::Included(&b"\x7F"[..]))),
+            [&b"\x00"[..], b"\x00\x00", b"\x00\xFF", b"\x7F"]
+        );
+        assert_eq!(
+            keys((
+                Bound::Included(&b"\x00\x00"[..]),
+                Bound::Excluded(&b"\x7F"[..])
+            )),
+            [&b"\x00\x00"[..], b"\x00\xFF"]
+        );
+        assert_eq!(
+            keys((Bound::Unbounded, Bound::Excluded(&b""[..]))),
+            Vec::<Vec<u8>>::new()
+        );
+    }
+
+    #[test]
+    fn sst_file_checks_pass_for_every_seed_that_reads() {
+        for (name, bytes) in seeds("sst_file") {
+            if let Ok((table, entries)) = read_table(&bytes, &Limits::default()) {
+                assert_eq!(check_table(&table, &entries), Ok(()), "{name}");
+                assert_eq!(check_table_rewrites(&entries), Ok(()), "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn sst_file_entries_the_table_does_not_hold_are_reported() {
+        let (table, entries) = read_seed("restart-points.sst").unwrap();
+        let reversed: Vec<_> = entries.iter().rev().cloned().collect();
+        let cases = [
+            (&[][..], "a file that opens holds no entries"),
+            (&reversed[..], "the entries read aren't in order"),
+            (
+                &entries[..entries.len() - 1],
+                "the last entry isn't the largest key the properties give",
+            ),
+            (&entries[1..], "reading backward gives other entries"),
+        ];
+        for (given, expected) in cases {
+            assert_eq!(check_table(&table, given), Err(expected.to_owned()));
+        }
+    }
+
+    #[test]
+    fn sst_file_entries_the_writer_refuses_are_reported() {
+        let (_, entries) = read_seed("restart-points.sst").unwrap();
+        let reversed: Vec<_> = entries.iter().rev().cloned().collect();
+        let not_after = StorageError::InvalidInput(InvalidInput::KeyNotAfter);
+        assert_eq!(
+            check_table_rewrites(&reversed),
+            Err(format!("the writer refuses an entry read: {not_after}"))
+        );
+        let empty = StorageError::InvalidInput(InvalidInput::EmptyTable);
+        assert_eq!(
+            check_table_rewrites(&[]),
+            Err(format!("the writer doesn't finish: {empty}"))
+        );
+    }
+
+    #[test]
+    fn sst_file_input_that_open_rejects_is_not_a_finding() {
+        let file = seed("sst_file", "restart-points.sst");
+        let mut inputs = vec![
+            vec![0; 52],
+            vec![0xFF; 200],
+            file[..file.len() - 1].to_vec(),
+            file[1..].to_vec(),
+            [file.as_slice(), &[0]].concat(),
+        ];
+        inputs.extend(
+            seeds("sst_file")
+                .into_iter()
+                .filter(|(name, _)| name.starts_with("invalid-"))
+                .map(|(_, bytes)| bytes),
+        );
+        for input in inputs {
+            assert!(
+                matches!(
+                    read_table(&input, &Limits::default()),
+                    Err(StorageError::Corruption { .. })
+                ),
+                "{} bytes",
+                input.len()
+            );
+            assert_eq!(sst_file_target(&input), Ok(()), "{} bytes", input.len());
+        }
     }
 }

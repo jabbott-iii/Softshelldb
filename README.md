@@ -16,7 +16,7 @@ Rust's standard library.
 **Milestone M0, foundation and guardrails.** The design and the plan
 were written again on December 2, 2026, after the earlier code was
 removed. Roadmap tasks M0.1 through M0.7, M1.1, M1.2, M1.5, M2.1
-through M2.5, and M3.1 through M3.3 are ticked: the workspace's 13 crates build, pinned to Rust
+through M2.5, and M3.1 through M3.4 are ticked: the workspace's 13 crates build, pinned to Rust
 1.100.1, with no third-party crates and no `unsafe` code. The foundation
 crate, `softshell-core`, has every module its spec plans: checked byte
 readers, varints, errors, limits, CRC-32C checksums, hashes, a seeded
@@ -33,8 +33,9 @@ runs the nine guardrail checks: formatting, Clippy, the docs, the tests,
 dependencies, crate layering, license headers, `unsafe` code, and the
 feature list. The fuzzer, `softshell-fuzz`, feeds mutated input to the
 JSON and JSONC parsers, the SDOC, keycode, and SLZ decoders, the
-framing reader, and the write-ahead log's segment and batch readers for
-a set time, through `cargo xtask fuzz-smoke`. The platform crate,
+framing reader, the write-ahead log's segment and batch readers, and the
+SST block, footer, and file readers for a set time, through
+`cargo xtask fuzz-smoke`. The platform crate,
 `softshell-platform`, has the `Vfs` trait, the one file interface the
 storage engine will use, with an in-memory implementation, an
 implementation over the real filesystem on Linux, and a conformance
@@ -49,14 +50,19 @@ writes in memory in key order, whose snapshots never change while the
 writer goes on. Over them, its write path numbers each commit and makes
 it visible only once it is durable under the sync policy it chose,
 shares one sync among the commits waiting for it (group commit), and
-halts writes after a failed write or sync instead of retrying. The other
+halts writes after a failed write or sync instead of retrying. It also
+writes and reads sorted string table (SST) files, the immutable sorted
+files that full memtables will be flushed to: checksummed blocks,
+compressed where that saves an eighth or more, and a bloom filter that
+lets a lookup skip a file that can't hold its key. A reader checks each
+block's place in the file and its size before reading it. The other
 crates are still stubs. M0.8, the CI workflow on four
 runners, waits on its first run from a pull request, and M0.9, which
 publishes the crate names on crates.io, waits on the maintainer. M1.3
 and M1.4, the real filesystem on macOS and Windows, wait on M0.8. The
-next task is M3.4: the sorted string table (SST) files that the storage
-engine will write full memtables to, with bloom filters, which let a
-lookup skip a file that can't hold its key.
+next task is M3.5: the manifest, the log that records which SST files
+make up the database, with flushing full memtables to SST files and
+recovery when a database opens again.
 The design, the decisions behind it, and the task-by-task plan are in
 [`docs/`](docs):
 

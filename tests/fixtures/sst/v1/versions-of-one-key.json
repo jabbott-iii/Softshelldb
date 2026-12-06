@@ -1,0 +1,11 @@
+{
+  "block_bytes": 4096,
+  "compression": "none",
+  "entries": [
+    ["put", {"$bytes": "a2V5"}, 90, {"$bytes": "bmV3ZXN0"}],
+    ["delete", {"$bytes": "a2V5"}, 70],
+    ["put", {"$bytes": "a2V5"}, 50, {"$bytes": "bWlkZGxl"}],
+    ["delete", {"$bytes": "a2V5"}, 30],
+    ["put", {"$bytes": "a2V5"}, 10, {"$bytes": "b2xkZXN0"}]
+  ]
+}

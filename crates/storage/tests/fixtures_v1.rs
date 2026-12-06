@@ -32,6 +32,7 @@ use softshell_platform::vfs::Vfs;
 use softshell_storage::batch::{MAX_BATCH_BYTES, Op, WriteBatch};
 use softshell_storage::error::{CorruptionDetail, StorageError};
 use softshell_storage::key::Sequence;
+use softshell_storage::sst::{Compression, Table, TableEntry, TableOptions, TableWriter};
 use softshell_storage::wal::{Replayer, SegmentHeader, SegmentWriter, TornTail};
 
 /// The fixture folder of `format` at `version`.
@@ -288,6 +289,174 @@ fn wal_writes_version_1_byte_for_byte() {
             .open_read(wal.path())
             .unwrap_or_else(|e| panic!("{name}: {e}"));
         let mut written = vec![0; usize::try_from(file.len()).expect("a segment fits in memory")];
+        file.read_exact_at(0, &mut written)
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert!(written == fixture.bytes, "{name}: the bytes differ");
+    }
+}
+
+/// A version as an SST fixture's JSON gives it: `["put", key, sequence,
+/// value]` or `["delete", key, sequence]`, as a user key, a sequence
+/// number, and a put's value or `None`.
+type Version = (Vec<u8>, Sequence, Option<Vec<u8>>);
+
+/// One SST fixture: the file in `<name>.sst`, and in `<name>.json` the
+/// options it was written with and its versions, in order.
+struct SstFixture {
+    name: String,
+    bytes: Vec<u8>,
+    options: TableOptions,
+    versions: Vec<Version>,
+}
+
+/// A version, from fixture `name`.
+fn sst_version(name: &str, value: &Value) -> Version {
+    match value.as_array() {
+        Some([kind, key, sequence_number, value]) if kind.as_str() == Some("put") => (
+            bytes(name, key),
+            sequence(name, sequence_number),
+            Some(bytes(name, value)),
+        ),
+        Some([kind, key, sequence_number]) if kind.as_str() == Some("delete") => {
+            (bytes(name, key), sequence(name, sequence_number), None)
+        }
+        _ => panic!("{name}.json: {value:?} isn't a version"),
+    }
+}
+
+fn entry_version(entry: &TableEntry) -> Version {
+    (
+        entry.user_key().to_vec(),
+        entry.sequence(),
+        entry.value().map(<[u8]>::to_vec),
+    )
+}
+
+/// The SST fixtures of `version`, by name. Every file is half of a pair.
+fn sst_fixtures(version: u32) -> Vec<SstFixture> {
+    let dir = folder("sst", version);
+    let mut names: Vec<String> = fs::read_dir(&dir)
+        .unwrap_or_else(|e| panic!("{}: {e}", dir.display()))
+        .map(|entry| {
+            let entry = entry.expect("the fixture folder can be listed");
+            entry
+                .file_name()
+                .into_string()
+                .expect("fixture names are UTF-8")
+        })
+        .collect();
+    names.sort();
+    let mut fixtures = Vec::new();
+    for file in &names {
+        let Some(name) = file.strip_suffix(".sst") else {
+            let name = file
+                .strip_suffix(".json")
+                .unwrap_or_else(|| panic!("{file}: a fixture is a `.sst` file or a `.json` file"));
+            assert!(
+                names.contains(&format!("{name}.sst")),
+                "{file} has no `.sst` beside it"
+            );
+            continue;
+        };
+        let text = fs::read_to_string(dir.join(format!("{name}.json")))
+            .unwrap_or_else(|e| panic!("{name}.json, beside {file}: {e}"));
+        let sidecar =
+            json::parse(&text, Limits::default()).unwrap_or_else(|e| panic!("{name}.json: {e}"));
+        let mut options = TableOptions::default();
+        options.block_bytes = usize::try_from(number(name, field(name, &sidecar, "block_bytes")))
+            .expect("a fixture's block size fits a usize");
+        options.compression = match field(name, &sidecar, "compression").as_str() {
+            Some("none") => Compression::None,
+            Some("slz") => Compression::Slz,
+            other => panic!("{name}.json: {other:?} isn't `none` or `slz`"),
+        };
+        let versions = field(name, &sidecar, "entries")
+            .as_array()
+            .unwrap_or_else(|| panic!("{name}.json: `entries` isn't an array"))
+            .iter()
+            .map(|value| sst_version(name, value))
+            .collect();
+        fixtures.push(SstFixture {
+            name: name.to_owned(),
+            bytes: fs::read(dir.join(file)).unwrap_or_else(|e| panic!("{file}: {e}")),
+            options,
+            versions,
+        });
+    }
+    fixtures
+}
+
+#[test]
+fn sst_v1_fixtures_read_as_the_versions_beside_them() {
+    let fixtures = sst_fixtures(1);
+    assert_eq!(fixtures.len(), 12);
+    let limits = Limits::default();
+    for fixture in &fixtures {
+        let name = &fixture.name;
+        let vfs = MemVfs::new();
+        let path = Path::new("000001.sst");
+        let mut file = vfs
+            .create_new(path)
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        file.append(&fixture.bytes)
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        let table = Table::open(&vfs, path, &limits).unwrap_or_else(|e| panic!("{name}: {e}"));
+
+        let forward: Vec<Version> = table
+            .iter()
+            .map(|entry| entry_version(&entry.unwrap_or_else(|e| panic!("{name}: {e}"))))
+            .collect();
+        assert!(
+            forward == fixture.versions,
+            "{name}: other versions forward"
+        );
+        let backward: Vec<Version> = table
+            .iter()
+            .rev()
+            .map(|entry| entry_version(&entry.unwrap_or_else(|e| panic!("{name}: {e}"))))
+            .collect();
+        assert!(
+            backward.iter().eq(fixture.versions.iter().rev()),
+            "{name}: other versions backward"
+        );
+        for version in &fixture.versions {
+            let (user_key, sequence, _) = version;
+            assert!(table.may_contain(user_key), "{name}");
+            let found = table
+                .get(user_key, *sequence)
+                .unwrap_or_else(|e| panic!("{name}: {e}"))
+                .map(|entry| entry_version(&entry));
+            assert!(
+                found.as_ref() == Some(version),
+                "{name}: get finds another version"
+            );
+        }
+        let entries = u64::try_from(fixture.versions.len()).expect("a count fits a u64");
+        assert_eq!(table.properties().entries, entries, "{name}");
+    }
+}
+
+#[test]
+fn sst_writes_version_1_byte_for_byte() {
+    // Version 1 is the version the writer writes, so it must write each
+    // fixture's file exactly, with the options beside it.
+    let limits = Limits::default();
+    for fixture in sst_fixtures(1) {
+        let name = &fixture.name;
+        let vfs = MemVfs::new();
+        let dir = Path::new("db");
+        let mut writer = TableWriter::create(&vfs, dir, 1, fixture.options, &limits)
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        for (user_key, sequence, value) in &fixture.versions {
+            writer
+                .add(user_key, *sequence, value.as_deref())
+                .unwrap_or_else(|e| panic!("{name}: {e}"));
+        }
+        let info = writer.finish().unwrap_or_else(|e| panic!("{name}: {e}"));
+        let file = vfs
+            .open_read(&info.path)
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        let mut written = vec![0; usize::try_from(file.len()).expect("a table fits in memory")];
         file.read_exact_at(0, &mut written)
             .unwrap_or_else(|e| panic!("{name}: {e}"));
         assert!(written == fixture.bytes, "{name}: the bytes differ");

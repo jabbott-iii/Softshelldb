@@ -209,7 +209,10 @@ mod tests {
                     "slz",
                     "framing",
                     "wal_segment",
-                    "wal_batch"
+                    "wal_batch",
+                    "sst_block",
+                    "sst_footer",
+                    "sst_file"
                 ],
                 60,
                 None
@@ -247,7 +250,7 @@ mod tests {
             CliError::InvalidValue {
                 option: "--target".to_owned(),
                 value: "nope".to_owned(),
-                reason: "no such target; the targets are json, jsonc, sdoc, keycode, slz, framing, wal_segment, wal_batch"
+                reason: "no such target; the targets are json, jsonc, sdoc, keycode, slz, framing, wal_segment, wal_batch, sst_block, sst_footer, sst_file"
                     .to_owned(),
             }
         );
@@ -277,7 +280,7 @@ mod tests {
     fn usage_lists_every_target() {
         let text = usage();
         assert!(text.ends_with(
-            "targets:\n  json        JSON text, `softshell_codec::json::parse`\n  jsonc       JSONC text, `softshell_codec::jsonc::parse`\n  sdoc        SDOC documents, `softshell_codec::sdoc::decode` and `field`\n  keycode     keycode keys, `softshell_codec::keycode::decode`\n  slz         SLZ streams, `softshell_codec::slz::decompress`\n  framing     framed log files, `softshell_codec::framing::Reader`\n  wal_segment WAL segments, `softshell_storage::wal::Replayer::read_segment`\n  wal_batch   WAL batch records, `softshell_storage::batch::WriteBatch::decode`"
+            "targets:\n  json        JSON text, `softshell_codec::json::parse`\n  jsonc       JSONC text, `softshell_codec::jsonc::parse`\n  sdoc        SDOC documents, `softshell_codec::sdoc::decode` and `field`\n  keycode     keycode keys, `softshell_codec::keycode::decode`\n  slz         SLZ streams, `softshell_codec::slz::decompress`\n  framing     framed log files, `softshell_codec::framing::Reader`\n  wal_segment WAL segments, `softshell_storage::wal::Replayer::read_segment`\n  wal_batch   WAL batch records, `softshell_storage::batch::WriteBatch::decode`\n  sst_block   SST blocks, `softshell_storage::sst::Block::decode` and `BlockCursor`\n  sst_footer  SST footers and block handles, `softshell_storage::sst::Footer::decode`\n  sst_file    SST files, `softshell_storage::sst::Table::open`, `get`, and `range`"
         ), "{text}");
     }
 }

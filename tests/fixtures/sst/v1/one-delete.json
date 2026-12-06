@@ -1,0 +1,7 @@
+{
+  "block_bytes": 4096,
+  "compression": "slz",
+  "entries": [
+    ["delete", {"$bytes": "aw=="}, 7]
+  ]
+}

@@ -1,0 +1,13 @@
+{
+  "block_bytes": 4096,
+  "compression": "none",
+  "entries": [
+    ["put", {"$bytes": ""}, 8, {"$bytes": "AA=="}],
+    ["put", {"$bytes": "AA=="}, 7, {"$bytes": "/w=="}],
+    ["put", {"$bytes": "AAA="}, 6, {"$bytes": ""}],
+    ["put", {"$bytes": "AP8="}, 5, {"$bytes": "AAA="}],
+    ["delete", {"$bytes": "fw=="}, 4],
+    ["put", {"$bytes": "/w=="}, 3, {"$bytes": "//8="}],
+    ["put", {"$bytes": "////"}, 2, {"$bytes": "gA=="}]
+  ]
+}
