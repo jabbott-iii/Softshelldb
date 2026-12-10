@@ -37,9 +37,9 @@ both lean on `unsafe` code or memory-mapped files in practice, which ADR-0003 ru
 ## Modules
 
 M3.1 built `key`, `error`, `batch`, and `wal`, M3.2 built `memtable`, M3.3 built `commit` and the
-write half of `db`, M3.4 built `sst` and `bloom`, and M3.5 built `manifest`, `version`, the
-crate-private `tree` and `recovery`, and `Storage::flush`. The task column names the task that
-builds each of the others.
+write half of `db`, M3.4 built `sst` and `bloom`, M3.5 built `manifest`, `version`, the
+crate-private `tree` and `recovery`, and `Storage::flush`, and M3.6 built `iter` and the read half
+of `db`. The task column names the task that builds each of the others.
 
 | Module | Provides | Task |
 | :- | :- | :- |
@@ -55,7 +55,7 @@ builds each of the others.
 | `version` | `Version`, the files of each level, shared through `Arc`, and `VersionSet` | M3.5 |
 | `tree` (crate-private) | The version set, the flush queue, the flush thread's work, and manifest rotation | M3.5 |
 | `recovery` (crate-private) | What `open` reads, replays, writes, and deletes before the first commit | M3.5 |
-| `iter` | Merging, level, and bounded iterators, forward and reverse | M3.6 |
+| `iter` | `KeyRange`, `Direction`, and `StorageIter`: point reads, and merging, level, and bounded iterators, forward and reverse | M3.6 |
 | `compaction` | Picking, merging, compaction filters, output splitting, and the background threads | M4.1 |
 | `cache` | The sharded block cache and the table cache of open readers | M4.3 |
 | `db` | `Storage`: open, write, read, iterate, flush, compact, checkpoint, check, stats, and close | M3.3–M4.4 |
@@ -64,8 +64,8 @@ builds each of the others.
 
 M3.3 built the write half as sketched here: `open`, `append`, `write`, `snapshot`, `writer_view`,
 and `close`, in the `db` module, with `CommitTicket` and `SyncPolicy` in `commit`. M3.5 built
-`flush` and the open that recovers. M3.6 builds the read half, and M4.4 adds the maintenance
-calls.
+`flush` and the open that recovers. M3.6 built the read half, `get` and `iter`, with `KeyRange`,
+`Direction`, and `StorageIter` in the `iter` module. M4.4 adds the maintenance calls.
 
 ```rust
 pub struct Storage { /* … */ }
@@ -85,7 +85,8 @@ impl Storage {
     pub fn writer_view(&self) -> Snapshot;
 
     pub fn get(&self, key: &[u8], at: &Snapshot) -> Result<Option<Vec<u8>>, StorageError>;
-    pub fn iter(&self, range: KeyRange, at: &Snapshot, dir: Direction) -> Result<StorageIter<'_>, StorageError>;
+    /// Items are `Result<(key, value), StorageError>`.
+    pub fn iter<'a>(&'a self, range: KeyRange, at: &'a Snapshot, dir: Direction) -> Result<StorageIter<'a>, StorageError>;
 
     pub fn flush(&self) -> Result<(), StorageError>;
     pub fn compact_range(&self, range: KeyRange) -> Result<(), StorageError>;
@@ -124,8 +125,9 @@ The code settles what the sketch left open:
   allows, before it writes anything. A batch carries the limits it was made with, which can be
   larger than the engine's, and replay reads the WAL under the engine's: a commit it would refuse
   would keep the database from opening.
-- **Snapshots:** in M3.3 a `Snapshot` is a sequence number, which `sequence()` returns. M3.6 makes
-  it pin the memtables and adds reads at it.
+- **Snapshots:** a `Snapshot` holds a sequence number, which `sequence()` returns. Since M3.6 it
+  also pins the memtables and the `Version`, the list of live SST files, as "Reads and iterators"
+  describes. Read at a snapshot only through the `Storage` that took it.
 - **Flushing:** `flush` switches to a new memtable and WAL segment if the active memtable holds
   anything, then waits until the flush thread has written every memtable switched out so far to a
   level-0 SST file, recorded it in the manifest, and deleted the WAL segments it made obsolete.
@@ -426,7 +428,7 @@ The code settles what the design above left open:
   `memtable_bytes` is the write path's job, from M3.5.
 - **Reads:** `get` returns a tombstone as a version, because it means the key is gone and older
   sources must not be searched. `range` returns every version, whatever its sequence number; the
-  merging iterator in M3.6 skips the versions a snapshot can't see.
+  merging iterator, from M3.6, skips the versions a snapshot can't see.
 
 ## The write path
 
@@ -463,7 +465,8 @@ The code settles what the steps above left open:
   ticket was dropped still gets the sync it needs. A sync covers every commit appended when it
   starts, and a sync that ends after a later one never moves the synced number back.
 - **The writer view:** `writer_view` is the last sequence number appended, and `snapshot` the
-  visible one. Publishing the memtable to readers comes with reads, in M3.6.
+  visible one. Since M3.6, `append` publishes a clone of the active memtable to readers after it
+  applies the batch and before it registers the commit, as "Reads and iterators" describes.
 - **Switching memtables:** M3.3 never switched the memtable or the segment; M3.5 builds the
   switch. Once the active memtable holds data and its `data_bytes` reaches `memtable_bytes`, the
   next `append` switches before it writes, under the commit queue's lock. It waits for any running
@@ -680,7 +683,8 @@ The code settles what the steps above left open:
 
 ## Reads and iterators
 
-M3.6 builds this.
+Built in M3.6, in the `iter` module and the read half of `db`, as described here except where the
+notes below say otherwise.
 
 - `get` looks in the active memtable, the immutable memtables from newest to oldest, the level-0
   files from newest to oldest, and then at most one file per deeper level, found by binary search
@@ -690,6 +694,40 @@ M3.6 builds this.
   bound is pushed down, so files outside it are never opened.
 - A read pins the `Version` and the memtables it uses. No file is deleted while a pinned version
   lists it.
+
+The code settles what the list above left open:
+
+- **What a snapshot pins:** the `Snapshot` itself pins the memtables and the `Version`, when it is
+  taken, so every read at it sees the same sources, before and after any flush. Readers never take
+  the commit queue's lock. Instead, `append` publishes a clone of the active memtable, under the
+  memtable publish lock, after it applies the batch and before it registers the commit. A switch
+  queues the full memtable and publishes an empty one, both under the version set's lock, and a
+  flush installs its file and drops its memtable under that lock too. `snapshot` and `writer_view`
+  read their sequence number first, then take the version set's lock and the publish lock, so every
+  commit up to that number is in exactly one source they pin.
+- **Deleting files:** in M3.6 the engine deletes SST files only when it opens a database, before
+  any snapshot exists. Compaction, from M4.1, deletes its input files only once no live `Version`
+  lists them.
+- **Ranges:** `KeyRange::all`, `KeyRange::new(start, end)` with any `Bound`s, and
+  `KeyRange::prefix(p)`. A prefix range runs from `p` up to, and not including, the first key after
+  every key that starts with `p`: `p` with its trailing `0xFF` bytes dropped and one added to its
+  last byte, or no end when nothing is left. A file is opened only when the user keys of its
+  smallest and largest internal keys, as the manifest records them, overlap the range.
+- **Sources and the merge:** each memtable and each level-0 file is a source, and each deeper level
+  is one source that opens its files one at a time, as the walk reaches them. The merge compares the
+  next version of every source and takes the smallest internal key, or the largest in reverse; on a
+  tie, the newer source's. Each step scans every source, so it takes time linear in their number.
+  Until compaction (M4.1) and backpressure (M4.2) bound level 0, that number grows with every
+  flush. With the default options after them, a read has about 21 sources: up to three memtables,
+  about 12 level-0 files (`l0_stop`), and six deeper levels. Going forward, a key's versions come
+  newest first, and the first at or below the snapshot decides the key. In reverse they come oldest
+  first, so the walk reads every version of a key and takes the last one at or below the snapshot.
+- **Items and errors:** each item is `Result<(Vec<u8>, Vec<u8>), StorageError>`, the key and value
+  copied out. `iter` reads the first version of every source before it returns, so an error opening
+  or reading a file then is its error. A later one is an item, after which the iterator returns
+  `None`. `StorageIter` borrows the `Storage` and the `Snapshot`.
+- **No table cache yet:** each read opens each SST file it reaches with `Table::open`, which reads
+  the file's footer, index, filter, and properties blocks, until M4.3 adds the table cache.
 
 ## Compaction
 
@@ -823,7 +861,9 @@ seeds from `fuzz/corpus/<target>/`.
 | 5 | `fixtures_v1`: reads every committed fixture of every version and checks its contents | M3.1, M3.4, M3.5 |
 | 6, 7, 9 | `check()` after every install under the `dev` feature, and `compaction_invariants` over random workloads | M4.1, M4.4 |
 | 8 | `model_random_ops`: random puts, deletes, snapshots, flushes, compactions, and reopens against a `BTreeMap` model | M3.7, extended in M4.1 |
-| 8 | `iter_model`: forward and reverse ranges and prefixes at random snapshots against the model | M3.6 |
+| 8 | `iter_model`: forward and reverse ranges and prefixes, and point reads, at random snapshots against the model, while commits switch memtables and flush them to SST files | M3.6 |
+| 3, 5, 8 | `crates/storage/tests/reads.rs`: each snapshot reads as it was, before and after a flush; the writer view sees a commit before it is visible; a memtable waiting for its flush is read; reads go on after writes halt; a damaged file is `Corruption`, and a read that fails mid-walk ends the iterator | M3.6 |
+| 8 | The `iter` module's unit tests: reads over hand-built levels 1–6 against the model, a file outside the range never opened, a level that opens its next file only when the walk reaches it, and `KeyRange`'s bounds | M3.6 |
 | 8 | `memtable_model`: memtable inserts and snapshots against the model | M3.2 |
 | 10 | `block_cache_bound`: fills the cache past its size and checks the charge | M4.3 |
 | 11 | `op_counts`: see below | M4.3 |

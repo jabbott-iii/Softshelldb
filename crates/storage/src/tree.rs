@@ -23,10 +23,18 @@
 //! commit is in an SST file the manifest lists, or in a WAL segment at or
 //! past `log_number`.
 //!
-//! Lock order: `manifest`, then `state`. The commit queue's lock comes
-//! before `state` too. `manifest` is the flush lock: only a flush or a
-//! rotation takes it, and it is held across their file writes, so no
-//! commit and no reader ever waits for it.
+//! It also holds the memtable publish: a copy of the active memtable as of
+//! the last append, which readers take instead of the commit queue's lock.
+//! A snapshot pins the published memtable, the immutable ones, and the
+//! current version together, under `state`'s lock, so it sees every
+//! version exactly once: a switch moves the active memtable to the
+//! immutable ones, and a flush moves the oldest immutable one into the
+//! version, each under that lock.
+//!
+//! Lock order: `manifest`, then `state`, then `published`. The commit
+//! queue's lock comes before `state` too. `manifest` is the flush lock:
+//! only a flush or a rotation takes it, and it is held across their file
+//! writes, so no commit and no reader ever waits for it.
 
 #![deny(clippy::indexing_slicing, clippy::arithmetic_side_effects)]
 
@@ -43,16 +51,17 @@ use softshell_core::limits::Limits;
 use softshell_core::log;
 use softshell_platform::vfs::Vfs;
 
-use crate::commit::{lock, wait};
+use crate::commit::{lock, lock_even_if_poisoned, wait};
 use crate::error::StorageError;
 use crate::manifest::{ManifestWriter, VersionEdit, edit_error, write_current};
 use crate::memtable::MemTable;
 use crate::sst::{TableOptions, TableWriter};
-use crate::version::{FileMeta, Level, VersionSet};
+use crate::version::{FileMeta, Level, Version, VersionSet};
 use crate::wal::segment_name;
 
-/// The version set, the flush queue, and the manifest, shared by the
-/// commit path, the flush thread, and [`Storage::flush`](crate::db::Storage::flush).
+/// The version set, the flush queue, the manifest, and the memtable
+/// publish, shared by the commit path, the flush thread, readers, and
+/// [`Storage::flush`](crate::db::Storage::flush).
 pub(crate) struct Tree {
     vfs: Arc<dyn Vfs>,
     dir: PathBuf,
@@ -67,6 +76,9 @@ pub(crate) struct Tree {
     flushed: Condvar,
     /// The live manifest. Its lock is the flush lock.
     manifest: Mutex<ManifestWriter>,
+    /// The memtable publish: a copy of the active memtable as of the last
+    /// append, or an empty one after a switch.
+    published: Mutex<MemTable>,
 }
 
 /// What the tree's mutex guards.
@@ -138,6 +150,7 @@ impl Tree {
             wake: Condvar::new(),
             flushed: Condvar::new(),
             manifest: Mutex::new(manifest),
+            published: Mutex::new(MemTable::new()),
         }
     }
 
@@ -153,13 +166,46 @@ impl Tree {
         self.database
     }
 
+    pub(crate) const fn limits(&self) -> &Limits {
+        &self.limits
+    }
+
+    /// Publishes `memtable`, a copy of the active memtable, to readers.
+    pub(crate) fn publish(&self, memtable: MemTable) {
+        // A memtable is replaced whole, so even a lock that a panic
+        // poisoned holds a whole one.
+        *lock_even_if_poisoned(&self.published) = memtable;
+    }
+
+    /// What a read at a snapshot needs: every memtable, newest first (the
+    /// published one, then the immutable ones from the newest switch
+    /// back), and the current version.
+    ///
+    /// Reads go on after writes halt, so this takes a lock that a panic
+    /// poisoned too. The worst a panic between two changes under these
+    /// locks can leave is a memtable both queued and published, or both
+    /// queued and flushed into the version, so a read finds some versions
+    /// twice, which never changes its result.
+    pub(crate) fn pin(&self) -> (Vec<MemTable>, Arc<Version>) {
+        let state = lock_even_if_poisoned(&self.state);
+        let version = Arc::clone(state.versions.current());
+        let active = lock_even_if_poisoned(&self.published).clone();
+        let queued = state
+            .immutables
+            .iter()
+            .rev()
+            .map(|immutable| immutable.memtable.clone());
+        (std::iter::once(active).chain(queued).collect(), version)
+    }
+
     /// Takes the next file number.
     pub(crate) fn take_file_number(&self) -> Result<u64, StorageError> {
         Ok(lock(&self.state)?.versions.take_file_number())
     }
 
-    /// Queues `memtable` for the flush thread. `segment`, the new active
-    /// WAL segment, holds every commit after it.
+    /// Queues `memtable` for the flush thread, and publishes an empty
+    /// active memtable in its place. `segment`, the new active WAL
+    /// segment, holds every commit after it.
     pub(crate) fn queue(&self, memtable: MemTable, segment: u64) -> Result<(), StorageError> {
         let mut state = lock(&self.state)?;
         state.segments.insert(segment);
@@ -168,6 +214,9 @@ impl Tree {
             log_number: segment,
         });
         state.queued = state.queued.saturating_add(1);
+        // Under `state`'s lock, so no snapshot pins the memtable twice, or
+        // misses it.
+        self.publish(MemTable::new());
         drop(state);
         self.wake.notify_all();
         Ok(())

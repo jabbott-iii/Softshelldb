@@ -13,12 +13,13 @@
 // limitations under the License.
 
 //! [`Storage`], the storage engine as its callers use it: open a database,
-//! commit write batches, flush, and take snapshots.
+//! commit write batches, flush, take snapshots, and read at them.
 //!
-//! Today it has the write half: [`Storage::open`] creates a database or
-//! recovers one, and commits go to the WAL and the memtable, which a flush
-//! thread writes to SST files once full. Reads and iterators come with
-//! roadmap task M3.6.
+//! [`Storage::open`] creates a database or recovers one, and commits go to
+//! the WAL and the memtable, which a flush thread writes to SST files once
+//! full. A [`Snapshot`] pins the memtables and files that hold every commit
+//! up to its sequence number, and [`Storage::get`] and [`Storage::iter`]
+//! read at it.
 
 use std::fmt;
 use std::path::Path;
@@ -33,10 +34,13 @@ use softshell_platform::vfs::{FileLock, Vfs};
 use crate::batch::WriteBatch;
 use crate::commit::{CommitTicket, Shared, SyncPolicy};
 use crate::error::StorageError;
+use crate::iter::{self, Direction, KeyRange, StorageIter, Tables};
 use crate::key::Sequence;
 use crate::manifest::ROTATE_BYTES;
+use crate::memtable::MemTable;
 use crate::recovery::recover;
 use crate::tree::Tree;
+use crate::version::Version;
 
 /// The file in the database directory that an open [`Storage`] holds an
 /// exclusive lock on. It holds no data.
@@ -76,11 +80,22 @@ impl Default for StorageOptions {
 /// and none after.
 ///
 /// [`Storage::snapshot`] gives the visible state, and
-/// [`Storage::writer_view`] the last appended one. Reads at a snapshot come
-/// with roadmap task M3.6.
-#[derive(Clone, Debug)]
+/// [`Storage::writer_view`] the last appended one. [`Storage::get`] and
+/// [`Storage::iter`] read at a snapshot of the same storage.
+///
+/// A snapshot pins what holds its commits: the memtables, and the list of
+/// live SST files, as they were when it was taken. So a flush after it
+/// never changes what it reads, and while it lives it keeps those
+/// memtables in memory. A clone pins the same ones. Its `Debug` shows no
+/// byte of a key or a value, so it is safe to log.
+#[derive(Clone)]
 pub struct Snapshot {
     sequence: Sequence,
+    /// The memtables, newest first: the active one, then the immutable
+    /// ones waiting for the flush thread.
+    memtables: Vec<MemTable>,
+    /// The live SST files.
+    version: Arc<Version>,
 }
 
 impl Snapshot {
@@ -92,8 +107,18 @@ impl Snapshot {
     }
 }
 
+impl fmt::Debug for Snapshot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Snapshot")
+            .field("sequence", &self.sequence)
+            .field("memtables", &self.memtables.len())
+            .field("files", &self.version.file_count())
+            .finish()
+    }
+}
+
 /// An open database: the storage engine's write path, group commit,
-/// flushes, and snapshots.
+/// flushes, snapshots, and reads.
 ///
 /// A `Storage` is [`Send`] and [`Sync`]: threads share one through an
 /// `Arc`, and any of them may commit. Commits are numbered in the order
@@ -283,9 +308,7 @@ impl Storage {
     /// point, with every commit before it.
     #[must_use]
     pub fn snapshot(&self) -> Snapshot {
-        Snapshot {
-            sequence: self.shared.visible(),
-        }
+        self.pin(self.shared.visible())
     }
 
     /// The last appended state, which may not be durable yet. Only the
@@ -293,8 +316,132 @@ impl Storage {
     /// wait for their sync.
     #[must_use]
     pub fn writer_view(&self) -> Snapshot {
+        self.pin(self.shared.appended())
+    }
+
+    /// A snapshot at `sequence`, which was read before the pin: a commit is
+    /// in the published memtable before its sequence number is appended or
+    /// visible, so whatever moved it since is pinned too.
+    fn pin(&self, sequence: Sequence) -> Snapshot {
+        let (memtables, version) = self.shared.tree().pin();
         Snapshot {
-            sequence: self.shared.appended(),
+            sequence,
+            memtables,
+            version,
+        }
+    }
+
+    /// The value of `key` at `at`: the value of the newest put of it at or
+    /// before `at`'s sequence number, or `None` when there is none or a
+    /// delete came after it.
+    ///
+    /// It searches the memtables, newest first, then each SST file that
+    /// may hold the key: every level-0 file whose key range covers it,
+    /// from the newest flush back, then at most one file in each deeper
+    /// level. It checks a file's bloom filter before it reads a data block.
+    /// `at` must be a snapshot of this storage.
+    ///
+    /// ```
+    /// use std::path::Path;
+    /// use std::sync::Arc;
+    ///
+    /// use softshell_core::limits::Limits;
+    /// use softshell_platform::mem::MemVfs;
+    /// use softshell_storage::batch::WriteBatch;
+    /// use softshell_storage::commit::SyncPolicy;
+    /// use softshell_storage::db::{Storage, StorageOptions};
+    ///
+    /// let storage = Storage::open(Arc::new(MemVfs::new()), Path::new("db"), StorageOptions::default())?;
+    /// let mut batch = WriteBatch::new(1 << 20, &Limits::default());
+    /// batch.put(b"tide", b"low")?;
+    /// storage.write(batch, SyncPolicy::Always)?;
+    /// let before = storage.snapshot();
+    ///
+    /// let mut batch = WriteBatch::new(1 << 20, &Limits::default());
+    /// batch.put(b"tide", b"high")?;
+    /// storage.write(batch, SyncPolicy::Always)?;
+    /// storage.flush()?;
+    ///
+    /// assert_eq!(storage.get(b"tide", &storage.snapshot())?, Some(b"high".to_vec()));
+    /// // The older snapshot reads as it did before the flush.
+    /// assert_eq!(storage.get(b"tide", &before)?, Some(b"low".to_vec()));
+    /// assert_eq!(storage.get(b"moon", &before)?, None);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// The errors of opening and reading an SST file:
+    /// [`StorageError::Io`]; [`StorageError::Corruption`] when the file is
+    /// damaged; and [`StorageError::Limit`] when it holds a key, a value,
+    /// or a block larger than [`StorageOptions::limits`] allows.
+    pub fn get(&self, key: &[u8], at: &Snapshot) -> Result<Option<Vec<u8>>, StorageError> {
+        iter::get(self.tables(), &at.memtables, &at.version, key, at.sequence)
+    }
+
+    /// The keys in `range` that hold a value at `at`, with their values, in
+    /// key order, or in reverse when `direction` is
+    /// [`Direction::Reverse`].
+    ///
+    /// The iterator merges the memtables and the SST files that `at` pins,
+    /// and opens only the files whose key range overlaps `range`. It reads
+    /// the first version of each source here, so an error opening or
+    /// reading one is returned here; a later one is an item. `at` must be a
+    /// snapshot of this storage.
+    ///
+    /// ```
+    /// use std::path::Path;
+    /// use std::sync::Arc;
+    ///
+    /// use softshell_core::limits::Limits;
+    /// use softshell_platform::mem::MemVfs;
+    /// use softshell_storage::batch::WriteBatch;
+    /// use softshell_storage::commit::SyncPolicy;
+    /// use softshell_storage::db::{Storage, StorageOptions};
+    /// use softshell_storage::iter::{Direction, KeyRange};
+    ///
+    /// let storage = Storage::open(Arc::new(MemVfs::new()), Path::new("db"), StorageOptions::default())?;
+    /// let mut batch = WriteBatch::new(1 << 20, &Limits::default());
+    /// for key in ["shell:1", "shell:2", "tide"] {
+    ///     batch.put(key.as_bytes(), b"")?;
+    /// }
+    /// storage.write(batch, SyncPolicy::Always)?;
+    ///
+    /// let at = storage.snapshot();
+    /// let keys = storage
+    ///     .iter(KeyRange::prefix(b"shell:"), &at, Direction::Reverse)?
+    ///     .map(|item| item.map(|(key, _)| key))
+    ///     .collect::<Result<Vec<_>, _>>()?;
+    /// assert_eq!(keys, [b"shell:2".to_vec(), b"shell:1".to_vec()]);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Those of [`get`](Self::get), from the first version of each source.
+    pub fn iter<'a>(
+        &'a self,
+        range: KeyRange,
+        at: &'a Snapshot,
+        direction: Direction,
+    ) -> Result<StorageIter<'a>, StorageError> {
+        StorageIter::new(
+            self.tables(),
+            &at.memtables,
+            &at.version,
+            &range,
+            at.sequence,
+            direction,
+        )
+    }
+
+    /// Where reads find the SST files.
+    fn tables(&self) -> Tables<'_> {
+        let tree = self.shared.tree();
+        Tables {
+            vfs: tree.vfs(),
+            dir: tree.dir(),
+            limits: tree.limits(),
         }
     }
 

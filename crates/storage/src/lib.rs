@@ -24,8 +24,8 @@
 //! sorted string tables (SSTs), the immutable files that full memtables are flushed to, each with
 //! a bloom filter that lets a lookup skip a file without the key. A background thread flushes each
 //! full memtable to one, and the manifest records which files are live. Reopening a database
-//! recovers every durable commit from those files and the WAL. Reads through [`db::Storage`] come
-//! with a later roadmap task.
+//! recovers every durable commit from those files and the WAL. Reads at a snapshot find a key's
+//! newest value, or walk a range of keys in either direction, across every memtable and file.
 //!
 //! It depends on `softshell-core`, `softshell-platform`, whose `Vfs` trait is its only way to
 //! files, and `softshell-codec`, whose record framing the WAL uses. It contains no `unsafe` code.
@@ -60,6 +60,9 @@
 //!   the files of each level, which [`manifest::ManifestWriter`] appends to the manifest and
 //!   [`manifest::replay`] reads back into a [`version::VersionSet`]; `CURRENT`, which names the
 //!   live manifest; and `IDENTITY`, which holds the database's ID.
+//! - Reads: [`db::Storage::get`] finds a key's value at a [`db::Snapshot`], and
+//!   [`db::Storage::iter`] walks the keys of an [`iter::KeyRange`] in the [`iter::Direction`] it is
+//!   given, as an [`iter::StorageIter`] that merges every memtable and SST file the snapshot pins.
 //! - SST files: [`sst::TableWriter`] writes versions in internal-key order to a new file, and
 //!   [`sst::Table`] opens one, checking its layout before it reads a block, then finds a key's
 //!   newest version at a sequence number with [`sst::Table::get`] or walks a range with
@@ -155,15 +158,21 @@
 //!   before it reads or allocates for the block. Open a table with limits at least as large as
 //!   those it was written with: a key, value, or block over the reader's limits is
 //!   [`error::StorageError::Limit`], not corruption.
+//! - A [`db::Snapshot`] pins the memtables and the list of SST files that hold its commits, so a
+//!   flush never changes what it reads, and it keeps those memtables in memory while it lives.
+//!   Read at a snapshot only through the [`db::Storage`] that took it. An [`iter::StorageIter`]
+//!   borrows both. After it returns an error, such as [`error::StorageError::Corruption`] for a
+//!   damaged file, it returns `None`.
 //! - [`batch::WriteBatch`]'s, [`wal::SegmentWriter`]'s, the memtable types', the write path's
-//!   types', the SST types', and the manifest and version types' `Debug`, and every error's
-//!   `Display`, show no byte of a key or a value, so they are safe to log.
+//!   types', the read types', the SST types', and the manifest and version types' `Debug`, and
+//!   every error's `Display`, show no byte of a key or a value, so they are safe to log.
 
 pub mod batch;
 pub mod bloom;
 pub mod commit;
 pub mod db;
 pub mod error;
+pub mod iter;
 pub mod key;
 pub mod manifest;
 pub mod memtable;

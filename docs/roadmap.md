@@ -1071,7 +1071,7 @@ durable), ADR-0016 (checksums and versioned formats), and ADR-0018 (our own test
   - Verify: `cargo test -p softshell-storage --offline --locked` (expect every result `ok`);
     `cargo xtask fuzz-smoke --target manifest --secs 60` (expect no findings)
 
-- [ ] **M3.6 — storage: iterators and range scans**
+- [x] **M3.6 — storage: iterators and range scans**
   - Note (from M3.2): 2026-12-05: `MemTable::range` takes `RangeBounds<[u8]>` over user keys and
     returns every version in internal-key order, whatever its sequence number, as a double-ended
     `Iter` of `Entry` values that borrow the memtable. So the merging iterator keeps its own clone
@@ -1092,6 +1092,34 @@ durable), ADR-0016 (checksums and versioned formats), and ADR-0018 (our own test
     its new version and removes its memtable from the queue under one `state` lock, so a reader that
     takes both under that lock sees every version exactly once. There is no table cache until M4.3:
     open each SST file with `Table::open`.
+  - Note: 2026-12-10: built and verified on Linux x86_64 with rustc 1.100.1, in the new `iter`
+    module (`KeyRange`, `Direction`, and `StorageIter`) and `Storage::get` and `Storage::iter` in
+    `db`. The notes in "Reads and iterators" in
+    [`subsystems/storage-engine.md`](subsystems/storage-engine.md) record how the code settles what
+    the design left open: what a snapshot pins, how a prefix becomes a range, how the merge orders
+    its sources and breaks ties, and how an error ends an iterator. A `Snapshot` now holds the
+    memtables and the `Version` along with its sequence number. `append` publishes a clone of the
+    active memtable under the memtable publish lock in `tree::Tree`, taken after `state`, so readers
+    never take the commit queue's lock.
+  - Note: 2026-12-10: `tests/iter_model.rs` runs 64 seeded workloads of puts, deletes, snapshots,
+    and flushes, with `memtable_bytes` from 0 to 64 MiB. At each snapshot it compares 13 ranges
+    (every key, plus 12 random ones, each a prefix one time in three) in both directions, and 50
+    gets, against a `BTreeMap` model. It runs in about 8 s in a debug build. `tests/reads.rs` (10
+    tests) covers reads across a flush, the writer view, a memtable waiting for its flush, reads
+    after writes halt, a damaged SST file reported as `Corruption`, and a read error that ends an
+    iterator. The 10 unit tests in `src/iter/tests.rs` build levels 1–6 by hand, because only
+    compaction fills them. The storage crate's 314 tests and doc tests all pass.
+  - Note: 2026-12-10: with no mutation tool (`cargo mutants` is third party), 20 mutations made by
+    hand in a scratch copy each ran the unit tests, `reads`, `iter_model`, `write_path`, and
+    `recovery`. The tests caught 19. The one they missed breaks a tie between two sources toward
+    the older one; it can't change a result, because two versions tie only when they are the same
+    write, with the same value.
+  - Note: 2026-12-10: left for later: each read opens every SST file it reaches, until M4.3 adds the
+    table cache. Each step of the merge scans every source, so its cost grows with level 0 until
+    M4.1 and M4.2 bound it. A `Snapshot` kept alive keeps its memtables in memory after they are
+    flushed, and nothing bounds that. A `Snapshot` read through a `Storage` other than the one that
+    made it reads the wrong files; the docs of `get` and `iter` state the rule, and no check
+    enforces it.
   - Depends: M3.5
   - Do:
     - Build `Storage::get` and `Storage::iter` over a merging iterator, forward and reverse, as
@@ -1113,6 +1141,12 @@ durable), ADR-0016 (checksums and versioned formats), and ADR-0018 (our own test
     until it is dropped, and that thread can create files after the simulated crash, because new
     handles work. `tests/recovery.rs` crashes only while no flush is queued. `crash_points` must do
     the same, or drop the `Storage` before it reads the directory again.
+  - Note (from M3.6): 2026-12-10: `Storage::get(key, &snapshot)` and
+    `Storage::iter(range, &snapshot, direction)` read through `Storage`, so `model_random_ops` and
+    `corruption` can check what a database serves. A `Snapshot` pins the memtables and the
+    `Version` when it is taken, and holds no lock. It must be read through the `Storage` that made
+    it: one from before a reopen or from another directory reads the wrong files. A read error ends
+    a `StorageIter`: its next item is the error, and then it returns `None`.
   - Depends: M3.6
   - Do:
     - Add `crash_points` (in `crates/storage/tests/crash_points.rs`), `corruption`, and
@@ -1160,6 +1194,13 @@ reference machine.
 cache), and ADR-0016 (checksums and versioned formats).
 
 - [ ] **M4.1 — storage: leveled compaction**
+  - Note (from M3.6): 2026-12-10: a `Snapshot` holds an `Arc<Version>` for as long as the caller
+    keeps it, and reads open the files that version lists with no lock held. So compaction may
+    delete an input file only once no live `Version` lists it; nothing tracks that yet, because
+    until now only open deletes SST files. The read path over levels 1–6 is built: `get` finds at
+    most one file per level by binary search, and `iter` makes each level one source that opens its
+    files as the walk reaches them. Only the unit tests in `src/iter/tests.rs`, over levels built by
+    hand, exercise it until compaction fills those levels.
   - Depends: M3.7
   - Do:
     - Build leveled compaction and compaction filters, as "Compaction" in
@@ -1196,6 +1237,11 @@ cache), and ADR-0016 (checksums and versioned formats).
     plus one, fails when splits cascade: a leaf and its full parent both split, for example. M3.2's
     unit tests count the nodes an insert creates by comparing node addresses before and after, so
     the exact count to expect is there.
+  - Note (from M3.6): 2026-12-10: every read opens each SST file it reaches with `Table::open`,
+    which reads the file's footer, index, filter, and properties blocks. Put the table cache behind
+    the crate-private `iter::Tables::open`, which every read calls. `tests/iter_model.rs` keeps its
+    workloads small because each of its reads opens every file that overlaps it; once the cache
+    lands, its workload can grow.
   - Depends: M3.6
   - Do:
     - Build the sharded block cache and the table cache, as "Caches" in

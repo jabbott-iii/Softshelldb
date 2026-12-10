@@ -302,6 +302,9 @@ impl Shared {
             self.halt();
             return Err(error);
         }
+        // Published before it is registered, so a snapshot whose sequence
+        // number covers the commit pins a memtable that holds it.
+        self.tree.publish(queue.memtable.clone());
         queue.last = last;
         // Registered under the queue's lock, so commits are pending in
         // commit order.
@@ -314,6 +317,12 @@ impl Shared {
             shared: Arc::clone(self),
             last,
         })
+    }
+
+    /// The version set, the flush queue, the manifest, and the memtable
+    /// publish.
+    pub(crate) const fn tree(&self) -> &Tree {
+        &self.tree
     }
 
     /// The visible sequence number.

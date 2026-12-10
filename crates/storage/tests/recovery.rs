@@ -16,7 +16,8 @@
 //! flush of full memtables, halting after a failed flush, and what open
 //! deletes, keeps, and refuses. A `FaultVfs` fails operations and crashes.
 //! The tests read the recovered commits from the SST files, because after
-//! an open every commit is in one; reads through `Storage` come with M3.6.
+//! an open every commit is in one, and that checks the files themselves
+//! rather than reads through `Storage`.
 
 use std::io;
 use std::path::Path;
