@@ -877,6 +877,33 @@ seeds from `fuzz/corpus/<target>/`.
 | 10 | `block_cache_bound`: fills the cache past its size and checks the charge | M4.3 |
 | 11 | `op_counts`: see below | M4.3 |
 
+M3.7 built `crash_points`, `corruption`, and `model_random_ops`. The code settles what the table
+left open:
+
+- **Sync points:** a sync point is a `sync_data`, a `sync_dir`, a `rename_durable`, or a directory
+  sync inside a `rename_durable`. `crash_points` lists a workload's sync points from a run through
+  a `Vfs` that records them. To crash at one, it fails that operation with `FaultVfs::fail_at`, so
+  it makes nothing durable, drops the halted `Storage`, and then crashes, which leaves what a power
+  loss just before that sync would. One more crash comes after the workload closes the database.
+- **The workloads:** four seeded workloads run, one under each sync policy and one that draws a
+  policy for each commit, each with both directory profiles, and with both `Tear::DropAll` and a
+  tear at 512-byte sectors. Only explicit flushes switch memtables, and the `Interval` policy's
+  period is an hour, so the WAL syncer never syncs during a workload (`write_path.rs` tests its
+  timing). So every run makes the same operations in the same order up to its crash.
+- **What a crash may leave:** the reopened database holds the state after some commit. That commit
+  is at or past the last one acknowledged under `Always` or followed by a flush or a close that
+  returned, and at or before the last one attempted. The database then takes a commit and keeps it
+  across another reopen.
+- **Changed bytes:** `corruption` changes each byte of three databases the engine wrote, with
+  three masks: one closed cleanly; one whose flush failed, so an earlier WAL segment holds commits
+  beside an empty newest one; and one closed right after a flush, whose last manifest edit alone
+  records where its commits are. Each change must fail the open or a read with `Corruption`, and
+  every value read before the failure must be right. Otherwise it must be a logged torn tail of the
+  newest WAL segment or the manifest, which recovers a prefix of the commit order and reopens with
+  no warning. A torn WAL segment may lose only its own commits, and a torn manifest edit none.
+- **The model:** `model_random_ops` checks every snapshot taken since the last reopen, then closes
+  or drops the database, opens it again, and checks that it holds every commit.
+
 The timing budgets are enforced only on the reference machine, by `cargo xtask bench` from M4.5.
 CI instead runs these operation-count checks, which give the same result on every runner because
 they use `BackgroundMode::Inline`, a `MemVfs` that counts calls, and fixed seeds:

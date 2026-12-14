@@ -16,7 +16,7 @@ Rust's standard library.
 **Milestone M0, foundation and guardrails.** The design and the plan
 were written again on December 2, 2026, after the earlier code was
 removed. Roadmap tasks M0.1 through M0.7, M0.9, M1.1, M1.2, M1.5, M2.1
-through M2.5, and M3.1 through M3.6 are ticked: the workspace's 13 crates build, pinned to Rust
+through M2.5, and M3.1 through M3.7 are ticked: the workspace's 13 crates build, pinned to Rust
 1.100.1, with no third-party crates and no `unsafe` code. The foundation
 crate, `softshell-core`, has every module its spec plans: checked byte
 readers, varints, errors, limits, CRC-32C checksums, hashes, a seeded
@@ -63,14 +63,19 @@ again recovers every durable commit after a clean close or a crash, and
 a second open of the same directory fails while the first holds it.
 Reads at a snapshot find a key's value, or walk a range or prefix of keys
 forward or in reverse, over an iterator that merges the memtables and
-the SST files, and a flush never changes what a snapshot reads. The other
+the SST files, and a flush never changes what a snapshot reads. Its
+tests crash it with `FaultVfs` at every sync point, under each sync
+policy, and check that it recovers a prefix of the commit order holding
+every commit promised durable. They also change every byte of a
+database's files and check that each change is reported, never read as
+data, and check random operations and reopens against a model. The other
 crates are still stubs. The 10 published crates hold their names on
 crates.io as empty 0.1.0 crates, released from a version tag by the
 release workflow. M0.8, the CI workflow on four runners, waits on its
 first run from a pull request. M1.3
 and M1.4, the real filesystem on macOS and Windows, wait on M0.8. The
-next task is M3.7: tests that crash the storage engine at every sync
-point, check it against a model, and damage its files byte by byte.
+next task is M3.8: crash runs that kill a real child process at random
+moments, and check that the database keeps every acknowledged commit.
 The design, the decisions behind it, and the task-by-task plan are in
 [`docs/`](docs):
 

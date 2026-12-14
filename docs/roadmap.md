@@ -1130,7 +1130,7 @@ durable), ADR-0016 (checksums and versioned formats), and ADR-0018 (our own test
       directions.
   - Verify: `cargo test -p softshell-storage --offline --locked` (expect every result `ok`)
 
-- [ ] **M3.7 — storage: crash-point, model, and corruption tests**
+- [x] **M3.7 — storage: crash-point, model, and corruption tests**
   - Note (from M1.5): 2026-12-04: to crash at a sync point, schedule
     `fail_at(OpKind::SyncData, n, …)` or `fail_at(OpKind::SyncDir, n, …)`, run the workload until
     the engine halts, then `crash`: the `n`th sync then made nothing durable. A first run's
@@ -1147,6 +1147,54 @@ durable), ADR-0016 (checksums and versioned formats), and ADR-0018 (our own test
     `Version` when it is taken, and holds no lock. It must be read through the `Storage` that made
     it: one from before a reopen or from another directory reads the wrong files. A read error ends
     a `StorageIter`: its next item is the error, and then it returns `None`.
+  - Note: 2026-12-14: built and verified on Linux x86_64 with rustc 1.100.1, as three test files
+    in `crates/storage/tests/`: `crash_points.rs`, `corruption.rs`, and `model_random_ops.rs`. The
+    model that `iter_model` compares against moved to `tests/model/mod.rs`, which both model tests
+    now share. The notes under "Tests" in
+    [`subsystems/storage-engine.md`](subsystems/storage-engine.md) record what the code settles.
+    The tests needed no engine change, but found a bug that the last note describes. The storage
+    crate's 324 tests and doc tests all pass, and `cargo xtask ci` runs the 20 `fault_over_mem_vfs`
+    conformance cases, as M1.5's note asked.
+  - Note: 2026-12-14: `crash_points` finds the sync points by running each workload once over a
+    `Vfs` that records every `SyncData`, `SyncDir`, and `RenameDurable` in order. It then reruns the
+    workload with `FaultVfs::fail_at` on each chosen point, crashes with each tear, reopens, and
+    checks the commits it finds. With the default seed, its four workloads (all `Always`, all
+    `Interval`, all `Never`, and a mix of the three) make 49, 33, 32, and 37 sync points. With one
+    more point after `close`, both directory profiles, and both tears, that is 620 crash points:
+    all of them run in about 2 s, and the default sample of 64 in about 0.2 s.
+  - Note: 2026-12-14: `corruption` builds three databases: one closed cleanly, one whose second
+    flush failed after creating its new WAL segment, and one closed right after a flush. It changes
+    each byte of every file with three masks: 6,090 opens, in about 1 s. A changed byte of
+    `CURRENT`, `IDENTITY`, the manifest, or an older WAL segment fails the open with `Corruption`.
+    One in an SST file makes the read that reaches it return `Corruption`. One in the newest WAL
+    segment is read as a torn tail, and the open keeps every commit before that segment.
+    `model_random_ops` runs 48 seeded workloads of writes under each sync policy, snapshots, reads,
+    flushes, and reopens after a close or a drop, against the model, in about 8 s.
+  - Note: 2026-12-14: with no mutation tool (`cargo mutants` is third party), 13 mutations made by
+    hand in a scratch copy each ran the three new tests, the unit tests, `recovery`, `write_path`,
+    `reads`, and `iter_model`. Every mutation was caught, and the new tests caught 11: each sync
+    skipped (an `Always` commit, a new segment's directory, an SST file, a manifest edit, a
+    durable write, and the old segment at a switch), every WAL segment read as the last, a flush
+    deleting one segment too many, `CURRENT` written after the new segment, the SST block checksum
+    check turned off, and recovery not flushing what it replayed. The two they missed don't change
+    what a database serves: recovery leaving replayed segments behind (`recovery` checks the
+    directory), and manifest replay reading framing corruption as a torn edit, which in every
+    `corruption` database the later checks still refuse at open (the manifest's unit tests catch
+    it).
+  - Note: 2026-12-14: these tests found that a damaged last manifest edit could lose flushed
+    commits, and the user chose to fix it in this session. Replay reads damage in the manifest's
+    last block as a torn edit and drops it, which the accept criterion's "torn-tail recovery"
+    allows. But when that edit is a flush's, the flush has already removed the WAL segments it made
+    obsolete, and open deleted the SST file the edit added, because the manifest no longer listed
+    it. So a database that made one `Always` commit, flushed, and closed, then had the last byte of
+    `MANIFEST-000002` changed, opened at sequence 0 without the key. The first two `corruption`
+    databases missed it, because commits after their last flush made replay fail with
+    `SequenceGap`, and the test let a torn manifest edit lose commits. Now recovery fails with
+    `MissingFile` when the WAL segment the manifest's `log_number` names is missing and a later
+    one exists, as "Recovery" in [`subsystems/storage-engine.md`](subsystems/storage-engine.md)
+    explains. `corruption` holds a database closed right after a flush, and requires a torn
+    manifest edit to keep every commit. `tests/recovery.rs` checks the failing open and the case
+    the rule allows, a segment recovery never created.
   - Depends: M3.6
   - Do:
     - Add `crash_points` (in `crates/storage/tests/crash_points.rs`), `corruption`, and
@@ -1164,6 +1212,11 @@ durable), ADR-0016 (checksums and versioned formats), and ADR-0018 (our own test
     (expect every result `ok`)
 
 - [ ] **M3.8 — xtask: process-kill crash runs**
+  - Note (from M3.7): 2026-12-14: for `cargo xtask crash --exhaustive`, run
+    `SOFTSHELL_CRASH_POINTS=all cargo test -p softshell-storage --test crash_points --offline --locked`,
+    which crashes all 620 crash points in about 2 s on Linux x86_64. Any value of
+    `SOFTSHELL_CRASH_POINTS` other than `all` fails the test, so a misspelled value can't quietly
+    run only the sample. A failure names the `SOFTSHELL_SEED` that reproduces it.
   - Depends: M3.7, M1.2
   - Do:
     - Build the `crash-workload` binary in `bench/` and `cargo xtask crash`, which runs it in
@@ -1201,6 +1254,13 @@ cache), and ADR-0016 (checksums and versioned formats).
     most one file per level by binary search, and `iter` makes each level one source that opens its
     files as the walk reaches them. Only the unit tests in `src/iter/tests.rs`, over levels built by
     hand, exercise it until compaction fills those levels.
+  - Note (from M3.7): 2026-12-14: `crash_points` relies on nothing running in the background while
+    a workload makes its sync points, so that every run makes them in the same order: only an
+    explicit `flush` switches the memtable, the `Interval` workload's syncer waits an hour, and the
+    flush thread works only while `flush` waits for it. Keep that with compaction: use
+    `BackgroundMode::Inline` there, or compact only while the workload waits. Add compactions to
+    `model_random_ops` as a new `Op`; the model it shares with `iter_model` is in
+    `tests/model/mod.rs`.
   - Depends: M3.7
   - Do:
     - Build leveled compaction and compaction filters, as "Compaction" in
@@ -1261,6 +1321,10 @@ cache), and ADR-0016 (checksums and versioned formats).
     entry count, the smallest key, the raw data size, and the sequence range. It must also check
     that the filter holds every user key: a lookup trusts the filter, and nothing else checks that
     it does.
+  - Note (from M3.7): 2026-12-14: in `tests/corruption.rs`, `closed`, `failed_flush`, and
+    `flushed` build the three databases, and `Image::load` copies one with a byte changed: together
+    they plant the corruptions `check` must report. Today a changed byte in an SST file is found only when a read
+    reaches it, so `check` is the first thing that would find one in a table nothing reads.
   - Depends: M4.1
   - Do:
     - Build `Storage::checkpoint`, `Storage::check`, `CheckReport`, and `StorageStats`, as

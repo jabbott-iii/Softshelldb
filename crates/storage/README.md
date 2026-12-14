@@ -40,9 +40,10 @@ engine's write path and recovery:
 
 After the 0.2.0 release, the repository added reads through `Storage`: a key's value at a snapshot,
 and range scans in either direction over every memtable and SST file (M3.6). The next release will
-publish them. Compaction comes with M4.1. The crash tests of M3.7 and M3.8 haven't run yet, so
-don't keep data in this version that you can't lose. Version 0.1.0 is an empty placeholder that
-held this name on crates.io. The
+publish them. Compaction comes with M4.1. The repository's tests now crash the engine at every sync
+point and change every byte of its files (M3.7), but the process-kill crash runs of M3.8 haven't run
+yet, so don't keep data in this version that you can't lose. Version 0.1.0 is an empty placeholder
+that held this name on crates.io. The
 [changelog](https://github.com/jabbott-iii/softshellDB/blob/main/CHANGELOG.md) lists what each
 version contains, and the
 [roadmap](https://github.com/jabbott-iii/softshellDB/blob/main/docs/roadmap.md) tracks the work.
