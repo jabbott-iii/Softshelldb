@@ -678,6 +678,15 @@ The code settles what the steps above left open:
 - **Missing and foreign files:** a missing `IDENTITY`, manifest, or listed SST file is `Corruption`
   with `MissingFile`. A manifest or WAL segment whose header names another database is
   `ForeignDatabase`.
+- **The segment `log_number` names:** its absence is `Corruption` with `MissingFile` when a later
+  WAL segment exists. Every segment is created before an edit names it, except the one recovery
+  creates after `CURRENT` names its manifest, and a flush syncs its edit before it removes the
+  segments the edit makes obsolete. So a crash leaves that segment missing only when it cut
+  recovery short, and then no later segment exists and nothing is lost. A later segment means that
+  the edit that removed it was synced, and is gone because the manifest was damaged where a torn
+  edit would be: replaying without it would drop the commits it flushed, and delete their SST file
+  as one the manifest doesn't list. The `corruption` tests of M3.7 found this case on December 14,
+  2026.
 - **The recovered memtable:** it holds every replayed commit, whatever `memtable_bytes` is, and is
   flushed as one SST file.
 
@@ -852,7 +861,7 @@ seeds from `fuzz/corpus/<target>/`.
 | 3 | `visibility_after_sync`: a `FaultVfs` holds a sync open, and a reader on another thread must not see the commit until it returns | M3.3 |
 | 3 | `group_commit_shares_syncs`: 16 threads commit while the first sync is held; exactly 2 syncs serve the 16 commits | M3.3 |
 | 4 | `halt_on_sync_error` and `halt_on_flush_error`: `FaultVfs` fails one sync or write; every later write returns `Halted`, reads still work, and reopen recovers | M3.3, M3.5 |
-| 1, 2, 4, 5 | The rest of `crates/storage/tests/recovery.rs`: reopening with every commit after a clean close and, under both directory profiles, every synced commit after a crash; a torn tail dropped, logged, and never read again; memtable switches and a failed switch; the files open deletes and keeps; the database ID kept; foreign, missing, and damaged files; and a first open and a reopen cut short at each write | M3.5 |
+| 1, 2, 4, 5 | The rest of `crates/storage/tests/recovery.rs`: reopening with every commit after a clean close and, under both directory profiles, every synced commit after a crash; a torn tail dropped, logged, and never read again; memtable switches and a failed switch; the files open deletes and keeps; the database ID kept; foreign, missing, and damaged files, including a dropped flush edit whose WAL segment is gone and a segment recovery never created; and a first open and a reopen cut short at each write | M3.5 |
 | 4 | `a_second_open_fails_with_locked`, in `write_path.rs`: a second open fails with `Locked`, and an open after close succeeds | M3.5 |
 | 3, 4 | The rest of `crates/storage/tests/write_path.rs`: halting after a failed WAL write and a failed `Interval` sync, the syncer's timing, commit order across policies, dropped tickets, close, and a crash after a sync | M3.3 |
 | 5 | `corruption`: flips each byte of each file type in turn, then opens and reads | M3.7 |

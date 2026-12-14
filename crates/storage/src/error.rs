@@ -315,9 +315,11 @@ pub enum CorruptionDetail {
     /// whole leaves out something a database needs. Never
     /// [`ManifestError::TooLarge`], which is a [`StorageError::Limit`].
     Manifest(ManifestError),
-    /// The file is missing, but the database needs it: `IDENTITY` or the
-    /// manifest that `CURRENT` names, or `CURRENT` itself when WAL segments
-    /// or SST files show that the database was created.
+    /// The file is missing, but the database needs it: `IDENTITY`, the
+    /// manifest that `CURRENT` names, or an SST file the manifest lists;
+    /// `CURRENT` itself when WAL segments or SST files show that the
+    /// database was created; or the WAL segment the manifest's log number
+    /// names when a later segment shows that it was created.
     MissingFile,
 }
 

@@ -722,6 +722,108 @@ fn missing_or_damaged_files_fail_the_open() {
     );
 }
 
+/// A flush syncs its manifest edit before it removes the WAL segments the
+/// edit makes obsolete, so a crash can't tear an edit whose segments are
+/// gone. When replay drops such an edit as torn, the manifest was damaged
+/// after it was synced: open must fail, not delete the SST file that holds
+/// the flushed commits.
+#[test]
+fn a_dropped_flush_edit_whose_segment_is_gone_fails_the_open() {
+    let vfs = Arc::new(MemVfs::new());
+    let mut model = Vec::new();
+    let storage = open(&vfs).unwrap();
+    commit(
+        &storage,
+        &mut model,
+        &[("a", Some("1"))],
+        SyncPolicy::Always,
+    );
+    storage.flush().unwrap();
+    storage.close().unwrap();
+    let files = names(&*vfs);
+    assert_eq!(
+        files,
+        [
+            "000003.wal",
+            "000004.sst",
+            "CURRENT",
+            "IDENTITY",
+            "LOCK",
+            "MANIFEST-000002",
+            "tmp"
+        ]
+    );
+    let manifest = dir().join("MANIFEST-000002");
+    let whole = read(&*vfs, &manifest);
+    let mut damaged = whole.clone();
+    *damaged.last_mut().unwrap() ^= 1;
+    put_file(&*vfs, &manifest, &damaged);
+
+    let (opened, logs) = log::capture(|| open(&vfs));
+    assert_eq!(
+        corruption(opened),
+        (dir().join("000001.wal"), 0, CorruptionDetail::MissingFile)
+    );
+    assert_eq!(
+        logged(&logs, Level::Warn),
+        [format!(
+            "manifest {} ends in a torn edit at offset 58: replay dropped its last 40 bytes",
+            manifest.display()
+        )]
+    );
+    assert_eq!(logged(&logs, Level::Info), Vec::<&str>::new());
+    assert_eq!(names(&*vfs), files);
+    assert_eq!(contents(&*vfs), model);
+
+    // With the manifest whole again, the database opens with its commit.
+    put_file(&*vfs, &manifest, &whole);
+    let storage = open(&vfs).unwrap();
+    assert_eq!(storage.snapshot().sequence().get(), 1);
+    storage.close().unwrap();
+    assert_eq!(contents(&*vfs), model);
+}
+
+/// Recovery points `CURRENT` at its new manifest before it creates the WAL
+/// segment that manifest names, so a crash between the two leaves that
+/// segment missing with none after it. That database lost nothing, and
+/// opens.
+#[test]
+fn a_log_segment_never_created_with_none_after_it_opens() {
+    let vfs = Arc::new(MemVfs::new());
+    let mut model = Vec::new();
+    let storage = open(&vfs).unwrap();
+    commit(
+        &storage,
+        &mut model,
+        &[("a", Some("1"))],
+        SyncPolicy::Always,
+    );
+    storage.close().unwrap();
+    // The reopen flushes the commit to `000003.sst`, and its manifest names
+    // `000004.wal`.
+    open(&vfs).unwrap().close().unwrap();
+    assert_eq!(
+        names(&*vfs),
+        [
+            "000003.sst",
+            "000004.wal",
+            "CURRENT",
+            "IDENTITY",
+            "LOCK",
+            "MANIFEST-000005",
+            "tmp"
+        ]
+    );
+    vfs.remove(&dir().join("000004.wal")).unwrap();
+
+    let (opened, logs) = log::capture(|| open(&vfs));
+    let storage = opened.unwrap();
+    assert_eq!(logged(&logs, Level::Warn), Vec::<&str>::new());
+    assert_eq!(storage.snapshot().sequence().get(), 1);
+    storage.close().unwrap();
+    assert_eq!(contents(&*vfs), model);
+}
+
 #[test]
 fn a_database_with_no_current_but_an_identity_keeps_its_id() {
     let vfs = Arc::new(MemVfs::new());

@@ -20,8 +20,10 @@
 //!    names. A directory with no `CURRENT` is a new database, unless it
 //!    holds a WAL segment or an SST file. A new database keeps an
 //!    `IDENTITY` an interrupted first open wrote, or writes one.
-//! 3. Replay every WAL segment at or past the manifest's `log_number`
-//!    into a fresh memtable, and flush it to a level-0 SST file.
+//! 3. Check that every SST file the manifest lists exists, and so does the
+//!    WAL segment its `log_number` names, unless no later segment does.
+//!    Then replay every WAL segment at or past `log_number` into a fresh
+//!    memtable, and flush it to a level-0 SST file.
 //! 4. Write a new manifest holding the new version, with `log_number`
 //!    past every replayed segment, and point `CURRENT` at it. Only then
 //!    create the new WAL segment, so a torn tail is always in the last
@@ -133,11 +135,25 @@ pub(crate) fn recover(
         ));
     }
 
-    let replayed: BTreeSet<u64> = listing
-        .segments
-        .range(versions.log_number()..)
-        .copied()
-        .collect();
+    // Every WAL segment is created before an edit names it, except the one
+    // recovery creates after `CURRENT` names its manifest, and a flush
+    // syncs its edit before it removes the segments the edit makes
+    // obsolete. So the segment `log_number` names is missing only after a
+    // crash cut recovery short, when no later segment exists either. A later
+    // one means that the edit that removed it is gone from a damaged
+    // manifest, and replaying without it would lose the commits it flushed.
+    let log_number = versions.log_number();
+    if !listing.segments.contains(&log_number)
+        && listing.segments.range(log_number..).next().is_some()
+    {
+        return Err(corruption(
+            &dir.join(segment_name(log_number)),
+            0,
+            CorruptionDetail::MissingFile,
+        ));
+    }
+
+    let replayed: BTreeSet<u64> = listing.segments.range(log_number..).copied().collect();
     let mut memtable = MemTable::new();
     let mut replayer = Replayer::new(database, versions.last_sequence(), *limits);
     replayer.replay(vfs, dir, &replayed, |first, batch| {

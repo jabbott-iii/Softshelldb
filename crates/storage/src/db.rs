@@ -177,8 +177,9 @@ impl Storage {
     /// - [`StorageError::Corruption`] when a file it reads is damaged or
     ///   missing, or belongs to another database: `CURRENT` missing in a
     ///   directory with WAL segments or SST files, `IDENTITY`, the
-    ///   manifest, or a listed SST file missing, or a WAL segment or the
-    ///   manifest damaged anywhere but in a torn tail.
+    ///   manifest, or a listed SST file missing, the WAL segment the
+    ///   manifest's log number names missing beside a later one, or a WAL
+    ///   segment or the manifest damaged anywhere but in a torn tail.
     /// - [`StorageError::Limit`] when the manifest or the WAL holds a key
     ///   or value longer than [`StorageOptions::limits`] allows, or the
     ///   manifest is larger than
