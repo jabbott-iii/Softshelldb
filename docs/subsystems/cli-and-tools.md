@@ -115,7 +115,8 @@ manifests with `cargo metadata --no-deps` and the project's own JSON parser, and
 | `ci` | Run all nine guardrail checks and print a summary | M0.6 |
 | `deps`, `layers`, `headers`, `unsafe`, `features` | Run one guardrail check | M0.6 |
 | `fuzz-smoke [--target <t>] [--secs <n>] [--seed <s>]` | Run fuzz targets under a time budget | M0.7 |
-| `crash [--minutes <n>] [--seed <s>] [--exhaustive]` | Run process-kill crash runs, or every crash point | M3.8 |
+| `crash [--minutes <n>] [--seed <s>] [--ack-early]` | Run process-kill crash runs | M3.8 |
+| `crash --exhaustive [--seed <s>]` | Run the crash-point tests at every sync point | M3.8 |
 | `bench [<filter>] [--check]` | Run benchmark workloads, and with `--check` enforce the budgets | M4.5 |
 | `soak --minutes <n>` | Run the long mixed workload | M8.2 |
 | `help` | List the commands and the exit codes | M0.6 |
@@ -273,22 +274,46 @@ target for at least an hour. The `softshell-fuzz` crate in `fuzz/` is a binary w
 
 ## Crash runs
 
-M3.8 builds this. `bench/` also holds a `crash-workload` binary, because only `softshell-bench`
-and `softshell-fuzz` may depend on every crate. With `SyncPolicy::Always`, it runs a deterministic
-workload from a seed and prints `ack <sequence>` after each commit returns, flushing standard
-output each time.
+Built in M3.8 as this section describes, except the integrity check, which `Storage::check`
+brings in M4.4. `bench/` holds the `crash-workload` binary, because only `softshell-bench` and
+`softshell-fuzz` may depend on every crate. It opens a database over `OsVfs` and runs the
+deterministic workload of a seed until it is killed: commits of one to eight puts and deletes
+over 400 keys, all under `SyncPolicy::Always`, with an explicit flush about once in 64 steps and
+a close and reopen about once in 256. A commit switches to a new memtable once the active one
+holds 16 KiB of keys and values, so the flush thread writes an SST file about every 30 commits
+while later commits run. After each commit returns, it prints
+`ack <sequence>`, the commit's last sequence number, and flushes standard output.
 
-- `cargo xtask crash --minutes <n> [--seed <s>]` repeats rounds until the time is up. Each round
-  starts `crash-workload` on a fresh directory, kills it after a random delay with
-  `std::process::Child::kill` (`SIGKILL` on Unix, `TerminateProcess` on Windows), then runs
-  `crash-workload --verify` with the last acknowledged sequence number. The verifier reopens the
-  database and checks that its state equals the workload's state after some commit at or past
-  that number, and that `check` finds nothing.
-- A finding copies the directory to `target/crash-findings/<seed>/`, prints the seed, and exits
-  with code 1.
-- `cargo xtask crash --exhaustive` runs the crash-point tests (`crates/storage/tests/crash_points.rs`,
-  and from M7.4 `crates/softshelldb/tests/crash.rs`) with `SOFTSHELL_CRASH_POINTS=all`, so they
-  crash `FaultVfs` at every sync point instead of a seeded sample of 64.
+- `cargo xtask crash [--minutes <n>] [--seed <s>]` builds `crash-workload` in release mode, then
+  repeats rounds until `<n>` minutes are up (5 by default), and runs at least one, so
+  `--minutes 0` runs exactly one. The first round's seed is `<s>`, from the clock when `--seed` is
+  missing, and each later round's is one more; the first line of the output names `<s>`. Each
+  round starts `crash-workload` on a fresh directory, kills it after a delay of 0–999 ms that
+  its seed picks, with `std::process::Child::kill` (`SIGKILL` on Unix, `TerminateProcess` on
+  Windows), and reads every `ack` it printed, ignoring a last line the kill cut short. Then it
+  copies the directory and runs `crash-workload --verify` on the copy with the last
+  acknowledged sequence number, or 0 for none. Verifying writes to the database, and the copy
+  keeps the original as the kill left it.
+- The verifier reopens the database and checks that it holds exactly the workload's state after
+  the last acknowledged commit, or after the one after it, which may have become durable before
+  the kill stopped its `ack`: in a forward scan, a reverse scan, and a read of each of the 400
+  keys. Then it checks that the database takes a new commit and keeps it across a reopen. Once
+  M4.4 builds `Storage::check`, the verifier also requires it to find nothing.
+- A round is a finding when the verifier fails, or when `crash-workload` ends before its kill. A
+  finding moves the directory the kill left to `<target>/crash-findings/<seed>/`, where
+  `<target>` is cargo's target directory, `target/` unless `CARGO_TARGET_DIR` names another. It
+  then prints the seed and the verifier's reason, and exits with code 1. Rounds work in
+  `<target>/crash-runs/<seed>/`, which each passing round removes. A run prints its counts every
+  30 seconds, and a passing one ends with
+  `== crash: passed: <k> kills, <c> acknowledged commits, none lost`.
+- `--ack-early` is the runner's self-test. It passes `--ack-early` to `crash-workload`, which then
+  prints each `ack` before its commit runs and pauses 20 ms, so a kill in the pause loses an
+  acknowledged commit, and the run must report a finding.
+- `cargo xtask crash --exhaustive [--seed <s>]` runs the crash-point tests
+  (`crates/storage/tests/crash_points.rs`, and from M7.4 `crates/softshelldb/tests/crash.rs`) with
+  `SOFTSHELL_CRASH_POINTS=all`, and `SOFTSHELL_SEED=<s>` when `--seed` is given, so they crash
+  `FaultVfs` at every sync point instead of a seeded sample of 64. `--minutes` and `--ack-early`
+  don't go with it.
 - Process kills catch what `FaultVfs` can't, such as real file handles, the OS page cache, and
   lock release when a process dies. They don't simulate a power loss; `FaultVfs` does.
 
@@ -383,12 +408,12 @@ maintainer pushes a tag; `xtask` itself never publishes.
 | Invariant | Test | Task |
 | :- | :- | :- |
 | 1, 9 | `xtask/tests/checks.rs`: runs the built binary against one fixture workspace under `xtask/tests/fixtures/` per rule broken: a registry dependency, a forbidden layer edge, a missing header, a crate root without `#![forbid(unsafe_code)]`, `unsafe` in a doc example, and a ticked task with no feature. Each check must print its exact output, naming only the planted file, and `ci` on a fixture that breaks all five source checks must name each and still run the four cargo checks. The unit tests beside each check cover its other rules | M0.6 |
-| 2 | `every_cargo_call_is_offline`: a unit test over every cargo command `xtask` runs: the four cargo checks, `cargo metadata`, and the `cargo run` of `fuzz-smoke` (M0.7) | M0.6 |
+| 2 | `every_cargo_call_is_offline`: a unit test over every cargo command `xtask` runs: the four cargo checks, `cargo metadata`, the `cargo run` of `fuzz-smoke` (M0.7), and the `cargo build` and `cargo test` of `crash` (M3.8) | M0.6 |
 | 3 | `check_leaves_directory_unchanged`: hashes every file before and after `softshell check` | M4.6 |
 | 4 | `crates/cli/tests/exit_codes.rs`: runs the built binary (`env!("CARGO_BIN_EXE_softshell")`) against a corrupted database, a locked one, a bad command line, and a bad import line | M4.6, extended by M6.7 |
 | 5 | `export_then_import_round_trips` | M6.7 |
 | 6 | `saved_finding_replays` in `fuzz/src/driver.rs`, with a target that panics on one known input, the empty one: the input the fuzzer saves, kept as a seed, fails the same way with no mutations. `fuzz/tests/cli.rs` runs the built binary on copies of the real seeds | M0.7 |
-| 7 | `crash_runner_catches_lost_ack`: runs `crash-workload --ack-early`, a self-test mode that prints each `ack` before its commit runs, and requires a finding | M3.8 |
+| 7 | `crash_runner_catches_lost_ack` in `xtask/tests/crash.rs`: runs `cargo xtask crash --ack-early`, whose workload prints each `ack` before its commit runs, and requires a finding and the directory it saves. The unit tests beside `crash-workload` check each verdict of `--verify` on databases built over `MemVfs`: lost commits, part of a commit, a state past the commit after the last `ack`, a wrong value, and a database that doesn't open. `bench/tests/crash_workload.rs` kills the built binary and verifies what it left | M3.8 |
 | 8 | `budgets_match_overview`: compares `bench/src/budgets.rs` with the overview's Budgets table | M4.5 |
 
 The graph commands get end-to-end tests in `crates/cli/tests/graph.rs` (M7.5), and M8.1 records

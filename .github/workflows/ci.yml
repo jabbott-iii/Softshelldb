@@ -14,8 +14,8 @@
 
 # Runs the checks on every pull request and every push to main: `cargo
 # xtask ci` on each target in docs/03-platforms.md, and the fuzz smoke run
-# on Linux x86_64. It is specified under "CI" in docs/04-quality.md and
-# docs/subsystems/cli-and-tools.md.
+# and the process-kill crash runs on Linux x86_64. It is specified under
+# "CI" in docs/04-quality.md and docs/subsystems/cli-and-tools.md.
 #
 # Rules for this file:
 # - Pin every action by its full commit SHA, with the tag in a comment.
@@ -88,8 +88,7 @@ jobs:
   # own, so it runs, and reports a finding, even when `cargo xtask ci`
   # fails. The seed comes from the clock, and the first line of each
   # target's output names it: `cargo xtask fuzz-smoke --target <t> --seed
-  # <s>` replays the run. M3.8 adds the process-kill crash runs, `cargo
-  # xtask crash --minutes 5`, on this runner.
+  # <s>` replays the run.
   fuzz:
     name: cargo xtask fuzz-smoke (Linux x86_64)
     runs-on: ubuntu-24.04
@@ -108,3 +107,28 @@ jobs:
 
       - name: Run the fuzz targets
         run: cargo xtask fuzz-smoke --secs 30
+
+  # Five minutes of process-kill crash runs: the crash workload killed at
+  # random moments, and each database it left reopened and checked for
+  # every acknowledged commit. It is a job of its own, so it runs, and
+  # reports a finding, even when `cargo xtask ci` fails. The seed comes
+  # from the clock, and the first line of the output names it: `cargo
+  # xtask crash --seed <s>` replays the run's workloads and kill delays.
+  crash:
+    name: cargo xtask crash (Linux x86_64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install the pinned toolchain
+        run: rustup toolchain install --profile minimal --no-self-update
+
+      - name: Show the toolchain
+        run: cargo --version --verbose
+
+      - name: Run the crash workload under kills
+        run: cargo xtask crash --minutes 5

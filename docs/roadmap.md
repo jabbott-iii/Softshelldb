@@ -357,6 +357,12 @@ crates.io).
     the user's agreement, the test now checks each 1 ns case only where the platform holds that
     exact time. It also adds cases at whole 100 ns intervals, which every platform must hold:
     ±100 ns, and each side of both ends of the `Timestamp` range.
+  - Note (from M3.8): 2026-12-14: `ci.yml` has a third job, `crash`, which runs
+    `cargo xtask crash --minutes 5` on `ubuntu-24.04`, so this task's run must pass it too. And
+    `cargo xtask ci` now runs `xtask/tests/crash.rs` and `bench/tests/crash_workload.rs`, which kill
+    real `crash-workload` processes over `OsVfs` and verify what each kill left. They have run only
+    on Linux, so this task's run is their first on macOS and Windows, where `OsVfs` waits on M1.3
+    and M1.4.
   - ⏳ needs a pull request on GitHub: its CI run passes the four `cargo xtask ci` jobs and the
     fuzz job (`gh run list --workflow ci.yml --limit 1`, expect `completed` and `success`)
   - Depends: M0.7
@@ -1211,12 +1217,43 @@ durable), ADR-0016 (checksums and versioned formats), and ADR-0018 (our own test
     `SOFTSHELL_CRASH_POINTS=all cargo test -p softshell-storage --test crash_points --offline --locked`
     (expect every result `ok`)
 
-- [ ] **M3.8 — xtask: process-kill crash runs**
+- [x] **M3.8 — xtask: process-kill crash runs**
   - Note (from M3.7): 2026-12-14: for `cargo xtask crash --exhaustive`, run
     `SOFTSHELL_CRASH_POINTS=all cargo test -p softshell-storage --test crash_points --offline --locked`,
     which crashes all 620 crash points in about 2 s on Linux x86_64. Any value of
     `SOFTSHELL_CRASH_POINTS` other than `all` fails the test, so a misspelled value can't quietly
     run only the sample. A failure names the `SOFTSHELL_SEED` that reproduces it.
+  - Note: 2026-12-14: built and verified on Linux x86_64 with rustc 1.100.1. `crash-workload` is a
+    binary of `softshell-bench`, in `bench/src/bin/crash-workload/`, so `bench` now depends on
+    `core`, `platform`, and `storage`. `cargo xtask crash` is in `xtask/src/crash.rs`, and it reads
+    cargo's target directory from a new `target_dir` field of `xtask`'s `Metadata`. "Crash runs" in
+    [`subsystems/cli-and-tools.md`](subsystems/cli-and-tools.md) records what the code settles: 5
+    minutes by default, a kill delay of 0–999 ms from each round's seed, each round's seed one more
+    than the last, verification of a copy of the directory, and a finding's directory moved, not
+    copied, to `crash-findings/<seed>/`. `.github/workflows/ci.yml` gains the `crash` job that
+    "CI" in that spec names; it uploads no artifact, because the workflow uses no action but
+    `actions/checkout`, and its log names the seed that replays the run.
+  - Note: 2026-12-14: the verifier doesn't run the `check` that "Crash runs" asks for, because
+    `Storage::check` comes with M4.4, whose note says to add it. Until then it compares a forward
+    scan, a reverse scan, and a read of each of the workload's 400 keys with the workload's state,
+    and requires one more commit to survive a reopen.
+  - Note: 2026-12-14: on the development machine's ext4 file system, the workload commits about
+    every 7 ms, bound by `fsync`, and a round takes about 1 s with its verification.
+    `cargo xtask crash --minutes 5` made 354 kills and found all 24,435 acknowledged commits after
+    them, with other builds running on the machine for part of that time, and
+    `cargo xtask crash --exhaustive` passed every crash point in 1.70 s. The first round after a
+    release build can acknowledge nothing within its delay:
+    on ext4, a sync waits for the build's writes to reach the disk first.
+  - Note: 2026-12-14: the tests are 22 unit tests beside `crash-workload`, which check each
+    verdict of `--verify` on databases built over `MemVfs`; 5 in `bench/tests/crash_workload.rs`,
+    which kill the built binary; and in `xtask`, 9 unit tests and 3 in `xtask/tests/crash.rs`,
+    which run `cargo xtask crash` on this workspace, `crash_runner_catches_lost_ack` among them. That
+    file builds the workload in release mode in a target directory of its own,
+    `target/tmp/xtask-crash/`; its first run here took about 8 s, the build included. Of 10
+    mutations made by hand in a scratch copy, the tests caught 8. They missed two: dropping the
+    check that a forward scan returns keys in order, which only a broken iterator would fail, and
+    verifying the original directory instead of the copy, which still reports the finding but
+    saves the directory as recovery left it, not as the kill did.
   - Depends: M3.7, M1.2
   - Do:
     - Build the `crash-workload` binary in `bench/` and `cargo xtask crash`, which runs it in
@@ -1261,6 +1298,12 @@ cache), and ADR-0016 (checksums and versioned formats).
     `BackgroundMode::Inline` there, or compact only while the workload waits. Add compactions to
     `model_random_ops` as a new `Op`; the model it shares with `iter_model` is in
     `tests/model/mod.rs`.
+  - Note (from M3.8): 2026-12-14: `crash-workload` (`bench/src/bin/crash-workload/main.rs`) opens
+    its database with a 16 KiB memtable, so the flush thread writes a level-0 SST file about every
+    30 commits, and nothing compacts them yet. Once compaction runs in the background, open the
+    workload's database with `BackgroundMode::Threads`, and with sizes small enough that a round of
+    about 1 s compacts, so kills land during compactions too. Then run
+    `cargo xtask crash --minutes 5`.
   - Depends: M3.7
   - Do:
     - Build leveled compaction and compaction filters, as "Compaction" in
@@ -1325,6 +1368,11 @@ cache), and ADR-0016 (checksums and versioned formats).
     `flushed` build the three databases, and `Image::load` copies one with a byte changed: together
     they plant the corruptions `check` must report. Today a changed byte in an SST file is found only when a read
     reaches it, so `check` is the first thing that would find one in a table nothing reads.
+  - Note (from M3.8): 2026-12-14: "Crash runs" in
+    [`subsystems/cli-and-tools.md`](subsystems/cli-and-tools.md) has `crash-workload --verify` run
+    `check`, which doesn't exist yet. Add `Storage::check` to `verify` in
+    `bench/src/bin/crash-workload/main.rs`, after the state comparison, and fail the round when it
+    reports a problem.
   - Depends: M4.1
   - Do:
     - Build `Storage::checkpoint`, `Storage::check`, `CheckReport`, and `StorageStats`, as

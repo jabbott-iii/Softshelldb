@@ -15,19 +15,21 @@
 #![forbid(unsafe_code)]
 
 //! `cargo xtask`, the workspace's build automation: the nine guardrail
-//! checks of `cargo xtask ci`, each one alone, and `fuzz-smoke`, which runs
-//! the fuzzer in `fuzz/`.
+//! checks of `cargo xtask ci`, each one alone, `fuzz-smoke`, which runs
+//! the fuzzer in `fuzz/`, and `crash`, which kills the crash workload in
+//! `bench/` at random moments and checks what each kill left.
 //!
 //! Its design is in "`xtask`" in `docs/subsystems/cli-and-tools.md`, and
 //! the checks are listed in "Guardrail checks" in `docs/04-quality.md`.
-//! Roadmap tasks M3.8, M4.5, and M8.2 will add the crash, benchmark, and
-//! soak commands. It never uploads, publishes, reads a secret, or reaches
-//! the network: every cargo command it runs is offline.
+//! Roadmap tasks M4.5 and M8.2 will add the benchmark and soak commands.
+//! It never uploads, publishes, reads a secret, or reaches the network:
+//! every cargo command it runs is offline.
 //!
 //! Exit status: 0 when every check passed, 1 when a check found a problem
 //! or could not run, 2 for a command line it does not understand.
 
 mod check;
+mod crash;
 mod deps;
 mod error;
 mod features;
@@ -46,6 +48,7 @@ use softshell_core::cli::{Args, CliError};
 use softshell_core::error::Chain;
 
 use crate::check::Finding;
+use crate::crash::{Ack, Crash};
 use crate::error::XtaskError;
 use crate::workspace::Workspace;
 
@@ -76,6 +79,14 @@ commands:
   fuzz-smoke [--target <t>] [--secs <n>] [--seed <s>]
             each fuzz target, or only <t>, for <n> seconds (default 60),
             built in release mode; findings go to fuzz/crashes/
+  crash [--minutes <n>] [--seed <s>] [--ack-early]
+            kill the crash workload at random moments for <n> minutes
+            (default 5), and check that each database it left holds
+            every acknowledged commit; findings go to
+            target/crash-findings/. --ack-early is a self-test that
+            must fail: the workload acknowledges commits too early
+  crash --exhaustive [--seed <s>]
+            the storage engine's crash-point tests at every sync point
   help      this text
 
 Exit status: 0 when every check passed, 1 when one found a problem or
@@ -242,6 +253,7 @@ enum Request {
     Ci,
     One(Step),
     FuzzSmoke(FuzzOptions),
+    Crash(Crash),
 }
 
 /// The options `fuzz-smoke` passes on to the fuzzer, which checks them.
@@ -299,6 +311,41 @@ fn fuzz_smoke(workspace: &Workspace, options: &FuzzOptions) -> ExitCode {
     }
 }
 
+/// `crash`: the crash-point tests at every sync point, or kill runs.
+fn crash(workspace: &Workspace, request: &Crash) -> ExitCode {
+    let passed = match *request {
+        Crash::Exhaustive { seed } => {
+            say!("== crash --exhaustive");
+            match crash::exhaustive_command(workspace, seed).status() {
+                Ok(status) if status.success() => {
+                    say!("== crash: every crash point passed");
+                    true
+                }
+                Ok(status) => {
+                    say!("== crash: failed ({status})");
+                    false
+                }
+                Err(err) => {
+                    say!("error: running cargo: {err}");
+                    false
+                }
+            }
+        }
+        Crash::Kills { minutes, seed, ack } => {
+            let result = crash::kills(workspace, &mut std::io::stdout(), minutes, seed, ack);
+            result.unwrap_or_else(|err| {
+                say!("error: {}", Chain::new(&err));
+                false
+            })
+        }
+    };
+    if passed {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
 fn parse(mut args: Args) -> Result<Request, CliError> {
     let name = args.subcommand()?;
     // `--help` or `-h` anywhere asks for the usage.
@@ -313,6 +360,23 @@ fn parse(mut args: Args) -> Result<Request, CliError> {
             target: args.value("--target")?,
             secs: args.value("--secs")?,
             seed: args.value("--seed")?,
+        }),
+        // Only the options of the kind of run asked for are read, so
+        // `--minutes` with `--exhaustive` is an unknown option.
+        "crash" => Request::Crash(if args.flag("--exhaustive")? {
+            Crash::Exhaustive {
+                seed: args.value("--seed")?,
+            }
+        } else {
+            Crash::Kills {
+                minutes: args.value("--minutes")?.unwrap_or(crash::DEFAULT_MINUTES),
+                seed: args.value("--seed")?,
+                ack: if args.flag("--ack-early")? {
+                    Ack::Early
+                } else {
+                    Ack::AfterCommit
+                },
+            }
         }),
         _ => Step::ALL
             .into_iter()
@@ -344,6 +408,7 @@ fn main() -> ExitCode {
         }
         Request::One(step) => step.run(&workspace),
         Request::FuzzSmoke(options) => return fuzz_smoke(&workspace, &options),
+        Request::Crash(request) => return crash(&workspace, &request),
         Request::Ci => {
             say!("== ci: checking {}", workspace.root().display());
             let failed = failed_steps(&Step::ALL, |step| step.run(&workspace));
@@ -435,6 +500,78 @@ mod tests {
         assert_eq!(
             parsed(&["fuzz-smoke", "json"]),
             Err(CliError::UnexpectedArgument("json".to_owned()))
+        );
+    }
+
+    #[test]
+    fn crash_command_lines() {
+        assert_eq!(
+            parsed(&["crash"]),
+            Ok(Request::Crash(Crash::Kills {
+                minutes: 5,
+                seed: None,
+                ack: Ack::AfterCommit,
+            }))
+        );
+        assert_eq!(
+            parsed(&["crash", "--minutes", "0", "--seed=7", "--ack-early"]),
+            Ok(Request::Crash(Crash::Kills {
+                minutes: 0,
+                seed: Some(7),
+                ack: Ack::Early,
+            }))
+        );
+        assert_eq!(
+            parsed(&["crash", "--exhaustive"]),
+            Ok(Request::Crash(Crash::Exhaustive { seed: None }))
+        );
+        assert_eq!(
+            parsed(&["crash", "--seed", "9", "--exhaustive"]),
+            Ok(Request::Crash(Crash::Exhaustive { seed: Some(9) }))
+        );
+        assert_eq!(parsed(&["crash", "--help"]), Ok(Request::Help));
+        // A kill run's options don't go with `--exhaustive`.
+        assert_eq!(
+            parsed(&["crash", "--exhaustive", "--minutes", "5"]),
+            Err(CliError::UnknownOption("--minutes".to_owned()))
+        );
+        assert_eq!(
+            parsed(&["crash", "--exhaustive", "--ack-early"]),
+            Err(CliError::UnknownOption("--ack-early".to_owned()))
+        );
+        assert!(matches!(
+            parsed(&["crash", "--minutes", "-1"]),
+            Err(CliError::InvalidValue { option, .. }) if option == "--minutes"
+        ));
+        assert_eq!(
+            parsed(&["crash", "--secs", "5"]),
+            Err(CliError::UnknownOption("--secs".to_owned()))
+        );
+        assert_eq!(
+            parsed(&["crash", "5"]),
+            Err(CliError::UnexpectedArgument("5".to_owned()))
+        );
+    }
+
+    #[test]
+    fn crash_builds_the_workload_in_release_mode() {
+        let args: Vec<String> = crash::build_command(&Workspace::new())
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            args,
+            [
+                "build",
+                "--release",
+                "--offline",
+                "--locked",
+                "-p",
+                "softshell-bench",
+                "--bin",
+                "crash-workload",
+                "--message-format=json-render-diagnostics"
+            ]
         );
     }
 
@@ -534,7 +671,9 @@ mod tests {
             .collect();
         commands.push(Metadata::command(&workspace));
         commands.push(fuzz_command(&workspace, &FuzzOptions::default()));
-        assert_eq!(commands.len(), 6);
+        commands.push(crash::build_command(&workspace));
+        commands.push(crash::exhaustive_command(&workspace, Some(1)));
+        assert_eq!(commands.len(), 8);
         for command in &commands {
             let args: Vec<_> = command.get_args().collect();
             assert_eq!(
@@ -566,6 +705,8 @@ mod tests {
         }
         assert!(USAGE.contains("\n  ci "));
         assert!(USAGE.contains("\n  fuzz-smoke "));
+        assert!(USAGE.contains("\n  crash [--minutes <n>] [--seed <s>] [--ack-early]\n"));
+        assert!(USAGE.contains("\n  crash --exhaustive [--seed <s>]\n"));
         assert!(USAGE.contains("\n  help "));
     }
 }

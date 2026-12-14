@@ -30,6 +30,9 @@ use crate::workspace::Workspace;
 pub(crate) struct Metadata {
     /// The workspace root, as cargo reports it.
     pub(crate) root: PathBuf,
+    /// The directory cargo builds into: `target/` in the root, unless
+    /// `CARGO_TARGET_DIR` or a config file names another.
+    pub(crate) target_dir: PathBuf,
     /// Every package: with `--no-deps`, the workspace's members.
     pub(crate) packages: Vec<Package>,
     /// The ids of the workspace's members.
@@ -178,6 +181,7 @@ impl Metadata {
             .collect::<Result<_, _>>()?;
         Ok(Self {
             root: PathBuf::from(string(root, "workspace_root", top)?),
+            target_dir: PathBuf::from(string(root, "target_directory", top)?),
             packages,
             members,
         })
@@ -348,7 +352,7 @@ pub(crate) mod tests {
         let members: Vec<String> = members.iter().map(|id| format!("\"{id}\"")).collect();
         let text = format!(
             r#"{{"packages": [{}], "workspace_members": [{}], "workspace_root": "/ws",
-                "version": 1}}"#,
+                "target_directory": "/ws/target", "version": 1}}"#,
             packages.join(","),
             members.join(",")
         );
@@ -460,6 +464,7 @@ pub(crate) mod tests {
         assert_eq!(a.dependencies[1].path, None);
         assert_eq!(a.dependencies[1].req, "=1.0.0");
         assert_eq!(a.targets[0].src_path, Path::new("/ws/crates/a/src/lib.rs"));
+        assert_eq!(m.target_dir, Path::new("/ws/target"));
         assert_eq!(m.relative(&a.dir).as_deref(), Some("crates/a"));
         assert_eq!(m.relative(Path::new("/elsewhere/x")), None);
         assert_eq!(m.display(Path::new("/elsewhere/x")), "/elsewhere/x");
@@ -489,6 +494,8 @@ pub(crate) mod tests {
             r#"{"packages": [{"name": "a"}], "workspace_members": []}"#,
             r#"{"workspace_members": []}"#,
             r#"{"packages": [], "workspace_members": []}"#,
+            r#"{"packages": [], "workspace_members": [], "workspace_root": "/ws"}"#,
+            r#"{"packages": [], "workspace_members": [], "target_directory": "/ws/target"}"#,
         ] {
             assert!(Metadata::parse(text).is_err(), "{text}");
         }

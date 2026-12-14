@@ -9,3 +9,8 @@ publish = false
 
 [lints]
 workspace = true
+
+[dependencies]
+softshell-core.workspace = true
+softshell-platform.workspace = true
+softshell-storage.workspace = true

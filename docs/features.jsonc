@@ -77,9 +77,9 @@
     {
       "name": "Crash testing",
       "area": "Quality",
-      "summary": "A fault-injecting filesystem wraps any other one, keeps what each sync made durable, simulates a power loss by keeping only that, optionally with a torn last write, and makes any chosen file operation fail. With it, the storage engine's tests crash it at every sync point under each sync policy, and check that it recovers a prefix of the commit order holding every commit promised durable; other tests change every byte of a database's files, and check that each change is reported, never read as data. M3.8 will kill real child processes at random moments, to show the same for real crashes.",
+      "summary": "A fault-injecting filesystem wraps any other one, keeps what each sync made durable, simulates a power loss by keeping only that, optionally with a torn last write, and makes any chosen file operation fail. With it, the storage engine's tests crash it at every sync point under each sync policy, and check that it recovers a prefix of the commit order holding every commit promised durable; other tests change every byte of a database's files, and check that each change is reported, never read as data. `cargo xtask crash` kills a real process at random moments while it commits to a database on disk, and checks that what each kill left holds every acknowledged commit, which also tests what a simulated crash can't: the OS page cache, file handles, and the lock a dead process releases.",
       "tasks": ["M1.5", "M3.7", "M3.8"],
-      "ticked": ["M1.5", "M3.7"]
+      "ticked": ["M1.5", "M3.7", "M3.8"]
     },
     {
       "name": "Write-ahead log and memtable",

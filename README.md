@@ -68,14 +68,18 @@ tests crash it with `FaultVfs` at every sync point, under each sync
 policy, and check that it recovers a prefix of the commit order holding
 every commit promised durable. They also change every byte of a
 database's files and check that each change is reported, never read as
-data, and check random operations and reopens against a model. The other
+data, and check random operations and reopens against a model. A crash
+runner, `cargo xtask crash`, kills a real process at random moments while
+it commits to a database on disk, then reopens what each kill left and
+checks that it holds every acknowledged commit, and exactly the state
+after one of the workload's commits. The other
 crates are still stubs. The 10 published crates hold their names on
 crates.io as empty 0.1.0 crates, released from a version tag by the
 release workflow. M0.8, the CI workflow on four runners, waits on its
 first run from a pull request. M1.3
 and M1.4, the real filesystem on macOS and Windows, wait on M0.8. The
-next task is M3.8: crash runs that kill a real child process at random
-moments, and check that the database keeps every acknowledged commit.
+next task is M4.1: leveled compaction, which merges SST files into
+levels in the background.
 The design, the decisions behind it, and the task-by-task plan are in
 [`docs/`](docs):
 

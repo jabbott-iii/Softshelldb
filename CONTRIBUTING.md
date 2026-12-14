@@ -114,9 +114,8 @@ says how strict each one must be.
 
 ## Checks
 
-Run these before every pull request. `crash` comes with roadmap task
-M3.8, and `bench` with M4.5; `cargo xtask help` lists the commands that
-exist.
+Run these before every pull request. `bench` comes with roadmap task
+M4.5; `cargo xtask help` lists the commands that exist.
 
 | Command | When |
 | :- | :- |
