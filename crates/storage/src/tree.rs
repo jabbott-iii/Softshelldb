@@ -14,7 +14,7 @@
 
 //! The tree of sorted files as the engine changes it: the version set, the
 //! immutable memtables waiting for the flush thread, the live WAL segments,
-//! and the manifest that records each change.
+//! the manifest that records each change, and the files compactions hold.
 //!
 //! A flush writes the oldest immutable memtable to a level-0 SST file,
 //! appends a version edit that adds the file and moves `log_number` past
@@ -23,28 +23,39 @@
 //! commit is in an SST file the manifest lists, or in a WAL segment at or
 //! past `log_number`.
 //!
+//! A compaction reserves its files, so no other compaction takes them,
+//! writes its new files with no lock held, then appends one version edit
+//! that adds them and deletes its inputs, and installs it. An input file
+//! is deleted from disk only once no live [`Version`] lists it: the tree
+//! keeps a weak reference to each one, and deletes the file after a flush,
+//! a compaction, or a close finds that every version holding it is gone.
+//!
 //! It also holds the memtable publish: a copy of the active memtable as of
 //! the last append, which readers take instead of the commit queue's lock.
 //! A snapshot pins the published memtable, the immutable ones, and the
 //! current version together, under `state`'s lock, so it sees every
 //! version exactly once: a switch moves the active memtable to the
 //! immutable ones, and a flush moves the oldest immutable one into the
-//! version, each under that lock.
+//! version, each under that lock. It reads its sequence number and enters
+//! it in the snapshot list under that lock too, where a compaction reads
+//! the list and the visible sequence number, so no compaction drops a
+//! version a snapshot it missed can see.
 //!
-//! Lock order: `manifest`, then `state`, then `published`. The commit
-//! queue's lock comes before `state` too. `manifest` is the flush lock:
-//! only a flush or a rotation takes it, and it is held across their file
-//! writes, so no commit and no reader ever waits for it.
+//! Lock order: `manifest`, then `state`, then `published`, the commit
+//! progress, or the snapshot list. The commit queue's lock comes before
+//! `state` too. `manifest` is the install lock: a flush holds it across
+//! its file writes, and a compaction across its edit, so no commit and no
+//! reader ever waits for it.
 
 #![deny(clippy::indexing_slicing, clippy::arithmetic_side_effects)]
 
 #[cfg(test)]
 mod tests;
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 
 use softshell_core::id::Id;
 use softshell_core::limits::Limits;
@@ -52,11 +63,14 @@ use softshell_core::log;
 use softshell_platform::vfs::Vfs;
 
 use crate::commit::{lock, lock_even_if_poisoned, wait};
+use crate::compaction::{self, Filter, Horizon, RangePick, Settings, Work};
 use crate::error::StorageError;
+use crate::iter::{KeyRange, Tables};
+use crate::key::Sequence;
 use crate::manifest::{ManifestWriter, VersionEdit, edit_error, write_current};
 use crate::memtable::MemTable;
-use crate::sst::{TableOptions, TableWriter};
-use crate::version::{FileMeta, Level, Version, VersionSet};
+use crate::sst::{TableOptions, TableWriter, table_name};
+use crate::version::{FileMeta, LEVELS, Level, Version, VersionSet};
 use crate::wal::segment_name;
 
 /// The version set, the flush queue, the manifest, and the memtable
@@ -67,18 +81,38 @@ pub(crate) struct Tree {
     dir: PathBuf,
     database: Id,
     limits: Limits,
-    /// The manifest size past which a flush starts a new manifest.
+    /// The manifest size past which an install starts a new manifest.
     rotate_bytes: u64,
+    /// When to compact, and how large a compaction's files grow.
+    settings: Settings,
     state: Mutex<State>,
     /// Signaled when a memtable is queued, or the flush thread must stop.
     wake: Condvar,
     /// Signaled when a memtable is flushed, or the flush thread stops.
     flushed: Condvar,
-    /// The live manifest. Its lock is the flush lock.
-    manifest: Mutex<ManifestWriter>,
+    /// Signaled when a compaction may have become due, or the compaction
+    /// threads must stop: after an install, a filter added, or a halt.
+    work: Condvar,
+    /// Signaled when a compaction ends and releases its files, or writes
+    /// halt, so a caller waiting for busy files tries again.
+    compacted: Condvar,
+    /// The live manifest. Its lock is the install lock.
+    manifest: Mutex<Manifest>,
     /// The memtable publish: a copy of the active memtable as of the last
     /// append, or an empty one after a switch.
     published: Mutex<MemTable>,
+    /// The sequence number of every live snapshot, with how many are at
+    /// each.
+    snapshots: Arc<Mutex<BTreeMap<Sequence, usize>>>,
+}
+
+/// The live manifest, and whether a write to it failed.
+struct Manifest {
+    writer: ManifestWriter,
+    /// A write, a sync, or a rotation failed, so how much of the manifest,
+    /// or which one `CURRENT` names, is unknown: no edit is appended again
+    /// until the database reopens (ADR-0011).
+    failed: bool,
 }
 
 /// What the tree's mutex guards.
@@ -102,6 +136,95 @@ struct State {
     /// The error that stopped the flush thread, until
     /// [`Tree::wait_flushed`] hands it to a caller.
     failure: Option<StorageError>,
+    /// The live files that compactions hold.
+    busy: BTreeSet<u64>,
+    /// Each level's round-robin cursor: the last user key of the file it
+    /// compacted last.
+    cursors: [Option<Vec<u8>>; LEVELS],
+    /// Files that no version installed since lists, to delete once no
+    /// version at all does.
+    obsolete: Vec<(u64, Weak<FileMeta>)>,
+    /// The compaction filters, by prefix, with the sequence number of each
+    /// drop.
+    filters: BTreeMap<Vec<u8>, Sequence>,
+}
+
+/// Whether [`Tree::next_job`] waits for a compaction to become due.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Wait {
+    /// Wait until one is due, or the compaction threads must stop.
+    UntilDue,
+    /// Return `None` when none is due now.
+    No,
+}
+
+/// What a compaction needs from the commit progress.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct View {
+    /// The visible sequence number.
+    pub(crate) visible: Sequence,
+    /// Whether writes are halted.
+    pub(crate) halted: bool,
+}
+
+/// A compaction that holds its files: what it does, the version it was
+/// picked from, and what readers could see when it was picked. Dropping it
+/// releases its files.
+pub(crate) struct Job<'a> {
+    tree: &'a Tree,
+    work: Work,
+    version: Arc<Version>,
+    horizon: Horizon,
+}
+
+impl Drop for Job<'_> {
+    fn drop(&mut self) {
+        let mut state = lock_even_if_poisoned(&self.tree.state);
+        for (_, file) in self.work.files() {
+            state.busy.remove(&file.number);
+        }
+        drop(state);
+        self.tree.compacted.notify_all();
+        self.tree.work.notify_all();
+    }
+}
+
+impl fmt::Debug for Job<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Job")
+            .field("work", &self.work)
+            .field("horizon", &self.horizon)
+            .finish_non_exhaustive()
+    }
+}
+
+/// What a snapshot pins: its sequence number, every memtable, newest
+/// first, the current version, and its entry in the snapshot list.
+pub(crate) struct Pinned {
+    pub(crate) sequence: Sequence,
+    pub(crate) memtables: Vec<MemTable>,
+    pub(crate) version: Arc<Version>,
+    pub(crate) registration: Arc<Registration>,
+}
+
+/// A snapshot's entry in the snapshot list, removed when the last clone
+/// of the snapshot is dropped.
+pub(crate) struct Registration {
+    list: Arc<Mutex<BTreeMap<Sequence, usize>>>,
+    sequence: Sequence,
+}
+
+impl Drop for Registration {
+    fn drop(&mut self) {
+        // The list holds counts only, so one a panic poisoned is whole.
+        let mut list = lock_even_if_poisoned(&self.list);
+        if let Some(count) = list.get_mut(&self.sequence) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                list.remove(&self.sequence);
+            }
+        }
+    }
 }
 
 /// A memtable switched out of the commit path.
@@ -130,6 +253,7 @@ impl Tree {
         manifest: ManifestWriter,
         segment: u64,
         rotate_bytes: u64,
+        settings: Settings,
     ) -> Self {
         Self {
             vfs,
@@ -137,6 +261,7 @@ impl Tree {
             database,
             limits,
             rotate_bytes,
+            settings,
             state: Mutex::new(State {
                 versions,
                 immutables: VecDeque::new(),
@@ -146,11 +271,21 @@ impl Tree {
                 stopping: false,
                 flusher_gone: true,
                 failure: None,
+                busy: BTreeSet::new(),
+                cursors: Default::default(),
+                obsolete: Vec::new(),
+                filters: BTreeMap::new(),
             }),
             wake: Condvar::new(),
             flushed: Condvar::new(),
-            manifest: Mutex::new(manifest),
+            work: Condvar::new(),
+            compacted: Condvar::new(),
+            manifest: Mutex::new(Manifest {
+                writer: manifest,
+                failed: false,
+            }),
             published: Mutex::new(MemTable::new()),
+            snapshots: Arc::new(Mutex::new(BTreeMap::new())),
         }
     }
 
@@ -166,8 +301,13 @@ impl Tree {
         self.database
     }
 
-    pub(crate) const fn limits(&self) -> &Limits {
-        &self.limits
+    /// Where reads and compactions find the SST files.
+    pub(crate) fn tables(&self) -> Tables<'_> {
+        Tables {
+            vfs: &*self.vfs,
+            dir: &self.dir,
+            limits: &self.limits,
+        }
     }
 
     /// Publishes `memtable`, a copy of the active memtable, to readers.
@@ -177,17 +317,23 @@ impl Tree {
         *lock_even_if_poisoned(&self.published) = memtable;
     }
 
-    /// What a read at a snapshot needs: every memtable, newest first (the
-    /// published one, then the immutable ones from the newest switch
-    /// back), and the current version.
+    /// What a read at a snapshot needs: the sequence number `sequence`
+    /// gives, entered in the snapshot list; every memtable, newest first
+    /// (the published one, then the immutable ones from the newest switch
+    /// back); and the current version.
+    ///
+    /// A commit is in the published memtable before its sequence number is
+    /// appended or visible, so whatever moved it since is pinned too.
     ///
     /// Reads go on after writes halt, so this takes a lock that a panic
     /// poisoned too. The worst a panic between two changes under these
     /// locks can leave is a memtable both queued and published, or both
     /// queued and flushed into the version, so a read finds some versions
     /// twice, which never changes its result.
-    pub(crate) fn pin(&self) -> (Vec<MemTable>, Arc<Version>) {
+    pub(crate) fn pin(&self, sequence: impl FnOnce() -> Sequence) -> Pinned {
         let state = lock_even_if_poisoned(&self.state);
+        let sequence = sequence();
+        let registration = self.register(sequence);
         let version = Arc::clone(state.versions.current());
         let active = lock_even_if_poisoned(&self.published).clone();
         let queued = state
@@ -195,7 +341,23 @@ impl Tree {
             .iter()
             .rev()
             .map(|immutable| immutable.memtable.clone());
-        (std::iter::once(active).chain(queued).collect(), version)
+        Pinned {
+            sequence,
+            memtables: std::iter::once(active).chain(queued).collect(),
+            version,
+            registration,
+        }
+    }
+
+    /// Enters a snapshot at `sequence` in the snapshot list.
+    fn register(&self, sequence: Sequence) -> Arc<Registration> {
+        let mut list = lock_even_if_poisoned(&self.snapshots);
+        let count = list.entry(sequence).or_insert(0);
+        *count = count.saturating_add(1);
+        Arc::new(Registration {
+            list: Arc::clone(&self.snapshots),
+            sequence,
+        })
     }
 
     /// Takes the next file number.
@@ -256,11 +418,22 @@ impl Tree {
         self.flushed.notify_all();
     }
 
-    /// Tells the flush thread to return once it finishes the flush it is
-    /// running, if any.
+    /// Tells the flush thread and the compaction threads to return once
+    /// each finishes the flush or compaction it is running, if any.
     pub(crate) fn stop(&self) {
         crate::commit::lock_even_if_poisoned(&self.state).stopping = true;
         self.wake.notify_all();
+        self.wake_compactions();
+    }
+
+    /// Wakes the compaction threads, and callers waiting for busy files, to
+    /// look again: writes halted, or the threads must stop.
+    pub(crate) fn wake_compactions(&self) {
+        // Taking the lock between the change and the signal means no
+        // waiter that checked before the change misses the signal.
+        drop(lock_even_if_poisoned(&self.state));
+        self.work.notify_all();
+        self.compacted.notify_all();
     }
 
     /// Waits until every memtable queued so far is flushed.
@@ -298,6 +471,9 @@ impl Tree {
     /// [`write_table`]. The caller must halt writes after any of them.
     pub(crate) fn flush_front(&self) -> Result<bool, StorageError> {
         let mut manifest = lock(&self.manifest)?;
+        if manifest.failed {
+            return Err(StorageError::Halted);
+        }
         let (memtable, log_number, number) = {
             let mut state = lock(&self.state)?;
             let Some(front) = state.immutables.front() else {
@@ -317,37 +493,47 @@ impl Tree {
             // Only a bug makes the version set refuse the edit; check it
             // before it is written, so the manifest never holds one that
             // replay would refuse.
-            state
-                .versions
-                .clone()
-                .apply(&edit)
-                .map_err(|err| edit_error(manifest.path(), manifest.size(), err))?;
+            check_edit(&state.versions, &manifest.writer, &edit)?;
         }
-        manifest.append(&edit)?;
+        append_edit(&mut manifest, &edit)?;
         let obsolete = {
             let mut state = lock(&self.state)?;
             // Only file numbers were taken since the check, which can't
             // make the edit fail.
-            state
-                .versions
-                .apply(&edit)
-                .map_err(|err| edit_error(manifest.path(), manifest.size(), err))?;
+            apply_edit(&mut state.versions, &manifest.writer, &edit)?;
             state.immutables.pop_front();
-            state.flushed = state.flushed.saturating_add(1);
             let obsolete: Vec<u64> = state.segments.range(..log_number).copied().collect();
             for number in &obsolete {
                 state.segments.remove(number);
             }
             obsolete
         };
-        self.flushed.notify_all();
         for number in obsolete {
             self.remove_obsolete(&self.dir.join(segment_name(number)));
         }
-        if manifest.size() > self.rotate_bytes {
-            self.rotate(&mut manifest)?;
+        // Counted only now, so `wait_flushed` returns once the segments the
+        // flush made obsolete are deleted too.
+        {
+            let mut state = lock(&self.state)?;
+            state.flushed = state.flushed.saturating_add(1);
         }
+        self.flushed.notify_all();
+        self.work.notify_all();
+        self.rotate_if_due(&mut manifest)?;
+        drop(manifest);
+        self.sweep();
         Ok(true)
+    }
+
+    /// Starts a new manifest once the live one passes the rotation size.
+    /// A failure marks the manifest failed.
+    fn rotate_if_due(&self, manifest: &mut Manifest) -> Result<(), StorageError> {
+        if manifest.writer.size() <= self.rotate_bytes {
+            return Ok(());
+        }
+        let rotated = self.rotate(&mut manifest.writer);
+        manifest.failed |= rotated.is_err();
+        rotated
     }
 
     /// Replaces `manifest` with a new one that starts with a snapshot of
@@ -384,6 +570,284 @@ impl Tree {
         }
     }
 
+    /// Deletes every file that no version installed since lists, once no
+    /// live version lists it either: every snapshot and read that pinned
+    /// such a version is gone.
+    pub(crate) fn sweep(&self) {
+        let dead: Vec<u64> = {
+            let mut state = lock_even_if_poisoned(&self.state);
+            let mut dead = Vec::new();
+            state.obsolete.retain(|(number, file)| {
+                let gone = file.strong_count() == 0;
+                if gone {
+                    dead.push(*number);
+                }
+                !gone
+            });
+            dead
+        };
+        for number in dead {
+            let path = self.dir.join(table_name(number));
+            self.remove_obsolete(&path);
+            log::debug!("deleted {}: no version lists it", path.display());
+        }
+    }
+
+    /// Adds a compaction filter, or replaces the one for `prefix`, and
+    /// wakes the compaction threads, which may now delete files.
+    pub(crate) fn add_filter(&self, prefix: &[u8], dropped_at: Sequence) {
+        lock_even_if_poisoned(&self.state)
+            .filters
+            .insert(prefix.to_vec(), dropped_at);
+        self.work.notify_all();
+    }
+
+    /// Removes the compaction filter for `prefix`, and returns whether
+    /// there was one.
+    pub(crate) fn remove_filter(&self, prefix: &[u8]) -> bool {
+        lock_even_if_poisoned(&self.state)
+            .filters
+            .remove(prefix)
+            .is_some()
+    }
+
+    /// What readers may see now: the live snapshots and the visible
+    /// sequence number, which `state`'s lock keeps from changing under a
+    /// snapshot being taken, and the filters.
+    fn horizon(&self, state: &State, visible: Sequence) -> Horizon {
+        let snapshots: Vec<Sequence> = lock_even_if_poisoned(&self.snapshots)
+            .keys()
+            .copied()
+            .collect();
+        let filters = state
+            .filters
+            .iter()
+            .map(|(prefix, &dropped_at)| Filter {
+                prefix: prefix.clone(),
+                dropped_at,
+            })
+            .collect();
+        Horizon::new(visible, snapshots, filters)
+    }
+
+    /// Reserves `work`'s files and returns it as a job.
+    fn reserve(&self, state: &mut State, work: Work, horizon: Horizon) -> Job<'_> {
+        for (_, file) in work.files() {
+            state.busy.insert(file.number);
+        }
+        Job {
+            tree: self,
+            work,
+            version: Arc::clone(state.versions.current()),
+            horizon,
+        }
+    }
+
+    /// The next compaction that is due, with its files reserved, as
+    /// "Compaction" in the storage spec picks it; or, when none is due,
+    /// `None` at once with [`Wait::No`], or after waiting until one is with
+    /// [`Wait::UntilDue`]. `None` too once the compaction threads must stop
+    /// or `view` says writes are halted.
+    ///
+    /// # Errors
+    ///
+    /// [`StorageError::Halted`] when a panic poisoned a lock.
+    pub(crate) fn next_job(
+        &self,
+        view: &dyn Fn() -> View,
+        until: Wait,
+    ) -> Result<Option<Job<'_>>, StorageError> {
+        let mut state = lock(&self.state)?;
+        loop {
+            let view = view();
+            if state.stopping || view.halted {
+                return Ok(None);
+            }
+            let horizon = self.horizon(&state, view.visible);
+            let version = Arc::clone(state.versions.current());
+            let state_now = &mut *state;
+            let chosen = compaction::choose(
+                &version,
+                &state_now.busy,
+                &mut state_now.cursors,
+                &self.settings,
+                &horizon,
+            );
+            if let Some(work) = chosen {
+                return Ok(Some(self.reserve(&mut state, work, horizon)));
+            }
+            match until {
+                Wait::No => return Ok(None),
+                Wait::UntilDue => state = wait(&self.work, state)?,
+            }
+        }
+    }
+
+    /// The deepest level with a file that may hold a key of `range`, if
+    /// any.
+    pub(crate) fn deepest_holding(&self, range: &KeyRange) -> Result<Option<Level>, StorageError> {
+        let state = lock(&self.state)?;
+        let current = state.versions.current();
+        Ok((0..=Level::MAX.get())
+            .rev()
+            .filter_map(Level::new)
+            .find(|&level| current.files(level).iter().any(|file| range.overlaps(file))))
+    }
+
+    /// A compaction of every file of `level` that may hold a key of
+    /// `range` into the level below, with its files reserved, or `None`
+    /// when no file of `level` overlaps it. It waits while another
+    /// compaction holds a file it needs.
+    ///
+    /// # Errors
+    ///
+    /// [`StorageError::Halted`] when `view` says writes are halted, or a
+    /// panic poisoned a lock.
+    pub(crate) fn reserve_range(
+        &self,
+        level: Level,
+        range: &KeyRange,
+        view: &dyn Fn() -> View,
+    ) -> Result<Option<Job<'_>>, StorageError> {
+        let mut state = lock(&self.state)?;
+        loop {
+            let view = view();
+            if view.halted {
+                return Err(StorageError::Halted);
+            }
+            let version = Arc::clone(state.versions.current());
+            match compaction::pick_range(&version, &state.busy, level, range) {
+                RangePick::Nothing => return Ok(None),
+                RangePick::Work(work) => {
+                    let horizon = self.horizon(&state, view.visible);
+                    return Ok(Some(self.reserve(&mut state, work, horizon)));
+                }
+                RangePick::Busy => state = wait(&self.compacted, state)?,
+            }
+        }
+    }
+
+    /// A rewrite of one file of `level` that may hold a key of `range`
+    /// and isn't in `skip`, with the file reserved, or `None` when no such
+    /// file is left. It waits while another compaction holds every such
+    /// file.
+    ///
+    /// # Errors
+    ///
+    /// [`StorageError::Halted`] when `view` says writes are halted, or a
+    /// panic poisoned a lock.
+    pub(crate) fn reserve_rewrite(
+        &self,
+        level: Level,
+        range: &KeyRange,
+        skip: &BTreeSet<u64>,
+        view: &dyn Fn() -> View,
+    ) -> Result<Option<Job<'_>>, StorageError> {
+        let mut state = lock(&self.state)?;
+        loop {
+            let view = view();
+            if view.halted {
+                return Err(StorageError::Halted);
+            }
+            let version = Arc::clone(state.versions.current());
+            match compaction::pick_rewrite(&version, &state.busy, level, range, skip) {
+                RangePick::Nothing => return Ok(None),
+                RangePick::Work(work) => {
+                    let horizon = self.horizon(&state, view.visible);
+                    return Ok(Some(self.reserve(&mut state, work, horizon)));
+                }
+                RangePick::Busy => state = wait(&self.compacted, state)?,
+            }
+        }
+    }
+
+    /// Runs `job`: writes its new files, then installs them with one
+    /// version edit that deletes its inputs, unless `halted` says writes
+    /// halted meanwhile. Then deletes the files no live version lists.
+    /// Returns the new files' numbers.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`compaction::merge`] and of the install: [`StorageError::Io`]
+    /// when writing or syncing the manifest or `CURRENT` fails, and
+    /// [`StorageError::Halted`] when writes halted, or the manifest failed
+    /// earlier. The caller must halt writes after any of them.
+    pub(crate) fn run_job(
+        &self,
+        job: Job<'_>,
+        halted: impl Fn() -> bool,
+    ) -> Result<Vec<u64>, StorageError> {
+        let outputs = match job.work.output() {
+            None => Vec::new(),
+            Some(output) => {
+                let files: Vec<&Arc<FileMeta>> =
+                    job.work.files().into_iter().map(|(_, file)| file).collect();
+                compaction::merge(
+                    self.tables(),
+                    output,
+                    &files,
+                    &job.version,
+                    &job.horizon,
+                    self.settings.target_file_bytes,
+                    || self.take_file_number(),
+                )?
+            }
+        };
+        if halted() {
+            return Err(StorageError::Halted);
+        }
+        let added = self.install(&job, outputs)?;
+        drop(job);
+        self.sweep();
+        Ok(added)
+    }
+
+    /// Appends and installs the version edit of `job`, which wrote
+    /// `outputs`: it deletes every file the job holds and adds `outputs`
+    /// to the level the job writes. The deleted files go on the obsolete
+    /// list. Returns the new files' numbers.
+    fn install(&self, job: &Job<'_>, outputs: Vec<FileMeta>) -> Result<Vec<u64>, StorageError> {
+        let mut manifest = lock(&self.manifest)?;
+        if manifest.failed {
+            return Err(StorageError::Halted);
+        }
+        let mut edit = VersionEdit::new();
+        for (level, file) in job.work.files() {
+            edit.delete_file(level, file.number);
+        }
+        let added: Vec<u64> = outputs.iter().map(|file| file.number).collect();
+        if let Some(output) = job.work.output() {
+            for file in outputs {
+                edit.add_file(output, file);
+            }
+        }
+        {
+            let state = lock(&self.state)?;
+            edit.set_next_file_number(state.versions.next_file_number());
+            check_edit(&state.versions, &manifest.writer, &edit)?;
+        }
+        append_edit(&mut manifest, &edit)?;
+        {
+            let mut state = lock(&self.state)?;
+            apply_edit(&mut state.versions, &manifest.writer, &edit)?;
+            for (_, file) in job.work.files() {
+                state.busy.remove(&file.number);
+                state.obsolete.push((file.number, Arc::downgrade(file)));
+            }
+        }
+        log::debug!(
+            "compacted {} files into {} new ones: {:?}",
+            job.work.files().len(),
+            added.len(),
+            job.work
+        );
+        self.rotate_if_due(&mut manifest)?;
+        drop(manifest);
+        self.work.notify_all();
+        self.compacted.notify_all();
+        Ok(added)
+    }
+
     /// The current version set, for tests.
     #[cfg(test)]
     pub(crate) fn versions(&self) -> VersionSet {
@@ -391,6 +855,47 @@ impl Tree {
             .versions
             .clone()
     }
+
+    /// The files compactions hold, and the files waiting to be deleted,
+    /// for tests.
+    #[cfg(test)]
+    pub(crate) fn compaction_state(&self) -> (BTreeSet<u64>, Vec<u64>) {
+        let state = lock_even_if_poisoned(&self.state);
+        let obsolete = state.obsolete.iter().map(|(number, _)| *number).collect();
+        (state.busy.clone(), obsolete)
+    }
+}
+
+/// Checks `edit` against a copy of `versions`, so the manifest never holds
+/// an edit that replay would refuse. Only a bug makes it fail.
+fn check_edit(
+    versions: &VersionSet,
+    manifest: &ManifestWriter,
+    edit: &VersionEdit,
+) -> Result<(), StorageError> {
+    versions
+        .clone()
+        .apply(edit)
+        .map_err(|err| edit_error(manifest.path(), manifest.size(), err))
+}
+
+/// Applies `edit`, which [`check_edit`] passed, to `versions`.
+fn apply_edit(
+    versions: &mut VersionSet,
+    manifest: &ManifestWriter,
+    edit: &VersionEdit,
+) -> Result<(), StorageError> {
+    versions
+        .apply(edit)
+        .map_err(|err| edit_error(manifest.path(), manifest.size(), err))
+}
+
+/// Appends `edit` to the manifest and syncs it, and marks the manifest
+/// failed if that fails.
+fn append_edit(manifest: &mut Manifest, edit: &VersionEdit) -> Result<(), StorageError> {
+    let appended = manifest.writer.append(edit);
+    manifest.failed |= appended.is_err();
+    appended
 }
 
 impl fmt::Debug for Tree {

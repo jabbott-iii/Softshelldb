@@ -195,14 +195,18 @@ see until it is dropped, and compaction keeps them.
 | Group-commit leader (a waiting caller thread, not a thread of its own) | The WAL sync for every waiting commit | `Mutex` and `Condvar` |
 | WAL syncer, only with the `Interval` sync policy | Periodic WAL syncs | `Condvar` with a timeout |
 | Flush (one, `softshell-flush`) | Writing immutable memtables to level-0 files | The flush lock, the version-set mutex, and a `Condvar` |
-| Compaction (`clamp(cores / 2, 1, 4)` by default) | Merging files between levels | The version-set mutex and a job channel |
+| Compaction (`softshell-compact-<n>`, `clamp(cores / 2, 1, 4)` by default) | Merging files between levels, and deleting the files no version lists | The flush lock while it installs an edit, the version-set mutex, and two `Condvar`s: one that wakes them when a compaction may be due, and one that wakes a `compact_range` caller when files it waits for are released |
 | Maintenance (one, in the facade) | Removing dropped keyspaces and collecting stats | Short write transactions, like any caller |
 
-- Lock order, outermost first: writer lock, commit queue, flush lock, version set, memtable
-  publish, block cache shard. No lock is held across a file read or write, except two. The commit
-  queue is held across the WAL append, and across a memtable switch, which syncs the old WAL
-  segment and creates the new one. The flush lock is held across a flush's and a manifest
-  rotation's file writes; no commit and no reader takes it.
+- Lock order, outermost first: writer lock, commit queue, flush lock, version set, then one of the
+  memtable publish, the commit progress, and the snapshot list, then block cache shard. No lock is
+  held across a file read or write, except two. The commit queue is held across the WAL append, and
+  across a memtable switch, which syncs the old WAL segment and creates the new one. The flush lock
+  is held across a flush's file writes, a compaction's manifest edit, and a manifest rotation's
+  file writes; no commit and no reader takes it. A compaction writes its new SST files with no
+  lock held.
+- Under `BackgroundMode::Inline` the storage engine starts no flush or compaction thread: the
+  committing thread flushes and compacts right after its commit, with the commit queue released.
 - The engine never starts a thread per call, and never makes a reader wait for I/O done for
   another reader.
 

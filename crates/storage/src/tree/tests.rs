@@ -23,6 +23,7 @@ use softshell_platform::mem::MemVfs;
 
 use super::*;
 use crate::batch::WriteBatch;
+use crate::db::StorageOptions;
 use crate::error::Measure;
 use crate::key::Sequence;
 use crate::manifest::{CURRENT_FILE, ROTATE_BYTES, manifest_name, read_current, read_manifest};
@@ -67,6 +68,7 @@ fn tree(rotate_bytes: u64) -> (Arc<dyn Vfs>, Tree) {
         manifest,
         segment,
         rotate_bytes,
+        Settings::from_options(&StorageOptions::default()),
     );
     (vfs, tree)
 }

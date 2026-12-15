@@ -39,14 +39,22 @@
 //! the commits appended before it. It queues the full memtable for the flush
 //! thread, which writes it to a level-0 SST file (the crate-private `tree`
 //! module).
+//!
+//! Background work: under [`BackgroundMode::Threads`] the flush thread
+//! flushes each queued memtable, and compaction threads run each
+//! compaction that becomes due. Under [`BackgroundMode::Inline`] the thread
+//! that appends a commit does both right after it, and the thread that
+//! calls `flush` does both after its switch. A failed flush or compaction
+//! halts writes, like a failed WAL write.
 
 #![deny(clippy::indexing_slicing, clippy::arithmetic_side_effects)]
 
 #[cfg(test)]
 mod tests;
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::fmt;
+use std::num::NonZeroUsize;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -57,10 +65,13 @@ use softshell_core::log;
 use softshell_platform::vfs::WritableFile;
 
 use crate::batch::WriteBatch;
+use crate::compaction::BackgroundMode;
 use crate::error::{InvalidInput, Measure, StorageError};
+use crate::iter::KeyRange;
 use crate::key::Sequence;
 use crate::memtable::MemTable;
-use crate::tree::Tree;
+use crate::tree::{Tree, View, Wait};
+use crate::version::Level;
 use crate::wal::{SegmentHeader, SegmentWriter};
 
 /// When a commit is durable: the point it must reach before it becomes
@@ -143,12 +154,21 @@ impl fmt::Debug for CommitTicket {
     }
 }
 
+/// Where flushes and compactions run, and how many compaction threads run
+/// them under [`BackgroundMode::Threads`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Background {
+    pub(crate) mode: BackgroundMode,
+    pub(crate) compaction_threads: NonZeroUsize,
+}
+
 /// The commit state that a storage engine, its tickets, its WAL syncer, and
-/// its flush thread share.
+/// its flush and compaction threads share.
 ///
-/// Lock order: `queue`, then `progress` or the tree's locks. No lock is held
-/// across a file operation except `queue`, across the WAL append and a
-/// switch, and the tree's flush lock, across a flush.
+/// Lock order: `queue`, then `progress` or the tree's locks; the tree's
+/// `state` lock comes before `progress`. No lock is held across a file
+/// operation except `queue`, across the WAL append and a switch, and the
+/// tree's install lock, across a flush and a compaction's edit.
 pub(crate) struct Shared {
     /// The limits every key and value must fit, so that replay reads back
     /// every batch the engine writes.
@@ -171,6 +191,11 @@ pub(crate) struct Shared {
     syncer: Mutex<Option<JoinHandle<()>>>,
     /// The flush thread, from open until close. Taken by no other lock.
     flusher: Mutex<Option<JoinHandle<()>>>,
+    /// Where flushes and compactions run.
+    background: Background,
+    /// The compaction threads, from open until close. Taken by no other
+    /// lock.
+    compactors: Mutex<Vec<JoinHandle<()>>>,
 }
 
 /// What appending changes.
@@ -228,6 +253,7 @@ impl Shared {
         last: Sequence,
         limits: Limits,
         memtable_bytes: usize,
+        background: Background,
     ) -> Self {
         Self {
             limits,
@@ -253,6 +279,8 @@ impl Shared {
             syncer_wake: Condvar::new(),
             syncer: Mutex::new(None),
             flusher: Mutex::new(None),
+            background,
+            compactors: Mutex::new(Vec::new()),
         }
     }
 
@@ -313,6 +341,9 @@ impl Shared {
         if wake_syncer {
             self.syncer_wake.notify_all();
         }
+        if self.background.mode == BackgroundMode::Inline {
+            self.run_inline()?;
+        }
         Ok(CommitTicket {
             shared: Arc::clone(self),
             last,
@@ -333,6 +364,20 @@ impl Shared {
     /// The last sequence number appended.
     pub(crate) fn appended(&self) -> Sequence {
         lock_even_if_poisoned(&self.progress).appended
+    }
+
+    /// What a compaction needs from the commit progress.
+    fn view(&self) -> View {
+        let progress = lock_even_if_poisoned(&self.progress);
+        View {
+            visible: progress.visible,
+            halted: progress.halted,
+        }
+    }
+
+    /// Whether writes are halted.
+    fn halted(&self) -> bool {
+        lock_even_if_poisoned(&self.progress).halted
     }
 
     /// Syncs the WAL until every commit appended so far is synced, leading
@@ -372,7 +417,75 @@ impl Shared {
             self.switch(&mut queue)?;
         }
         drop(queue);
-        self.tree.wait_flushed()
+        match self.background.mode {
+            BackgroundMode::Threads => self.tree.wait_flushed(),
+            BackgroundMode::Inline => self.run_inline(),
+        }
+    }
+
+    /// Flushes every commit appended so far, then merges every file that
+    /// may hold a key of `range` into one level: the deepest that holds
+    /// such a file, or level 1 when only level 0 does. Each level from 0
+    /// down is merged into the one below, all its files in `range` in one
+    /// compaction, on the caller's thread; then the files of that level in
+    /// `range` that the merges didn't write are rewritten one by one. See
+    /// [`Storage::compact_range`](crate::db::Storage::compact_range).
+    ///
+    /// # Errors
+    ///
+    /// Those of [`flush`](Self::flush), and those of a compaction, after
+    /// which writes are halted.
+    pub(crate) fn compact_range(&self, range: &KeyRange) -> Result<(), StorageError> {
+        self.flush()?;
+        let Some(deepest) = self.tree.deepest_holding(range)? else {
+            return Ok(());
+        };
+        self.compact_into(deepest, range)
+            .inspect_err(|_| self.halt())
+    }
+
+    /// Merges each level above `deepest`, or above level 1 when `deepest`
+    /// is level 0, into the one below, then rewrites each file of that
+    /// level in `range` that these merges didn't write, one at a time.
+    fn compact_into(&self, deepest: Level, range: &KeyRange) -> Result<(), StorageError> {
+        let bottom = Level::new(deepest.get().max(1)).unwrap_or(Level::MAX);
+        let mut written = BTreeSet::new();
+        for level in (0..bottom.get()).filter_map(Level::new) {
+            if let Some(job) = self.tree.reserve_range(level, range, &|| self.view())? {
+                written.extend(self.tree.run_job(job, || self.halted())?);
+            }
+        }
+        while let Some(job) = self
+            .tree
+            .reserve_rewrite(bottom, range, &written, &|| self.view())?
+        {
+            written.extend(self.tree.run_job(job, || self.halted())?);
+        }
+        Ok(())
+    }
+
+    /// Flushes each memtable queued, then runs each compaction that is
+    /// due, on this thread, under [`BackgroundMode::Inline`]. Any failure
+    /// halts writes.
+    fn run_inline(&self) -> Result<(), StorageError> {
+        self.inline_work().inspect_err(|_| self.halt())
+    }
+
+    fn inline_work(&self) -> Result<(), StorageError> {
+        loop {
+            if self.halted() {
+                return Err(StorageError::Halted);
+            }
+            if !self.tree.flush_front()? {
+                break;
+            }
+        }
+        while let Some(job) = self.tree.next_job(&|| self.view(), Wait::No)? {
+            self.tree.run_job(job, || self.halted())?;
+        }
+        // Snapshots dropped since the last install may have freed files.
+        self.tree.sweep();
+        Ok(())
     }
 
     /// Switches the commit queue to a new memtable and WAL segment, and
@@ -447,7 +560,7 @@ impl Shared {
     /// # Errors
     ///
     /// [`StorageError::Thread`] when the OS can't start it.
-    pub(crate) fn start_flusher(self: &Arc<Self>) -> Result<(), StorageError> {
+    fn start_flusher(self: &Arc<Self>) -> Result<(), StorageError> {
         self.tree.flusher_started()?;
         let shared = Arc::clone(self);
         let spawned = thread::Builder::new()
@@ -465,9 +578,39 @@ impl Shared {
         }
     }
 
-    /// Stops the flush thread once it finishes the flush it is running,
-    /// if any, and waits for it to return.
-    pub(crate) fn stop_flusher(&self) {
+    /// Starts the flush thread and the compaction threads, under
+    /// [`BackgroundMode::Threads`]; under [`BackgroundMode::Inline`],
+    /// none.
+    ///
+    /// # Errors
+    ///
+    /// [`StorageError::Thread`] when the OS can't start one. Those already
+    /// started are stopped first.
+    pub(crate) fn start_background(self: &Arc<Self>) -> Result<(), StorageError> {
+        if self.background.mode == BackgroundMode::Inline {
+            return Ok(());
+        }
+        self.start_flusher()?;
+        for n in 0..self.background.compaction_threads.get() {
+            let shared = Arc::clone(self);
+            let spawned = thread::Builder::new()
+                .name(format!("softshell-compact-{n}"))
+                .spawn(move || shared.run_compactor());
+            match spawned {
+                Ok(handle) => lock_even_if_poisoned(&self.compactors).push(handle),
+                Err(error) => {
+                    self.stop_background();
+                    return Err(StorageError::Thread(error));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Stops the flush thread and the compaction threads once each
+    /// finishes the flush or compaction it is running, if any, and waits
+    /// for them to return.
+    pub(crate) fn stop_background(&self) {
         self.tree.stop();
         let handle = lock_even_if_poisoned(&self.flusher).take();
         if let Some(handle) = handle
@@ -475,6 +618,44 @@ impl Shared {
         {
             log::error!("the flush thread panicked");
         }
+        let compactors = std::mem::take(&mut *lock_even_if_poisoned(&self.compactors));
+        for handle in compactors {
+            if handle.join().is_err() {
+                log::error!("a compaction thread panicked");
+            }
+        }
+    }
+
+    /// A compaction thread's body: it runs each compaction that becomes
+    /// due, until it must stop, or a compaction fails, which halts writes.
+    fn run_compactor(&self) {
+        /// Halts writes if the thread panics, so no commit waits on a
+        /// compaction that will never come.
+        struct HaltOnPanic<'a>(&'a Shared);
+        impl Drop for HaltOnPanic<'_> {
+            fn drop(&mut self) {
+                if thread::panicking() {
+                    self.0.halt();
+                }
+            }
+        }
+        let _guard = HaltOnPanic(self);
+        if let Err(error) = self.compactor_loop() {
+            if !matches!(error, StorageError::Halted) {
+                log::error!(
+                    "a compaction failed, and writes are halted: {}",
+                    Chain::new(&error)
+                );
+            }
+            self.halt();
+        }
+    }
+
+    fn compactor_loop(&self) -> Result<(), StorageError> {
+        while let Some(job) = self.tree.next_job(&|| self.view(), Wait::UntilDue)? {
+            self.tree.run_job(job, || self.halted())?;
+        }
+        Ok(())
     }
 
     /// The flush thread's body: it flushes each memtable queued, oldest
@@ -627,12 +808,13 @@ impl Shared {
         outcome.map(|()| progress)
     }
 
-    /// Refuses every later write, and wakes the waiters and the syncer to
-    /// find out.
+    /// Refuses every later write, and wakes the waiters, the syncer, and
+    /// the compaction threads to find out.
     fn halt(&self) {
         lock_even_if_poisoned(&self.progress).halted = true;
         self.changed.notify_all();
         self.syncer_wake.notify_all();
+        self.tree.wake_compactions();
     }
 }
 

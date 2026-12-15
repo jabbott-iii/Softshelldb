@@ -144,11 +144,15 @@ There are no conflicts and no retries (ADR-0010).
 
 ## Compaction filters
 
-M5.2 builds this. `TxnDb::register_filter(prefix, filter)` installs a `CompactionFilter` in the
-storage engine for a keyspace or for a prefix inside one. Today the only filter drops every key of
-a dropped keyspace; the facade registers one per dropped ID on open and after each drop. A filter
-drops only versions older than every live snapshot, so no reader sees a key vanish
-([`storage-engine.md`](storage-engine.md#compaction)).
+M5.2 builds this. `TxnDb::register_filter(prefix, dropped_at)` registers a compaction filter in
+the storage engine for a keyspace or for a prefix inside one, through
+`Storage::add_compaction_filter`, which M4.1 built: compactions drop every version under `prefix`
+older than `dropped_at`, the last sequence number of the commit that dropped it. The user chose
+this shape, a prefix and a drop sequence number rather than a callback that decides each version,
+on December 14, 2026. Today the only filter drops every key of a dropped keyspace. Filters live in
+memory only, so the facade registers one per dropped ID on open and after each drop. A filter
+drops versions only once every live snapshot is at `dropped_at` or later, so no reader sees a key
+vanish ([`storage-engine.md`](storage-engine.md#compaction)).
 
 ## Errors
 

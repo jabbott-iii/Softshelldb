@@ -38,8 +38,9 @@ both lean on `unsafe` code or memory-mapped files in practice, which ADR-0003 ru
 
 M3.1 built `key`, `error`, `batch`, and `wal`, M3.2 built `memtable`, M3.3 built `commit` and the
 write half of `db`, M3.4 built `sst` and `bloom`, M3.5 built `manifest`, `version`, the
-crate-private `tree` and `recovery`, and `Storage::flush`, and M3.6 built `iter` and the read half
-of `db`. The task column names the task that builds each of the others.
+crate-private `tree` and `recovery`, and `Storage::flush`, M3.6 built `iter` and the read half
+of `db`, and M4.1 built `compaction`. The task column names the task that builds each of the
+others.
 
 | Module | Provides | Task |
 | :- | :- | :- |
@@ -53,10 +54,10 @@ of `db`. The task column names the task that builds each of the others.
 | `bloom` | Building and probing bloom filters | M3.4 |
 | `manifest` | Version edits, the manifest log, `CURRENT`, and `IDENTITY` | M3.5 |
 | `version` | `Version`, the files of each level, shared through `Arc`, and `VersionSet` | M3.5 |
-| `tree` (crate-private) | The version set, the flush queue, the flush thread's work, and manifest rotation | M3.5 |
+| `tree` (crate-private) | The version set, the flush queue, the flush thread's work, manifest rotation, and, from M4.1, the files compactions hold and the snapshot list | M3.5 |
 | `recovery` (crate-private) | What `open` reads, replays, writes, and deletes before the first commit | M3.5 |
 | `iter` | `KeyRange`, `Direction`, and `StorageIter`: point reads, and merging, level, and bounded iterators, forward and reverse | M3.6 |
-| `compaction` | Picking, merging, compaction filters, output splitting, and the background threads | M4.1 |
+| `compaction` | `BackgroundMode`, and the crate-private scores, picking, merging, output splitting, and compaction filters; the threads that run them live in `commit` | M4.1 |
 | `cache` | The sharded block cache and the table cache of open readers | M4.3 |
 | `db` | `Storage`: open, write, read, iterate, flush, compact, checkpoint, check, stats, and close | M3.3–M4.4 |
 
@@ -65,7 +66,8 @@ of `db`. The task column names the task that builds each of the others.
 M3.3 built the write half as sketched here: `open`, `append`, `write`, `snapshot`, `writer_view`,
 and `close`, in the `db` module, with `CommitTicket` and `SyncPolicy` in `commit`. M3.5 built
 `flush` and the open that recovers. M3.6 built the read half, `get` and `iter`, with `KeyRange`,
-`Direction`, and `StorageIter` in the `iter` module. M4.4 adds the maintenance calls.
+`Direction`, and `StorageIter` in the `iter` module. M4.1 built `compact_range` and the
+compaction filter calls. M4.4 adds the other maintenance calls.
 
 ```rust
 pub struct Storage { /* … */ }
@@ -90,6 +92,9 @@ impl Storage {
 
     pub fn flush(&self) -> Result<(), StorageError>;
     pub fn compact_range(&self, range: KeyRange) -> Result<(), StorageError>;
+    /// Compactions drop the versions under `prefix` older than `dropped_at`.
+    pub fn add_compaction_filter(&self, prefix: &[u8], dropped_at: Sequence);
+    pub fn remove_compaction_filter(&self, prefix: &[u8]) -> bool;
     pub fn checkpoint(&self, dest: &Path) -> Result<(), StorageError>;
     pub fn check(&self) -> CheckReport;
     pub fn stats(&self) -> StorageStats;
@@ -117,9 +122,12 @@ The code settles what the sketch left open:
   from this process or another, fails with `Locked`, which carries the `Vfs` error. A new
   database's ID takes its random bits from a `Pcg32` seeded by the standard library's
   `RandomState`, because `OsEntropy` is built on Linux only until M1.3 and M1.4. Open then starts
-  the flush thread, `softshell-flush`.
-- **Options:** `StorageOptions` has two fields so far, `limits` and `memtable_bytes`. It is
-  `#[non_exhaustive]`, so later tasks add the rest of "Options" without breaking callers.
+  the flush thread, `softshell-flush`, and, since M4.1, the compaction threads, unless
+  `background` is `BackgroundMode::Inline`, which starts neither.
+- **Options:** `StorageOptions` has `limits` and `memtable_bytes` from M3.3, and `target_file_bytes`,
+  `l1_target_bytes`, `l0_compaction_trigger`, `compaction_threads`, and `background` from M4.1,
+  with the defaults "Options" lists. It is `#[non_exhaustive]`, so later tasks add the rest of
+  "Options" without breaking callers.
 - **Batches and limits:** `append` and `write` take the `WriteBatch` by value. `append` refuses an
   empty batch, an `Interval` of zero, and any key or value longer than `StorageOptions::limits`
   allows, before it writes anything. A batch carries the limits it was made with, which can be
@@ -127,17 +135,30 @@ The code settles what the sketch left open:
   would keep the database from opening.
 - **Snapshots:** a `Snapshot` holds a sequence number, which `sequence()` returns. Since M3.6 it
   also pins the memtables and the `Version`, the list of live SST files, as "Reads and iterators"
-  describes. Read at a snapshot only through the `Storage` that took it.
+  describes. Since M4.1 it also enters its sequence number in the snapshot list that compactions
+  read, until it is dropped. Read at a snapshot only through the `Storage` that took it.
 - **Flushing:** `flush` switches to a new memtable and WAL segment if the active memtable holds
   anything, then waits until the flush thread has written every memtable switched out so far to a
   level-0 SST file, recorded it in the manifest, and deleted the WAL segments it made obsolete.
   Only the flush thread flushes, so a failed flush is reported once: `flush` returns the error that
   stopped the thread to the first caller that waits after it, and `Halted` to every later one.
-- **Closing:** `close(self)` stops the flush thread once it finishes the flush it is running, then
-  the WAL syncer thread, then syncs the WAL, so every commit appended is durable under every
-  policy, and releases `LOCK`. Memtables left unflushed are in the WAL, and the next open flushes
-  them. Dropping a `Storage` does the same, and logs an error it can't return. A `CommitTicket`
-  still waiting when it closes is served by that final sync.
+  Under `BackgroundMode::Inline` there is no flush thread: `flush`, and each `append`, flush on the
+  caller's thread and then run every compaction that is due, and return a failure of either.
+- **Compacting a range:** `compact_range` flushes, then merges every file that may hold a key of
+  the range down into one level, and rewrites the files of that level, as "Compaction" describes.
+- **Compaction filters:** `add_compaction_filter(prefix, dropped_at)` says that the commit ending
+  at `dropped_at` dropped every key under `prefix`, as the user chose on December 14, 2026, over a
+  callback that decides each version, because a dropped keyspace is a prefix (ADR-0012) and a
+  prefix lets a compaction delete a whole file unread. It replaces the filter for `prefix`, if
+  there was one, and `remove_compaction_filter` returns whether there was. Filters live in memory
+  only, so `softshell-txn` will register them again after each open, from M5.2.
+- **Closing:** `close(self)` stops the flush thread once it finishes the flush it is running, and
+  each compaction thread once it finishes the compaction it is running, then the WAL syncer
+  thread, then syncs the WAL, so every commit appended is durable under every policy, deletes the
+  files compactions replaced that no snapshot still pins, and releases `LOCK`. Memtables left
+  unflushed are in the WAL, and the next open flushes them. Dropping a `Storage` does the same,
+  and logs an error it can't return. A `CommitTicket` still waiting when it closes is served by
+  that final sync.
 
 ## Internal keys and sequence numbers
 
@@ -504,6 +525,15 @@ public interface" says. The edit is checked against a copy of the version set be
 appended, so the manifest never holds an edit that replay would reject. Reopening recovers every
 synced commit from the WAL; `halt_on_flush_error` checks it.
 
+In M4.1, any failure of a compaction halts writes the same way: a failed read of an input, which
+may be `Corruption`, or a failed write or sync of a new SST file, the manifest, or `CURRENT`. Once
+a manifest write or rotation fails, the tree appends no other edit, from a flush or a compaction.
+`compact_range`, and under `BackgroundMode::Inline` the `append` or `flush` whose work failed,
+returns the error. A compaction thread logs it at `error`, and the next write returns `Halted`.
+The files it held are released, the new files it wrote are in `tmp/` or in no version, and the
+next open deletes them. `halt_on_compaction_error`, `halt_on_an_inline_compaction_error`, and
+`a_failed_background_compaction_halts_writes` check it.
+
 ## SST files
 
 Built in M3.4 as described here, in the `sst` and `bloom` modules, as format version 1. Files are
@@ -714,9 +744,9 @@ The code settles what the list above left open:
   flush installs its file and drops its memtable under that lock too. `snapshot` and `writer_view`
   read their sequence number first, then take the version set's lock and the publish lock, so every
   commit up to that number is in exactly one source they pin.
-- **Deleting files:** in M3.6 the engine deletes SST files only when it opens a database, before
-  any snapshot exists. Compaction, from M4.1, deletes its input files only once no live `Version`
-  lists them.
+- **Deleting files:** in M3.6 the engine deleted SST files only when it opened a database, before
+  any snapshot existed. Since M4.1, compaction also deletes its input files, once no live `Version`
+  lists them, as "Compaction" describes.
 - **Ranges:** `KeyRange::all`, `KeyRange::new(start, end)` with any `Bound`s, and
   `KeyRange::prefix(p)`. A prefix range runs from `p` up to, and not including, the first key after
   every key that starts with `p`: `p` with its trailing `0xFF` bytes dropped and one added to its
@@ -726,9 +756,10 @@ The code settles what the list above left open:
   is one source that opens its files one at a time, as the walk reaches them. The merge compares the
   next version of every source and takes the smallest internal key, or the largest in reverse; on a
   tie, the newer source's. Each step scans every source, so it takes time linear in their number.
-  Until compaction (M4.1) and backpressure (M4.2) bound level 0, that number grows with every
-  flush. With the default options after them, a read has about 21 sources: up to three memtables,
-  about 12 level-0 files (`l0_stop`), and six deeper levels. Going forward, a key's versions come
+  Compaction (M4.1) brings level 0 back under `l0_compaction_trigger` files whenever it keeps up,
+  but until backpressure (M4.2) stops writers, flushes that outpace it can still grow level 0.
+  With the default options after M4.2, a read has about 21 sources: up to three memtables, about
+  12 level-0 files (`l0_stop`), and six deeper levels. Going forward, a key's versions come
   newest first, and the first at or below the snapshot decides the key. In reverse they come oldest
   first, so the walk reads every version of a key and takes the last one at or below the snapshot.
 - **Items and errors:** each item is `Result<(Vec<u8>, Vec<u8>), StorageError>`, the key and value
@@ -740,7 +771,8 @@ The code settles what the list above left open:
 
 ## Compaction
 
-M4.1 builds this.
+Built in M4.1, in the `compaction` module, the tree, and the threads in `commit`, as described here
+except where the notes after the list say otherwise.
 
 - **Levels:** level 0 holds flushed memtables, whose key ranges may overlap. Levels 1–6 each hold
   files whose key ranges don't overlap. Level 1 targets 256 MiB, and each deeper level 10 times the
@@ -757,8 +789,8 @@ M4.1 builds this.
   no live snapshot lies between the two. A tombstone is dropped when no deeper level can hold an
   older version of its key and no snapshot needs it.
 - **Compaction filters:** a filter registered for a key prefix may drop versions older than every
-  live snapshot. `softshell-txn` registers one per dropped keyspace (ADR-0012, keyspaces are
-  prefixes). A file whose whole key range lies under such a prefix is removed by a version edit
+  live snapshot. `softshell-txn` will register one per dropped keyspace from M5.2 (ADR-0012,
+  keyspaces are prefixes). A file whose whole key range lies under such a prefix is removed by a version edit
   without being read.
 - **Installing:** outputs are synced and renamed into place, then one version edit adds the outputs
   and deletes the inputs. Input files are deleted from disk once no live `Version` lists them.
@@ -766,6 +798,62 @@ M4.1 builds this.
   share a file. With `BackgroundMode::Inline`, flushes and compactions run on the committing
   thread right after its commit instead, which makes runs repeatable for the operation-count
   tests and suits single-threaded embedders.
+
+The code settles what the list above left open:
+
+- **When a level is due:** a level is due once its score reaches 1, not only above it, so the
+  default `l0_compaction_trigger` of 4 compacts at the fourth level-0 file. On equal scores the
+  upper level goes first. Level 6 has no level below it, so no score compacts it; only
+  `compact_range` rewrites its files, and a filter can delete them whole. A level's target saturates at `u64::MAX`.
+- **Picking level 0:** the compaction starts from the oldest level-0 file, adds every level-0 file
+  that overlaps the range taken so far until none is left, then the level-1 files that overlap
+  that range. No level-0 file left behind then overlaps what the merge writes, so a read that
+  finds a key in one finds a newer version than the merge holds. Only one level-0 compaction runs
+  at a time: none is picked while any level-0 file is busy.
+- **Picking deeper levels:** the cursor is the largest user key of the file the level picked last,
+  kept in memory, so a reopen starts at the level's first file. The pick takes the first file
+  after the cursor, wrapping around, that isn't busy and whose next-level files aren't either.
+- **Which versions a merge keeps:** the views are the visible sequence number and every live
+  snapshot's. A version newer than the visible sequence number is kept, because only the writer
+  view sees it. Otherwise, it is dropped when the newer version of its key before it in the merge
+  is seen by the same views, that is, no view lies at or past it and below that newer version. A
+  tombstone is dropped when every view sees it and no file of a level below the output level holds
+  its key. A version under a filter's prefix is dropped when it is older than the filter's
+  `dropped_at` and every view is at `dropped_at` or later. A snapshot pins the files it reads, so it
+  would read the same without these versions in the new files; keeping them follows the rule above
+  and costs space only while the snapshot lives.
+- **Output files:** a new user key starts a new file once the file being written has written
+  `target_file_bytes` bytes to disk; the block still in memory doesn't count. With 0, each new user
+  key starts a new file.
+- **Filters and whole files:** before any scored compaction, a version edit deletes every file
+  whose user keys all lie under one filter's prefix and whose versions are all older than its
+  `dropped_at`, once every view is at `dropped_at` or later. A merge also skips such a file
+  unread, and deletes it with its other inputs.
+- **`compact_range`:** it flushes, then finds the deepest level holding a file that overlaps the
+  range, or level 1 when only level 0 does. It merges level 0 into level 1, then each level into
+  the one below, down to that level, each time taking every file of the level that overlaps the
+  range and the overlapping files below. Then it rewrites, one compaction per file, each file of
+  that level in the range that these merges didn't write. A rewrite writes new files of the same
+  level, within the old file's key range, so they overlap nothing else of it. Without that step a
+  dropped prefix's keys in a file of the deepest level, beside other keys, would stay forever.
+  It waits while another compaction holds a file it needs.
+- **Busy files and installs:** the tree keeps the set of files that running compactions hold, and
+  a pick takes no busy file. One version edit deletes the inputs, adds the new files to the output
+  level, and records the next file number; it is checked against a copy of the version set, then
+  appended under the flush lock, then installed.
+- **Deleting replaced files:** each input goes on a list with a weak reference to its metadata.
+  After each flush or compaction install, after inline work, and at close, every file on the list
+  that no `Version` holds any more is deleted. A file a snapshot pins waits for one of those after
+  the snapshot is dropped, or for the next open.
+- **Threads:** compaction threads are named `softshell-compact-<n>`. They wait on a condition
+  variable that each flush or compaction that ends and each filter added wakes, pick a compaction
+  under the version set's lock, and run it with no lock held. A halt or a close wakes them, and
+  they exit. With `BackgroundMode::Inline`, `append` and `flush` flush every queued memtable, then
+  run due compactions until none is left, then delete the files no version holds, all after
+  releasing the commit queue.
+- **The snapshot list:** `snapshot` and `writer_view` read their sequence number and enter it in
+  a list under the version set's lock, where a compaction reads the list and the visible sequence
+  number when it reserves its files. So no compaction misses a snapshot taken while it starts.
 
 ## Backpressure
 
@@ -861,6 +949,7 @@ seeds from `fuzz/corpus/<target>/`.
 | 3 | `visibility_after_sync`: a `FaultVfs` holds a sync open, and a reader on another thread must not see the commit until it returns | M3.3 |
 | 3 | `group_commit_shares_syncs`: 16 threads commit while the first sync is held; exactly 2 syncs serve the 16 commits | M3.3 |
 | 4 | `halt_on_sync_error` and `halt_on_flush_error`: `FaultVfs` fails one sync or write; every later write returns `Halted`, reads still work, and reopen recovers | M3.3, M3.5 |
+| 4 | `halt_on_compaction_error`, `halt_on_an_inline_compaction_error`, and `a_failed_background_compaction_halts_writes`, in `crates/storage/tests/compaction.rs`: the same for a compaction's SST sync, SST rename, and manifest sync, from `compact_range`, inline work, and a compaction thread | M4.1 |
 | 1, 2, 4, 5 | The rest of `crates/storage/tests/recovery.rs`: reopening with every commit after a clean close and, under both directory profiles, every synced commit after a crash; a torn tail dropped, logged, and never read again; memtable switches and a failed switch; the files open deletes and keeps; the database ID kept; foreign, missing, and damaged files, including a dropped flush edit whose WAL segment is gone and a segment recovery never created; and a first open and a reopen cut short at each write | M3.5 |
 | 4 | `a_second_open_fails_with_locked`, in `write_path.rs`: a second open fails with `Locked`, and an open after close succeeds | M3.5 |
 | 3, 4 | The rest of `crates/storage/tests/write_path.rs`: halting after a failed WAL write and a failed `Interval` sync, the syncer's timing, commit order across policies, dropped tickets, close, and a crash after a sync | M3.3 |
@@ -868,7 +957,9 @@ seeds from `fuzz/corpus/<target>/`.
 | 5 | `crates/storage/tests/sst.rs`: every one-byte change and every cut-off copy of a table is `Corruption`; a handle outside the file or over the limit is rejected before its block is read; each layout, checksum, metaindex, properties, and index check rejects a hand-built file; and `sst_model` reads random tables as a `BTreeMap` model does | M3.4 |
 | 5 | Fuzz targets `wal_segment`, `wal_batch`, `sst_block`, `sst_footer`, `sst_file`, `manifest`, `current_file`, and `identity_file` | M3.1, M3.4, M3.5 |
 | 5 | `fixtures_v1`: reads every committed fixture of every version and checks its contents | M3.1, M3.4, M3.5 |
-| 6, 7, 9 | `check()` after every install under the `dev` feature, and `compaction_invariants` over random workloads | M4.1, M4.4 |
+| 6, 7, 9 | `compaction_invariants`, in `src/compaction/tests.rs`: random writes, snapshots, flushes, and `compact_range` calls under small, random options, checking all three after each operation, and that the directory holds exactly the files of the current version once the snapshots are gone | M4.1 |
+| 6, 7, 9 | `check()` after every install under the `dev` feature | M4.4 |
+| 8 | `a_snapshot_reads_the_same_before_and_after_a_compaction`, in `crates/storage/tests/compaction.rs`, in both background modes; the rest of that file checks compaction filters and `compact_range` | M4.1 |
 | 8 | `model_random_ops`: random puts, deletes, snapshots, flushes, compactions, and reopens against a `BTreeMap` model | M3.7, extended in M4.1 |
 | 8 | `iter_model`: forward and reverse ranges and prefixes, and point reads, at random snapshots against the model, while commits switch memtables and flush them to SST files | M3.6 |
 | 3, 5, 8 | `crates/storage/tests/reads.rs`: each snapshot reads as it was, before and after a flush; the writer view sees a commit before it is visible; a memtable waiting for its flush is read; reads go on after writes halt; a damaged file is `Corruption`, and a read that fails mid-walk ends the iterator | M3.6 |
@@ -889,7 +980,10 @@ left open:
   policy for each commit, each with both directory profiles, and with both `Tear::DropAll` and a
   tear at 512-byte sectors. Only explicit flushes switch memtables, and the `Interval` policy's
   period is an hour, so the WAL syncer never syncs during a workload (`write_path.rs` tests its
-  timing). So every run makes the same operations in the same order up to its crash.
+  timing). Since M4.1 the database opens with `BackgroundMode::Inline`, a level-0 trigger of 2,
+  and a 256-byte level 1, so flushes and compactions run on the workload's thread, and the
+  second flush compacts into levels 1 and 2. So every run makes the same operations in the same
+  order up to its crash.
 - **What a crash may leave:** the reopened database holds the state after some commit. That commit
   is at or past the last one acknowledged under `Always` or followed by a flush or a close that
   returned, and at or before the last one attempted. The database then takes a commit and keeps it
@@ -902,7 +996,9 @@ left open:
   newest WAL segment or the manifest, which recovers a prefix of the commit order and reopens with
   no warning. A torn WAL segment may lose only its own commits, and a torn manifest edit none.
 - **The model:** `model_random_ops` checks every snapshot taken since the last reopen, then closes
-  or drops the database, opens it again, and checks that it holds every commit.
+  or drops the database, opens it again, and checks that it holds every commit. Since M4.1 each
+  workload also picks a background mode, small file and level sizes, and a level-0 trigger, and
+  calls `compact_range` over random ranges.
 
 The timing budgets are enforced only on the reference machine, by `cargo xtask bench` from M4.5.
 CI instead runs these operation-count checks, which give the same result on every runner because

@@ -26,6 +26,8 @@
 //! full memtable to one, and the manifest records which files are live. Reopening a database
 //! recovers every durable commit from those files and the WAL. Reads at a snapshot find a key's
 //! newest value, or walk a range of keys in either direction, across every memtable and file.
+//! Leveled compaction merges the files level by level, in background threads or on the committing
+//! thread, and drops the versions no reader can see, including a dropped key prefix's.
 //!
 //! It depends on `softshell-core`, `softshell-platform`, whose `Vfs` trait is its only way to
 //! files, and `softshell-codec`, whose record framing the WAL uses. It contains no `unsafe` code.
@@ -63,6 +65,10 @@
 //! - Reads: [`db::Storage::get`] finds a key's value at a [`db::Snapshot`], and
 //!   [`db::Storage::iter`] walks the keys of an [`iter::KeyRange`] in the [`iter::Direction`] it is
 //!   given, as an [`iter::StorageIter`] that merges every memtable and SST file the snapshot pins.
+//! - Compaction: [`compaction::BackgroundMode`] says whether flushes and compactions run on
+//!   threads of their own or on the committing thread. [`db::Storage::compact_range`] compacts
+//!   every file that may hold a key of a range on the caller's thread, and
+//!   [`db::Storage::add_compaction_filter`] makes compactions drop a key prefix's older versions.
 //! - SST files: [`sst::TableWriter`] writes versions in internal-key order to a new file, and
 //!   [`sst::Table`] opens one, checking its layout before it reads a block, then finds a key's
 //!   newest version at a sequence number with [`sst::Table::get`] or walks a range with
@@ -147,9 +153,12 @@
 //!   commit; dropping it does the same but can only log an error. Open a database with limits at
 //!   least as large as those it was written with, or replay fails with
 //!   [`error::StorageError::Limit`].
-//! - A failed flush halts writes like a failed WAL sync. [`db::Storage::flush`] returns the
-//!   failure to the first caller that waits after it, and [`error::StorageError::Halted`] after
-//!   that. Reopen the database to recover.
+//! - A failed flush or compaction halts writes like a failed WAL sync. [`db::Storage::flush`]
+//!   returns a flush thread's failure to the first caller that waits after it, and
+//!   [`error::StorageError::Halted`] after that; a compaction thread logs its failure, and the
+//!   next write returns `Halted`. Under [`compaction::BackgroundMode::Inline`], the `append`,
+//!   `flush`, or `compact_range` whose work failed returns the failure. Reopen the database to
+//!   recover.
 //! - [`sst::TableWriter`] takes versions in strictly increasing internal-key order only, and
 //!   refuses a table with no entries. It writes to `tmp/` and renames the file into place only
 //!   when [`sst::TableWriter::finish`] succeeds, so a dropped or failed writer leaves its file in
@@ -159,17 +168,22 @@
 //!   those it was written with: a key, value, or block over the reader's limits is
 //!   [`error::StorageError::Limit`], not corruption.
 //! - A [`db::Snapshot`] pins the memtables and the list of SST files that hold its commits, so a
-//!   flush never changes what it reads, and it keeps those memtables in memory while it lives.
+//!   flush or a compaction never changes what it reads, and it keeps those memtables in memory,
+//!   and the files compactions replaced on disk, while it lives.
 //!   Read at a snapshot only through the [`db::Storage`] that took it. An [`iter::StorageIter`]
 //!   borrows both. After it returns an error, such as [`error::StorageError::Corruption`] for a
 //!   damaged file, it returns `None`.
+//! - Compaction filters live in memory only: register them again after each open, or a later
+//!   compaction keeps the versions they would have dropped.
 //! - [`batch::WriteBatch`]'s, [`wal::SegmentWriter`]'s, the memtable types', the write path's
-//!   types', the read types', the SST types', and the manifest and version types' `Debug`, and
-//!   every error's `Display`, show no byte of a key or a value, so they are safe to log.
+//!   types', the read types', the SST types', the manifest and version types', and the compaction
+//!   types' `Debug`, and every error's `Display`, show no byte of a key or a value, so they are
+//!   safe to log.
 
 pub mod batch;
 pub mod bloom;
 pub mod commit;
+pub mod compaction;
 pub mod db;
 pub mod error;
 pub mod iter;

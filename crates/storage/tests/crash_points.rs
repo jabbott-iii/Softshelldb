@@ -44,15 +44,19 @@
 //! `FaultVfs::fail_at` names an operation by its kind and its number among
 //! the operations of that kind, so every run must make the same operations
 //! in the same order up to its crash. The workloads keep it so: only
-//! explicit flushes switch memtables, because the memtable never fills,
-//! and `Interval` commits wait an hour, so no background thread syncs
-//! while the workload's thread runs. `write_path.rs` tests the WAL
-//! syncer's timing.
+//! explicit flushes switch memtables, because the memtable never fills;
+//! `Interval` commits wait an hour, so no background thread syncs while
+//! the workload's thread runs; and flushes and compactions run on the
+//! workload's thread, under `BackgroundMode::Inline`. A level-0 trigger of
+//! 2 and a 256-byte level 1 make the second flush start compactions into
+//! levels 1 and 2, so their syncs are crash points too. `write_path.rs`
+//! tests the WAL syncer's timing.
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fmt;
 use std::io;
+use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -67,6 +71,7 @@ use softshell_platform::mem::MemVfs;
 use softshell_platform::vfs::{FileLock, OpKind, RandomAccessFile, Vfs, WritableFile};
 use softshell_storage::batch::WriteBatch;
 use softshell_storage::commit::SyncPolicy;
+use softshell_storage::compaction::BackgroundMode;
 use softshell_storage::db::{Storage, StorageOptions};
 use softshell_storage::error::StorageError;
 use softshell_storage::iter::{Direction, KeyRange};
@@ -83,6 +88,16 @@ const SAMPLE: usize = 64;
 
 /// The commits in each workload.
 const COMMITS: u64 = 20;
+
+/// The options of every open: flushes and compactions on the workload's
+/// thread, and levels small enough that the workload compacts.
+fn options() -> StorageOptions {
+    let mut options = StorageOptions::default();
+    options.background = BackgroundMode::Inline;
+    options.l0_compaction_trigger = NonZeroUsize::new(2).expect("2 isn't 0");
+    options.l1_target_bytes = NonZeroU64::new(256).expect("256 isn't 0");
+    options
+}
 
 /// The explicit flushes in each workload, each after a commit.
 const FLUSHES: usize = 3;
@@ -249,7 +264,7 @@ struct Outcome {
 /// storage, whose writes the error halted, so it syncs nothing more, and
 /// none of its threads outlives the run.
 fn run(vfs: Arc<dyn Vfs>, workload: &Workload) -> Outcome {
-    let storage = match Storage::open(vfs, Path::new(DIR), StorageOptions::default()) {
+    let storage = match Storage::open(vfs, Path::new(DIR), options()) {
         Ok(storage) => storage,
         Err(error) => {
             return Outcome {
@@ -563,7 +578,7 @@ fn crash_at(point: &CrashPoint<'_>) -> Result<(), String> {
 }
 
 fn open(vfs: &Arc<FaultVfs>) -> Result<Storage, String> {
-    Storage::open(vfs.clone(), Path::new(DIR), StorageOptions::default())
+    Storage::open(vfs.clone(), Path::new(DIR), options())
         .map_err(|err| format!("the reopen failed: {}", Chain::new(&err)))
 }
 

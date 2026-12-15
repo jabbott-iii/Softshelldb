@@ -1283,7 +1283,7 @@ reference machine.
 **Decisions:** ADR-0003 (no `unsafe` code), ADR-0007 (an LSM tree), ADR-0008 (our own block
 cache), and ADR-0016 (checksums and versioned formats).
 
-- [ ] **M4.1 — storage: leveled compaction**
+- [x] **M4.1 — storage: leveled compaction**
   - Note (from M3.6): 2026-12-10: a `Snapshot` holds an `Arc<Version>` for as long as the caller
     keeps it, and reads open the files that version lists with no lock held. So compaction may
     delete an input file only once no live `Version` lists it; nothing tracks that yet, because
@@ -1304,6 +1304,36 @@ cache), and ADR-0016 (checksums and versioned formats).
     workload's database with `BackgroundMode::Threads`, and with sizes small enough that a round of
     about 1 s compacts, so kills land during compactions too. Then run
     `cargo xtask crash --minutes 5`.
+  - Note: 2026-12-14: the user chose the shape of compaction filters: a key prefix and the last
+    sequence number of the commit that dropped it, `Storage::add_compaction_filter(prefix,
+    dropped_at)`, rather than a callback that decides each version. Filters live in memory only.
+    "The public interface" in [`subsystems/storage-engine.md`](subsystems/storage-engine.md) and
+    "Compaction filters" in [`subsystems/transactions.md`](subsystems/transactions.md) record it.
+  - Note: 2026-12-14: "Compaction" in the storage spec lists what the code settled. A level is due
+    once its score reaches 1. `compact_range` also rewrites, one file at a time, the files of the
+    deepest level it reaches; without that, a dropped prefix's keys in a deepest-level file beside
+    other keys would never go, because no score compacts level 6. Compaction threads wait on
+    condition variables, not a job channel, as `docs/01-architecture.md` now says. Any failed
+    compaction halts writes.
+  - Note: 2026-12-14: `crash_points` opens with `BackgroundMode::Inline`, a level-0 trigger of 2,
+    and a 256-byte level 1, so its four workloads crash at 59, 53, 47, and 52 sync points, up from
+    49, 33, 32, and 37 without compaction; `SOFTSHELL_CRASH_POINTS=all` took 3.5 s here.
+    `crash-workload` opens with `BackgroundMode::Threads`, a level-0 trigger of 2, a 32 KiB level
+    1, and 16 KiB output files; a 1 s round made about 1,270 commits and left 4 of the 38 SST
+    files it numbered. Two runs of `cargo xtask crash --minutes 5`, the second on the final code,
+    made 268 and 284 kills and lost none of 18,242 and 20,333 acknowledged commits.
+  - Note: 2026-12-14: fixed along the way: `flush` could return before the flush thread deleted
+    the WAL segments the flush made obsolete, which "The public interface" says it waits for;
+    `flush_returns_only_after_deleting_the_segments_it_made_obsolete` in `tests/recovery.rs` checks
+    it. `full_memtables_switch_and_flush` and `a_switch_before_every_commit_keeps_every_commit`
+    read every SST file in the directory, which a background compaction can change at any moment,
+    so they now open with compaction held off (`l0_compaction_trigger` of `NonZeroUsize::MAX`), the
+    user's choice on 2026-12-14; their assertions are unchanged.
+  - Note: 2026-12-14: a snapshot pins the files its version lists, so it never reads a
+    compaction's new files, and every later reader is at or past the visible sequence number. So
+    keeping the versions only live snapshots see, as the spec's rule does, costs disk space while
+    those snapshots live without changing any read. Dropping them would need only the visible
+    sequence number; weigh it against M4.5's write-amplification numbers before changing the rule.
   - Depends: M3.7
   - Do:
     - Build leveled compaction and compaction filters, as "Compaction" in
@@ -1323,6 +1353,12 @@ cache), and ADR-0016 (checksums and versioned formats).
     crate-private `tree::Tree` with no bound, and `Tree::wait_flushed` waits on the `flushed`
     `Condvar`. A switch holds the commit queue's lock while it syncs the old WAL segment, so
     commits already wait through every switch.
+  - Note (from M4.1): 2026-12-14: the level-0 file count is in `Tree`'s version set, and the tree
+    signals its `compacted` `Condvar` after each compaction installs or releases its files, so a
+    stalled writer can wait on it. Under `BackgroundMode::Inline` a commit compacts before it
+    returns, so level 0 never stays over the trigger; the stall test needs
+    `BackgroundMode::Threads` with compactions held back, for example by `FaultVfs::hold_sync` on
+    a compaction's SST sync.
   - Depends: M4.1
   - Do:
     - Build the slowdown and stall rules, as "Backpressure" in
@@ -1345,6 +1381,11 @@ cache), and ADR-0016 (checksums and versioned formats).
     the crate-private `iter::Tables::open`, which every read calls. `tests/iter_model.rs` keeps its
     workloads small because each of its reads opens every file that overlaps it; once the cache
     lands, its workload can grow.
+  - Note (from M4.1): 2026-12-14: `compaction::merge` opens its inputs through `Tables::open` too,
+    so the table cache serves compactions as well as reads. `Tree::sweep` deletes the files
+    compactions replaced once no version lists them; the cache must drop a deleted file's reader
+    then, or it holds the file open. `compact_range` leaves a range's keys in one level, as
+    `op_counts::point_lookup_present` expects.
   - Depends: M3.6
   - Do:
     - Build the sharded block cache and the table cache, as "Caches" in
@@ -1373,6 +1414,11 @@ cache), and ADR-0016 (checksums and versioned formats).
     `check`, which doesn't exist yet. Add `Storage::check` to `verify` in
     `bench/src/bin/crash-workload/main.rs`, after the state comparison, and fail the round when it
     reports a problem.
+  - Note (from M4.1): 2026-12-14: the spec's `check()` after every install under the `dev`
+    feature isn't built. Versions are installed in `Tree::flush_front` and `Tree::install`. Until
+    then `compaction_invariants`, in `src/compaction/tests.rs`, checks invariants 6, 7, and 9
+    through test-only accessors: `Storage::tree`, `Snapshot::version`, and
+    `Tree::compaction_state`.
   - Depends: M4.1
   - Do:
     - Build `Storage::checkpoint`, `Storage::check`, `CheckReport`, and `StorageStats`, as
@@ -1442,6 +1488,12 @@ ADR-0012 (one ordered key space and the catalog), and ADR-0019 (standard-library
   - Verify: `cargo test -p softshell-txn --offline --locked` (expect every result `ok`)
 
 - [ ] **M5.2 — txn: write transactions**
+  - Note (from M4.1): 2026-12-14: the storage engine's filter is
+    `Storage::add_compaction_filter(prefix, dropped_at)`, with `remove_compaction_filter(prefix)`,
+    the shape the user chose; "Compaction filters" in
+    [`subsystems/transactions.md`](subsystems/transactions.md) now describes `register_filter` with
+    it. Filters live in memory only. Once no snapshot predates the drop, `compact_range` over the
+    prefix removes its keys at once.
   - Depends: M5.1
   - Do:
     - Build `begin_write`, `try_begin_write`, `begin_write_timeout`, `WriteTxn`, `commit`,

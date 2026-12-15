@@ -19,8 +19,9 @@
 //! Run without `--verify`, it opens a database over the real filesystem
 //! (`OsVfs`) and performs the workload a seed decides until it is killed:
 //! commits under `SyncPolicy::Always`, with explicit flushes and reopens
-//! among them, and a memtable small enough that the flush thread runs
-//! often. After each commit returns, it prints `ack <sequence>`, the
+//! among them, and a memtable and levels small enough that the flush
+//! thread and the compaction threads run often. After each commit
+//! returns, it prints `ack <sequence>`, the
 //! commit's last sequence number, and flushes standard output, so the
 //! runner knows which commits were promised durable when the kill came.
 //!
@@ -38,6 +39,7 @@ use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::fmt;
 use std::io::{self, Write};
+use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -51,6 +53,7 @@ use softshell_platform::os::OsVfs;
 use softshell_platform::vfs::Vfs;
 use softshell_storage::batch::WriteBatch;
 use softshell_storage::commit::SyncPolicy;
+use softshell_storage::compaction::BackgroundMode;
 use softshell_storage::db::{Snapshot, Storage, StorageOptions};
 use softshell_storage::error::StorageError;
 use softshell_storage::iter::{Direction, KeyRange};
@@ -79,6 +82,18 @@ a command line not understood.
 /// The memtable size: small, so commits switch memtables, and the flush
 /// thread writes SST files while later commits run, every 30 or so.
 const MEMTABLE_BYTES: usize = 16 * 1024;
+
+/// The level-0 file count that makes a compaction due: every second flush
+/// starts one.
+const L0_COMPACTION_TRIGGER: NonZeroUsize = NonZeroUsize::new(2).expect("2 isn't 0");
+
+/// Level 1's size target: about half of what the workload's 400 keys hold,
+/// so level 1 compacts into level 2 too.
+const L1_TARGET_BYTES: NonZeroU64 = NonZeroU64::new(32 * 1024).expect("32 KiB isn't 0");
+
+/// The size at which a compaction starts a new file, so compactions write
+/// several files.
+const TARGET_FILE_BYTES: u64 = 16 * 1024;
 
 /// The largest batch: far more than any commit of the workload needs.
 const BATCH_BYTES: usize = 1 << 20;
@@ -168,6 +183,10 @@ fn storage(doing: &'static str) -> impl FnOnce(StorageError) -> Failure {
 fn open(vfs: &Arc<dyn Vfs>, dir: &Path) -> Result<Storage, Failure> {
     let mut options = StorageOptions::default();
     options.memtable_bytes = MEMTABLE_BYTES;
+    options.l0_compaction_trigger = L0_COMPACTION_TRIGGER;
+    options.l1_target_bytes = L1_TARGET_BYTES;
+    options.target_file_bytes = TARGET_FILE_BYTES;
+    options.background = BackgroundMode::Threads;
     Storage::open(Arc::clone(vfs), dir, options).map_err(storage("opening the database"))
 }
 

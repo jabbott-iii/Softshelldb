@@ -19,6 +19,8 @@ use softshell_platform::mem::MemVfs;
 use softshell_platform::vfs::Vfs;
 
 use super::*;
+use crate::compaction::Settings;
+use crate::db::StorageOptions;
 use crate::manifest::{ManifestWriter, ROTATE_BYTES};
 use crate::memtable::Entry;
 use crate::version::VersionSet;
@@ -73,7 +75,13 @@ fn shared() -> Arc<Shared> {
         manifest,
         segment,
         ROTATE_BYTES,
+        Settings::from_options(&StorageOptions::default()),
     );
+    // No background thread starts, and nothing runs inline.
+    let background = Background {
+        mode: BackgroundMode::Threads,
+        compaction_threads: NonZeroUsize::MIN,
+    };
     Arc::new(Shared::new(
         tree,
         wal,
@@ -81,6 +89,7 @@ fn shared() -> Arc<Shared> {
         Sequence::ZERO,
         Limits::default(),
         usize::MAX,
+        background,
     ))
 }
 

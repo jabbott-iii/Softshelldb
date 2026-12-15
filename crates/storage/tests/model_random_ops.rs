@@ -12,9 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! `model_random_ops`: random puts, deletes, snapshots, flushes, and
-//! reopens through `Storage`, checked against a model, a `BTreeMap` of each
-//! key's value, through the public API only.
+//! `model_random_ops`: random puts, deletes, snapshots, flushes,
+//! compactions, and reopens through `Storage`, checked against a model, a
+//! `BTreeMap` of each key's value, through the public API only.
 //!
 //! Each operation goes to both. Reads of the latest state, and of every
 //! snapshot taken since the last reopen, must match the model as it was:
@@ -22,10 +22,13 @@
 //! snapshot is read only through the `Storage` that took it, so each reopen
 //! first checks the snapshots, then closes or drops the database, opens it
 //! again, and checks that it recovered every commit and reads as the
-//! model. Roadmap task M4.1 adds compactions.
+//! model. Each workload picks small files and levels, so compactions run
+//! often, and runs them on background threads or on the committing thread
+//! (`BackgroundMode`), besides the `compact_range` calls it makes.
 
 mod model;
 
+use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -37,9 +40,11 @@ use softshell_core::testing::check_sized;
 use softshell_platform::mem::MemVfs;
 use softshell_storage::batch::WriteBatch;
 use softshell_storage::commit::SyncPolicy;
+use softshell_storage::compaction::BackgroundMode;
 use softshell_storage::db::{Snapshot, Storage, StorageOptions};
+use softshell_storage::iter::KeyRange;
 
-use model::{Model, compare, random_key};
+use model::{Model, compare, random_key, random_range};
 
 /// The database's directory.
 const DIR: &str = "db";
@@ -68,6 +73,8 @@ enum Op {
     Read,
     /// Flush every memtable.
     Flush,
+    /// Compact every file that may hold a key of the range.
+    Compact(KeyRange),
     /// Check the snapshots, end the database, and open it again.
     Reopen(End),
 }
@@ -77,6 +84,15 @@ struct Workload {
     /// The active memtable's size that switches to a new one: 0 switches
     /// before every commit.
     memtable_bytes: usize,
+    /// Where flushes and compactions run.
+    background: BackgroundMode,
+    /// The size at which a compaction starts a new file: 0 starts one at
+    /// each new key once a block is written.
+    target_file_bytes: u64,
+    /// Level 1's size target.
+    l1_target_bytes: NonZeroU64,
+    /// The level-0 file count that makes a compaction due.
+    l0_compaction_trigger: NonZeroUsize,
     ops: Vec<Op>,
     /// The seed of the reads that check each state.
     reads: u64,
@@ -95,18 +111,26 @@ fn random_sync(rng: &mut Pcg32) -> SyncPolicy {
     }
 }
 
+/// One of `from`, picked at random.
+fn pick<T: Copy>(rng: &mut Pcg32, from: &[T]) -> T {
+    let len = u64::try_from(from.len()).expect("a slice's length fits a u64");
+    let index = usize::try_from(rng.range(0..len)).expect("an index of a slice fits a usize");
+    *from.get(index).expect("the index is below the length")
+}
+
 fn workload(rng: &mut Pcg32, size: u32) -> Workload {
     // Each reopen flushes the WAL to a level-0 file, and until a table
     // cache comes with roadmap task M4.3 every read opens each file that
     // overlaps its range, so the workloads stay small.
     let count = size + 8;
     let ops = (0..count)
-        .map(|_| match rng.range(0..20) {
+        .map(|_| match rng.range(0..21) {
             0 | 1 => Op::Snapshot,
             2 | 3 => Op::Read,
             4 => Op::Flush,
             5 => Op::Reopen(End::Close),
             6 => Op::Reopen(End::Drop),
+            7 => Op::Compact(random_range(rng)),
             _ => Op::Write {
                 writes: (0..rng.range(1..6))
                     .map(|_| {
@@ -119,8 +143,12 @@ fn workload(rng: &mut Pcg32, size: u32) -> Workload {
         })
         .collect();
     Workload {
-        memtable_bytes: [0, 128, 512, 2048, 64 * 1024 * 1024]
-            [usize::try_from(rng.range(0..5)).expect("an index below 5 fits a usize")],
+        memtable_bytes: pick(rng, &[0, 128, 512, 2048, 64 * 1024 * 1024]),
+        background: pick(rng, &[BackgroundMode::Inline, BackgroundMode::Threads]),
+        target_file_bytes: pick(rng, &[0, 256, 4096, 64 * 1024 * 1024]),
+        l1_target_bytes: NonZeroU64::new(pick(rng, &[1, 512, 4096, 256 * 1024 * 1024]))
+            .expect("no choice is 0"),
+        l0_compaction_trigger: NonZeroUsize::new(pick(rng, &[1, 2, 4])).expect("no choice is 0"),
         ops,
         reads: rng.next_u64(),
     }
@@ -219,12 +247,16 @@ impl Run {
 #[test]
 fn model_random_ops() {
     check_sized(
-        "random puts, deletes, snapshots, flushes, and reopens match the model",
+        "random puts, deletes, snapshots, flushes, compactions, and reopens match the model",
         48,
         workload,
         |workload| {
             let mut options = StorageOptions::default();
             options.memtable_bytes = workload.memtable_bytes;
+            options.background = workload.background;
+            options.target_file_bytes = workload.target_file_bytes;
+            options.l1_target_bytes = workload.l1_target_bytes;
+            options.l0_compaction_trigger = workload.l0_compaction_trigger;
             let mut run = Run {
                 vfs: Arc::new(MemVfs::new()),
                 options,
@@ -245,6 +277,9 @@ fn model_random_ops() {
                     Op::Flush => storage
                         .flush()
                         .map_err(|err| failed(format!("the flush failed: {}", Chain::new(&err))))?,
+                    Op::Compact(range) => storage.compact_range(range.clone()).map_err(|err| {
+                        failed(format!("the compaction failed: {}", Chain::new(&err)))
+                    })?,
                     Op::Reopen(end) => storage = run.reopen(storage, *end).map_err(failed)?,
                 }
             }

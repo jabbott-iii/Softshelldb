@@ -13,15 +13,17 @@
 // limitations under the License.
 
 //! [`Storage`], the storage engine as its callers use it: open a database,
-//! commit write batches, flush, take snapshots, and read at them.
+//! commit write batches, flush, compact, take snapshots, and read at them.
 //!
 //! [`Storage::open`] creates a database or recovers one, and commits go to
 //! the WAL and the memtable, which a flush thread writes to SST files once
-//! full. A [`Snapshot`] pins the memtables and files that hold every commit
-//! up to its sequence number, and [`Storage::get`] and [`Storage::iter`]
-//! read at it.
+//! full. Compaction threads merge those files down the levels. A
+//! [`Snapshot`] pins the memtables and files that hold every commit up to
+//! its sequence number, and [`Storage::get`] and [`Storage::iter`] read at
+//! it.
 
 use std::fmt;
+use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -32,14 +34,15 @@ use softshell_platform::error::VfsErrorKind;
 use softshell_platform::vfs::{FileLock, Vfs};
 
 use crate::batch::WriteBatch;
-use crate::commit::{CommitTicket, Shared, SyncPolicy};
+use crate::commit::{Background, CommitTicket, Shared, SyncPolicy};
+use crate::compaction::{BackgroundMode, Settings};
 use crate::error::StorageError;
-use crate::iter::{self, Direction, KeyRange, StorageIter, Tables};
+use crate::iter::{self, Direction, KeyRange, StorageIter};
 use crate::key::Sequence;
 use crate::manifest::ROTATE_BYTES;
 use crate::memtable::MemTable;
 use crate::recovery::recover;
-use crate::tree::Tree;
+use crate::tree::{Registration, Tree};
 use crate::version::Version;
 
 /// The file in the database directory that an open [`Storage`] holds an
@@ -65,13 +68,41 @@ pub struct StorageOptions {
     /// holds ([`MemTable::data_bytes`](crate::memtable::MemTable::data_bytes)).
     /// 0 switches before every commit. Default: 64 MiB.
     pub memtable_bytes: usize,
+    /// The size at which a compaction starts a new file: once the file it
+    /// writes holds this many bytes of finished data blocks, the next user
+    /// key goes to a new file. One key's versions never span two files of
+    /// a level, so a file can grow past it. Default: 64 MiB.
+    pub target_file_bytes: u64,
+    /// The bytes of files level 1 may hold before it is compacted into
+    /// level 2. Each level below may hold
+    /// [`LEVEL_MULTIPLIER`](crate::compaction::LEVEL_MULTIPLIER) times
+    /// more, and level 6, the last, any amount. Default: 256 MiB.
+    pub l1_target_bytes: NonZeroU64,
+    /// The number of level-0 files at which level 0 is compacted into
+    /// level 1. Default: 4.
+    pub l0_compaction_trigger: NonZeroUsize,
+    /// The number of compaction threads under
+    /// [`BackgroundMode::Threads`]. Default: half the CPU cores that
+    /// [`std::thread::available_parallelism`] reports, at least 1 and at
+    /// most 4.
+    pub compaction_threads: NonZeroUsize,
+    /// Where flushes and compactions run. Default:
+    /// [`BackgroundMode::Threads`].
+    pub background: BackgroundMode,
 }
 
 impl Default for StorageOptions {
     fn default() -> Self {
+        let cores = std::thread::available_parallelism().map_or(1, NonZeroUsize::get);
         Self {
             limits: Limits::default(),
             memtable_bytes: 64 * 1024 * 1024,
+            target_file_bytes: 64 * 1024 * 1024,
+            l1_target_bytes: NonZeroU64::new(256 * 1024 * 1024).unwrap_or(NonZeroU64::MIN),
+            l0_compaction_trigger: NonZeroUsize::new(4).unwrap_or(NonZeroUsize::MIN),
+            compaction_threads: NonZeroUsize::new((cores / 2).clamp(1, 4))
+                .unwrap_or(NonZeroUsize::MIN),
+            background: BackgroundMode::Threads,
         }
     }
 }
@@ -84,10 +115,11 @@ impl Default for StorageOptions {
 /// [`Storage::iter`] read at a snapshot of the same storage.
 ///
 /// A snapshot pins what holds its commits: the memtables, and the list of
-/// live SST files, as they were when it was taken. So a flush after it
-/// never changes what it reads, and while it lives it keeps those
-/// memtables in memory. A clone pins the same ones. Its `Debug` shows no
-/// byte of a key or a value, so it is safe to log.
+/// live SST files, as they were when it was taken. So a flush or a
+/// compaction after it never changes what it reads, and while it lives it
+/// keeps those memtables in memory and those files on disk, and
+/// compactions keep every version it can see. A clone pins the same ones.
+/// Its `Debug` shows no byte of a key or a value, so it is safe to log.
 #[derive(Clone)]
 pub struct Snapshot {
     sequence: Sequence,
@@ -96,6 +128,9 @@ pub struct Snapshot {
     memtables: Vec<MemTable>,
     /// The live SST files.
     version: Arc<Version>,
+    /// The snapshot's entry in the list of live snapshots, which tells
+    /// compactions which versions to keep.
+    _registration: Arc<Registration>,
 }
 
 impl Snapshot {
@@ -104,6 +139,12 @@ impl Snapshot {
     #[must_use]
     pub const fn sequence(&self) -> Sequence {
         self.sequence
+    }
+
+    /// The version the snapshot pins, for tests.
+    #[cfg(test)]
+    pub(crate) const fn version(&self) -> &Arc<Version> {
+        &self.version
     }
 }
 
@@ -158,7 +199,8 @@ pub struct Storage {
 
 impl Storage {
     /// Opens the database in `dir`, through `vfs`, or creates one if `dir`
-    /// holds none, and starts the flush thread.
+    /// holds none, and starts the flush thread and the compaction threads,
+    /// unless [`StorageOptions::background`] is [`BackgroundMode::Inline`].
     ///
     /// It creates `dir` and its parents if they are missing, and locks
     /// [`LOCK_FILE`] in it. A new database gets a random ID, kept in its
@@ -186,7 +228,8 @@ impl Storage {
     ///   [`MAX_MANIFEST_BYTES`](crate::manifest::MAX_MANIFEST_BYTES).
     /// - [`StorageError::Io`] when a file can't be read, written, synced,
     ///   or deleted.
-    /// - [`StorageError::Thread`] when the flush thread can't start.
+    /// - [`StorageError::Thread`] when the flush thread or a compaction
+    ///   thread can't start.
     pub fn open(
         vfs: Arc<dyn Vfs>,
         dir: &Path,
@@ -214,6 +257,7 @@ impl Storage {
             recovered.manifest,
             recovered.wal.number(),
             ROTATE_BYTES,
+            Settings::from_options(&options),
         );
         let shared = Arc::new(Shared::new(
             tree,
@@ -222,8 +266,12 @@ impl Storage {
             recovered.last,
             options.limits,
             options.memtable_bytes,
+            Background {
+                mode: options.background,
+                compaction_threads: options.compaction_threads,
+            },
         ));
-        shared.start_flusher()?;
+        shared.start_background()?;
         Ok(Self {
             shared,
             lock: Some(lock),
@@ -250,9 +298,13 @@ impl Storage {
     /// slows commits while memtables wait for it until roadmap task M4.2
     /// adds backpressure.
     ///
+    /// Under [`BackgroundMode::Inline`], the commit then flushes every
+    /// memtable queued, and runs every compaction that is due, before it
+    /// returns.
+    ///
     /// # Errors
     ///
-    /// Nothing is written after any of these but the last two:
+    /// Nothing is written after any of these but the last three:
     ///
     /// - [`InvalidInput::EmptyBatch`](crate::error::InvalidInput::EmptyBatch)
     ///   for a batch with no operations.
@@ -266,6 +318,11 @@ impl Storage {
     /// - [`StorageError::Io`] when the WAL write fails, or a switch fails
     ///   to sync the old segment or create the new one. Writes are then
     ///   halted, and later ones return `Halted`.
+    /// - Under [`BackgroundMode::Inline`], the errors of
+    ///   [`flush`](Self::flush) and [`compact_range`](Self::compact_range)
+    ///   from the flushes and compactions after the commit. The commit is
+    ///   then in the WAL and the memtable, and may already be visible, but
+    ///   writes are halted.
     pub fn append(
         &self,
         batch: WriteBatch,
@@ -291,6 +348,9 @@ impl Storage {
     /// switched out so far to a level-0 SST file, recorded it in the
     /// manifest, and deleted the WAL segments it made obsolete.
     ///
+    /// Under [`BackgroundMode::Inline`], it writes those files itself, then
+    /// runs every compaction that is due.
+    ///
     /// # Errors
     ///
     /// - [`StorageError::Halted`] when an earlier write, sync, or flush
@@ -301,15 +361,105 @@ impl Storage {
     ///   Writes are then halted.
     /// - [`StorageError::Limit`] when a version in the memtable makes an
     ///   SST block larger than [`Limits::max_decompressed_bytes`] allows.
+    /// - Under [`BackgroundMode::Inline`], the errors of
+    ///   [`compact_range`](Self::compact_range) from the compactions.
     pub fn flush(&self) -> Result<(), StorageError> {
         self.shared.flush()
+    }
+
+    /// Flushes every commit appended so far, then merges every SST file
+    /// that may hold a key of `range` into one level: the deepest level
+    /// that holds such a file, or level 1 when only level 0 does. It
+    /// merges level 0 into level 1, then level 1 into level 2, and so on,
+    /// each level's files in `range` in one compaction, on the caller's
+    /// thread. Then it rewrites, one file per compaction, each file of
+    /// that last level in `range` that the merges didn't write, so what a
+    /// file at the deepest level no longer needs is dropped too. While no
+    /// other commit or compaction runs, every key of `range` then has its
+    /// versions in one file of one level. A file is merged whole, so keys
+    /// outside `range` in the same file move too, or are rewritten.
+    ///
+    /// Each compaction drops what no reader can see any longer, as
+    /// background compactions do: a version that a newer version of its
+    /// key hides from every live snapshot, a tombstone that hides nothing
+    /// older, and every version that a compaction filter makes dead. It
+    /// waits for a background compaction that holds a file it needs.
+    ///
+    /// ```
+    /// use std::path::Path;
+    /// use std::sync::Arc;
+    ///
+    /// use softshell_core::limits::Limits;
+    /// use softshell_platform::mem::MemVfs;
+    /// use softshell_storage::batch::WriteBatch;
+    /// use softshell_storage::commit::SyncPolicy;
+    /// use softshell_storage::db::{Storage, StorageOptions};
+    /// use softshell_storage::iter::KeyRange;
+    ///
+    /// let storage = Storage::open(Arc::new(MemVfs::new()), Path::new("db"), StorageOptions::default())?;
+    /// let mut batch = WriteBatch::new(1 << 20, &Limits::default());
+    /// batch.put(b"tide", b"low")?;
+    /// storage.write(batch, SyncPolicy::Always)?;
+    /// let before = storage.snapshot();
+    ///
+    /// let mut batch = WriteBatch::new(1 << 20, &Limits::default());
+    /// batch.put(b"tide", b"high")?;
+    /// storage.write(batch, SyncPolicy::Always)?;
+    /// storage.compact_range(KeyRange::all())?;
+    ///
+    /// // The older snapshot still reads the version it saw.
+    /// assert_eq!(storage.get(b"tide", &before)?, Some(b"low".to_vec()));
+    /// assert_eq!(storage.get(b"tide", &storage.snapshot())?, Some(b"high".to_vec()));
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// - Those of [`flush`](Self::flush).
+    /// - [`StorageError::Io`], [`StorageError::Corruption`], and
+    ///   [`StorageError::Limit`] from reading the files it merges, or
+    ///   writing the new ones, the manifest, or `CURRENT`.
+    /// - [`StorageError::Halted`] when writes halted before or during it.
+    ///
+    /// After any of these but the first, writes are halted, as after a
+    /// failed flush.
+    pub fn compact_range(&self, range: KeyRange) -> Result<(), StorageError> {
+        self.shared.compact_range(&range)
+    }
+
+    /// Adds a compaction filter for `prefix`: the keys under it were
+    /// dropped by the commit whose last sequence number is `dropped_at`,
+    /// and no reader at that number or later reads them. It replaces the
+    /// filter for `prefix`, if there was one.
+    ///
+    /// Once every live snapshot, and the visible state, is at `dropped_at`
+    /// or later, compactions drop every version of a key under `prefix`
+    /// older than `dropped_at`, and delete a file whose every key is under
+    /// `prefix` and whose versions are all older, without reading it.
+    /// Versions at `dropped_at` or later are kept. A snapshot taken
+    /// earlier keeps reading the keys under `prefix` while it lives.
+    ///
+    /// Filters are kept in memory only: register them again after each
+    /// open. `softshell-txn` will register one for each keyspace it drops
+    /// (ADR-0012, keyspaces are prefixes), from roadmap task M5.2. Once
+    /// every live snapshot is at `dropped_at` or later,
+    /// [`compact_range`](Self::compact_range) over the prefix removes its
+    /// keys at once.
+    pub fn add_compaction_filter(&self, prefix: &[u8], dropped_at: Sequence) {
+        self.shared.tree().add_filter(prefix, dropped_at);
+    }
+
+    /// Removes the compaction filter for `prefix`, and returns whether
+    /// there was one.
+    pub fn remove_compaction_filter(&self, prefix: &[u8]) -> bool {
+        self.shared.tree().remove_filter(prefix)
     }
 
     /// The visible state: every commit that has reached its durability
     /// point, with every commit before it.
     #[must_use]
     pub fn snapshot(&self) -> Snapshot {
-        self.pin(self.shared.visible())
+        self.pin(|| self.shared.visible())
     }
 
     /// The last appended state, which may not be durable yet. Only the
@@ -317,18 +467,18 @@ impl Storage {
     /// wait for their sync.
     #[must_use]
     pub fn writer_view(&self) -> Snapshot {
-        self.pin(self.shared.appended())
+        self.pin(|| self.shared.appended())
     }
 
-    /// A snapshot at `sequence`, which was read before the pin: a commit is
-    /// in the published memtable before its sequence number is appended or
-    /// visible, so whatever moved it since is pinned too.
-    fn pin(&self, sequence: Sequence) -> Snapshot {
-        let (memtables, version) = self.shared.tree().pin();
+    /// A snapshot at the sequence number `sequence` reads, which the tree
+    /// reads under its lock, so no compaction misses the snapshot.
+    fn pin(&self, sequence: impl FnOnce() -> Sequence) -> Snapshot {
+        let pinned = self.shared.tree().pin(sequence);
         Snapshot {
-            sequence,
-            memtables,
-            version,
+            sequence: pinned.sequence,
+            memtables: pinned.memtables,
+            version: pinned.version,
+            _registration: pinned.registration,
         }
     }
 
@@ -377,7 +527,13 @@ impl Storage {
     /// damaged; and [`StorageError::Limit`] when it holds a key, a value,
     /// or a block larger than [`StorageOptions::limits`] allows.
     pub fn get(&self, key: &[u8], at: &Snapshot) -> Result<Option<Vec<u8>>, StorageError> {
-        iter::get(self.tables(), &at.memtables, &at.version, key, at.sequence)
+        iter::get(
+            self.shared.tree().tables(),
+            &at.memtables,
+            &at.version,
+            key,
+            at.sequence,
+        )
     }
 
     /// The keys in `range` that hold a value at `at`, with their values, in
@@ -427,7 +583,7 @@ impl Storage {
         direction: Direction,
     ) -> Result<StorageIter<'a>, StorageError> {
         StorageIter::new(
-            self.tables(),
+            self.shared.tree().tables(),
             &at.memtables,
             &at.version,
             &range,
@@ -436,21 +592,13 @@ impl Storage {
         )
     }
 
-    /// Where reads find the SST files.
-    fn tables(&self) -> Tables<'_> {
-        let tree = self.shared.tree();
-        Tables {
-            vfs: tree.vfs(),
-            dir: tree.dir(),
-            limits: tree.limits(),
-        }
-    }
-
-    /// Stops the flush thread, once it finishes the flush it is running,
-    /// and the WAL syncer thread, then syncs the WAL, so every commit
-    /// appended so far is durable, under every policy, and releases the
-    /// lock. Memtables left unflushed are in the WAL, and the next open
-    /// flushes them.
+    /// Stops the flush thread and the compaction threads, once each
+    /// finishes the flush or compaction it is running, and the WAL syncer
+    /// thread, then syncs the WAL, so every commit appended so far is
+    /// durable, under every policy, and releases the lock. Memtables left
+    /// unflushed are in the WAL, and the next open flushes them. Files that
+    /// compactions replaced are deleted once no snapshot pins them, and the
+    /// next open deletes the rest.
     ///
     /// Dropping a `Storage` does the same, and logs an error it can't
     /// return. Tickets still waiting are served by the final sync.
@@ -464,15 +612,22 @@ impl Storage {
         self.shut_down()
     }
 
+    /// The tree of files, for tests.
+    #[cfg(test)]
+    pub(crate) fn tree(&self) -> &Tree {
+        self.shared.tree()
+    }
+
     /// What `close` and `drop` do, once.
     fn shut_down(&mut self) -> Result<(), StorageError> {
         if self.closed {
             return Ok(());
         }
         self.closed = true;
-        self.shared.stop_flusher();
+        self.shared.stop_background();
         self.shared.stop_syncer();
         let result = self.shared.sync_all();
+        self.shared.tree().sweep();
         // Released only after the final sync, so no other open replays the
         // WAL while it may still change.
         drop(self.lock.take());

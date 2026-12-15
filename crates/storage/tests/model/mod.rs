@@ -54,7 +54,7 @@ fn random_bound(rng: &mut Pcg32) -> Bound<Vec<u8>> {
 }
 
 /// A random range: one with two bounds, or a prefix.
-fn random_range(rng: &mut Pcg32) -> KeyRange {
+pub(crate) fn random_range(rng: &mut Pcg32) -> KeyRange {
     if rng.range(0..3) == 0 {
         return KeyRange::prefix(&random_key(rng));
     }

@@ -19,18 +19,22 @@
 //! an open every commit is in one, and that checks the files themselves
 //! rather than reads through `Storage`.
 
+use std::ffi::OsString;
 use std::io;
+use std::num::NonZeroUsize;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
+use std::thread;
 use std::time::Duration;
 
 use softshell_codec::framing::{FilePosition, Reader};
 use softshell_core::id::Id;
 use softshell_core::limits::Limits;
 use softshell_core::log::{self, Level};
+use softshell_platform::error::VfsError;
 use softshell_platform::fault::{DirProfile, FaultVfs, Tear};
 use softshell_platform::mem::MemVfs;
-use softshell_platform::vfs::{OpKind, Vfs};
+use softshell_platform::vfs::{FileLock, OpKind, RandomAccessFile, Vfs, WritableFile};
 use softshell_storage::batch::WriteBatch;
 use softshell_storage::commit::SyncPolicy;
 use softshell_storage::db::{Storage, StorageOptions};
@@ -457,6 +461,10 @@ fn full_memtables_switch_and_flush() {
     let vfs = Arc::new(MemVfs::new());
     let mut options = StorageOptions::default();
     options.memtable_bytes = 200;
+    // No compaction, which would merge the level-0 files this test counts
+    // and leave replaced files on disk for a moment while `contents` reads
+    // every file.
+    options.l0_compaction_trigger = NonZeroUsize::MAX;
     let mut model = Vec::new();
     let storage = open_with(&vfs, options.clone()).unwrap();
     let policies = [
@@ -498,11 +506,116 @@ fn full_memtables_switch_and_flush() {
     storage.close().unwrap();
 }
 
+/// A `MemVfs` whose first removal of a WAL segment tells the test it was
+/// reached, then waits until the test lets it go on.
+struct HeldRemove {
+    inner: MemVfs,
+    /// Taken by the first removal of a WAL segment.
+    hold: Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
+}
+
+impl Vfs for HeldRemove {
+    fn create_new(&self, path: &Path) -> Result<Box<dyn WritableFile>, VfsError> {
+        self.inner.create_new(path)
+    }
+
+    fn open_append(&self, path: &Path) -> Result<Box<dyn WritableFile>, VfsError> {
+        self.inner.open_append(path)
+    }
+
+    fn open_read(&self, path: &Path) -> Result<Arc<dyn RandomAccessFile>, VfsError> {
+        self.inner.open_read(path)
+    }
+
+    fn remove(&self, path: &Path) -> Result<(), VfsError> {
+        if path.extension().is_some_and(|extension| extension == "wal") {
+            let held = self
+                .hold
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
+            if let Some((reached, release)) = held {
+                // Either can fail only once the test has failed and dropped
+                // its end; the removal then goes on, so closing the
+                // database can't wait for it forever.
+                let _ = reached.send(());
+                let _ = release.recv_timeout(Duration::from_secs(10));
+            }
+        }
+        self.inner.remove(path)
+    }
+
+    fn rename_durable(&self, from: &Path, to: &Path) -> Result<(), VfsError> {
+        self.inner.rename_durable(from, to)
+    }
+
+    fn sync_dir(&self, dir: &Path) -> Result<(), VfsError> {
+        self.inner.sync_dir(dir)
+    }
+
+    fn create_dir_all(&self, dir: &Path) -> Result<(), VfsError> {
+        self.inner.create_dir_all(dir)
+    }
+
+    fn list_dir(&self, dir: &Path) -> Result<Vec<OsString>, VfsError> {
+        self.inner.list_dir(dir)
+    }
+
+    fn file_size(&self, path: &Path) -> Result<u64, VfsError> {
+        self.inner.file_size(path)
+    }
+
+    fn lock_exclusive(&self, path: &Path) -> Result<FileLock, VfsError> {
+        self.inner.lock_exclusive(path)
+    }
+}
+
+#[test]
+fn flush_returns_only_after_deleting_the_segments_it_made_obsolete() {
+    let (reached_sender, reached) = mpsc::channel();
+    let (release, release_receiver) = mpsc::channel();
+    let vfs = Arc::new(HeldRemove {
+        inner: MemVfs::new(),
+        hold: Mutex::new(Some((reached_sender, release_receiver))),
+    });
+    let storage = Arc::new(open_with(&vfs, StorageOptions::default()).unwrap());
+    commit(
+        &storage,
+        &mut Vec::new(),
+        &[("a", Some("1"))],
+        SyncPolicy::Always,
+    );
+    let flushing = {
+        let storage = Arc::clone(&storage);
+        thread::spawn(move || storage.flush())
+    };
+    reached
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the flush deletes the segment it made obsolete");
+    // A flush that returned before the deletion has time to finish here.
+    thread::sleep(Duration::from_millis(50));
+    assert!(
+        !flushing.is_finished(),
+        "the flush returned while its old segment was still on disk"
+    );
+    release.send(()).unwrap();
+    flushing.join().unwrap().unwrap();
+    let segments: Vec<String> = names(&*vfs)
+        .into_iter()
+        .filter(|name| name.ends_with(".wal"))
+        .collect();
+    assert_eq!(segments.len(), 1, "{segments:?}");
+    Arc::into_inner(storage).unwrap().close().unwrap();
+}
+
 #[test]
 fn a_switch_before_every_commit_keeps_every_commit() {
     let vfs = Arc::new(MemVfs::new());
     let mut options = StorageOptions::default();
     options.memtable_bytes = 0;
+    // No compaction of the files the reopen flushes, which would leave
+    // replaced files on disk for a moment while `contents` reads every file.
+    options.l0_compaction_trigger = NonZeroUsize::MAX;
     let mut model = Vec::new();
     let storage = open_with(&vfs, options.clone()).unwrap();
     for n in 1..=8_u64 {

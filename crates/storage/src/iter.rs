@@ -140,7 +140,7 @@ impl KeyRange {
     /// Whether `file`'s key range may share a key with this range. A file
     /// for which this is `false` holds no key in it, so a read never opens
     /// it.
-    fn overlaps(&self, file: &FileMeta) -> bool {
+    pub(crate) fn overlaps(&self, file: &FileMeta) -> bool {
         let largest = file.largest.user_key();
         let smallest = file.smallest.user_key();
         let reaches_start = match &self.start {
@@ -195,7 +195,7 @@ pub(crate) struct Tables<'a> {
 impl Tables<'_> {
     /// Opens `file`. There is no table cache until roadmap task M4.3, so
     /// each read opens each file it reaches.
-    fn open(&self, file: &FileMeta) -> Result<Table, StorageError> {
+    pub(crate) fn open(&self, file: &FileMeta) -> Result<Table, StorageError> {
         Table::open(
             self.vfs,
             &self.dir.join(table_name(file.number)),

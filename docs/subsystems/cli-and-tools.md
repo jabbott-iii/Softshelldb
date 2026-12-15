@@ -281,7 +281,10 @@ deterministic workload of a seed until it is killed: commits of one to eight put
 over 400 keys, all under `SyncPolicy::Always`, with an explicit flush about once in 64 steps and
 a close and reopen about once in 256. A commit switches to a new memtable once the active one
 holds 16 KiB of keys and values, so the flush thread writes an SST file about every 30 commits
-while later commits run. After each commit returns, it prints
+while later commits run. Since M4.1 it also opens with `BackgroundMode::Threads`, a level-0
+compaction trigger of 2, a 32 KiB level 1, and 16 KiB compaction output files, so compactions run
+while commits do: level 0 compacts at every second flush, and level 1, smaller than the
+workload's live keys, compacts into level 2. After each commit returns, it prints
 `ack <sequence>`, the commit's last sequence number, and flushes standard output.
 
 - `cargo xtask crash [--minutes <n>] [--seed <s>]` builds `crash-workload` in release mode, then
