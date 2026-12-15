@@ -29,6 +29,8 @@
 //! is deleted from disk only once no live [`Version`] lists it: the tree
 //! keeps a weak reference to each one, and deletes the file after a flush,
 //! a compaction, or a close finds that every version holding it is gone.
+//! It drops the file's reader from the table cache first, so the cache
+//! doesn't hold the file open.
 //!
 //! It also holds the memtable publish: a copy of the active memtable as of
 //! the last append, which readers take instead of the commit queue's lock.
@@ -50,7 +52,8 @@
 //! progress, or the snapshot list. The commit queue's lock comes before
 //! `state` too. `manifest` is the install lock: a flush holds it across
 //! its file writes, and a compaction across its edit, so no commit and no
-//! reader ever waits for it.
+//! reader ever waits for it. The caches' locks come after every other:
+//! nothing else is locked while one is held.
 
 #![deny(clippy::indexing_slicing, clippy::arithmetic_side_effects)]
 
@@ -68,6 +71,7 @@ use softshell_core::limits::Limits;
 use softshell_core::log;
 use softshell_platform::vfs::Vfs;
 
+use crate::cache::Caches;
 use crate::commit::{lock, lock_even_if_poisoned, wait};
 use crate::compaction::{self, Filter, Horizon, RangePick, Settings, Work};
 use crate::error::StorageError;
@@ -91,6 +95,9 @@ pub(crate) struct Tree {
     rotate_bytes: u64,
     /// When to compact, and how large a compaction's files grow.
     settings: Settings,
+    /// The block cache and the table cache, which every read and
+    /// compaction opens SST files through.
+    caches: Caches,
     state: Mutex<State>,
     /// Signaled when a memtable is queued, or the flush thread must stop.
     wake: Condvar,
@@ -261,6 +268,7 @@ impl Tree {
         segment: u64,
         rotate_bytes: u64,
         settings: Settings,
+        caches: Caches,
     ) -> Self {
         Self {
             vfs,
@@ -269,6 +277,7 @@ impl Tree {
             limits,
             rotate_bytes,
             settings,
+            caches,
             state: Mutex::new(State {
                 versions,
                 immutables: VecDeque::new(),
@@ -308,12 +317,14 @@ impl Tree {
         self.database
     }
 
-    /// Where reads and compactions find the SST files.
+    /// Where reads and compactions find the SST files, through the
+    /// caches.
     pub(crate) fn tables(&self) -> Tables<'_> {
         Tables {
             vfs: &*self.vfs,
             dir: &self.dir,
             limits: &self.limits,
+            caches: &self.caches,
         }
     }
 
@@ -660,7 +671,8 @@ impl Tree {
 
     /// Deletes every file that no version installed since lists, once no
     /// live version lists it either: every snapshot and read that pinned
-    /// such a version is gone.
+    /// such a version is gone. Each file's reader leaves the table cache
+    /// first, so the cache doesn't hold the file open.
     pub(crate) fn sweep(&self) {
         let dead: Vec<u64> = {
             let mut state = lock_even_if_poisoned(&self.state);
@@ -675,6 +687,7 @@ impl Tree {
             dead
         };
         for number in dead {
+            self.caches.forget_table(number);
             let path = self.dir.join(table_name(number));
             self.remove_obsolete(&path);
             log::debug!("deleted {}: no version lists it", path.display());

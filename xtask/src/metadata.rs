@@ -69,6 +69,9 @@ pub(crate) struct Package {
     pub(crate) dependencies: Vec<Dependency>,
     /// Its library, binaries, tests, examples, benches and build script.
     pub(crate) targets: Vec<Target>,
+    /// The names of its features: those its `[features]` table declares,
+    /// and those cargo adds for its optional dependencies.
+    pub(crate) features: Vec<String>,
 }
 
 /// A dependency as a manifest declares it.
@@ -239,6 +242,13 @@ impl Package {
             .iter()
             .map(|t| Target::parse(t, &what))
             .collect::<Result<_, _>>()?;
+        let features = object(
+            field(package, "features", &what)?,
+            &format!("the features of {what}"),
+        )?
+        .keys()
+        .map(str::to_owned)
+        .collect();
         Ok(Self {
             id: string(package, "id", &what)?.to_owned(),
             version: string(package, "version", &what)?.to_owned(),
@@ -248,6 +258,7 @@ impl Package {
             manifest,
             dependencies,
             targets,
+            features,
         })
     }
 }
@@ -468,6 +479,54 @@ pub(crate) mod tests {
         assert_eq!(m.relative(&a.dir).as_deref(), Some("crates/a"));
         assert_eq!(m.relative(Path::new("/elsewhere/x")), None);
         assert_eq!(m.display(Path::new("/elsewhere/x")), "/elsewhere/x");
+        assert!(a.features.is_empty());
+    }
+
+    #[test]
+    fn reads_the_names_of_a_packages_features() {
+        let a = package("a", "crates/a", None, &[]).replace(
+            r#""features": {}"#,
+            r#""features": {"dev": [], "full": ["dev", "dep:x"]}"#,
+        );
+        let m = metadata(&[a], &["a-id"]);
+        assert_eq!(m.packages[0].features, ["dev", "full"]);
+    }
+
+    #[test]
+    fn rejects_features_that_are_missing_or_not_an_object() {
+        let parse = |features: &str| {
+            let a = package("a", "crates/a", None, &[]).replace(r#", "features": {}"#, features);
+            let text = format!(
+                r#"{{"packages": [{a}], "workspace_members": ["a-id"], "workspace_root": "/ws",
+                    "target_directory": "/ws/target", "version": 1}}"#
+            );
+            match Metadata::parse(&text) {
+                Err(XtaskError::Shape { what, detail }) => (what, detail),
+                other => panic!("{other:?}"),
+            }
+        };
+        assert!(
+            Metadata::parse(&format!(
+                r#"{{"packages": [{}], "workspace_members": ["a-id"], "workspace_root": "/ws",
+                "target_directory": "/ws/target", "version": 1}}"#,
+                package("a", "crates/a", None, &[])
+            ))
+            .is_ok()
+        );
+        assert_eq!(
+            parse(""),
+            (
+                "cargo metadata: package `a`".to_owned(),
+                "it has no `features`".to_owned()
+            )
+        );
+        assert_eq!(
+            parse(r#", "features": ["dev"]"#),
+            (
+                "cargo metadata: the features of package `a`".to_owned(),
+                "it is not an object".to_owned()
+            )
+        );
     }
 
     #[test]

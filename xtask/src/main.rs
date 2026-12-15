@@ -50,6 +50,7 @@ use softshell_core::error::Chain;
 use crate::check::Finding;
 use crate::crash::{Ack, Crash};
 use crate::error::XtaskError;
+use crate::metadata::Metadata;
 use crate::workspace::Workspace;
 
 /// `println!` that ends the process quietly, with status 1, when stdout is
@@ -73,9 +74,10 @@ commands:
   unsafe    no crate contains `unsafe` code, and every crate forbids it
   features  docs/features.jsonc agrees with docs/roadmap.md
   fmt       cargo fmt --all --check
-  clippy    cargo clippy, warnings as errors
-  doc       cargo doc, warnings as errors
-  test      cargo test --workspace
+  clippy    cargo clippy, warnings as errors, then with --features dev*
+  doc       cargo doc, warnings as errors, then with --features dev*
+  test      cargo test --workspace, then with --features dev*
+            * only if a member declares a `dev` feature
   fuzz-smoke [--target <t>] [--secs <n>] [--seed <s>]
             each fuzz target, or only <t>, for <n> seconds (default 60),
             built in release mode; findings go to fuzz/crashes/
@@ -146,9 +148,9 @@ impl Step {
             Self::Unsafe => no_unsafe::run(workspace),
             Self::Features => features::run(workspace),
             Self::Fmt => cargo_step(workspace, &FMT),
-            Self::Clippy => cargo_step(workspace, &CLIPPY),
-            Self::Doc => cargo_step(workspace, &DOC),
-            Self::Test => cargo_step(workspace, &TEST),
+            Self::Clippy => with_dev(workspace, &CLIPPYS),
+            Self::Doc => with_dev(workspace, &DOCS),
+            Self::Test => with_dev(workspace, &TESTS),
         };
         match result {
             Ok(findings) if findings.is_empty() => {
@@ -184,7 +186,7 @@ const FMT: CargoStep = CargoStep {
     env: &[],
 };
 
-/// `clippy`.
+/// `clippy`'s first command: the crates as they ship, with no features.
 const CLIPPY: CargoStep = CargoStep {
     args: &[
         "clippy",
@@ -199,17 +201,102 @@ const CLIPPY: CargoStep = CargoStep {
     env: &[],
 };
 
-/// `doc`: warnings, such as a broken intra-doc link, are errors.
+/// `clippy`'s second command: the same with the `dev` feature on, as
+/// [`TEST_DEV`] describes, so the code `dev` adds is linted too.
+const CLIPPY_DEV: CargoStep = CargoStep {
+    args: &[
+        "clippy",
+        "--workspace",
+        "--all-targets",
+        "--features",
+        "dev",
+        "--offline",
+        "--locked",
+        "--",
+        "-D",
+        "warnings",
+    ],
+    env: &[],
+};
+
+/// `doc`'s first command: warnings, such as a broken intra-doc link, are
+/// errors.
 const DOC: CargoStep = CargoStep {
     args: &["doc", "--workspace", "--no-deps", "--offline", "--locked"],
     env: &[("RUSTDOCFLAGS", "-D warnings")],
 };
 
-/// `test`.
+/// `doc`'s second command: the same with the `dev` feature on, as docs.rs
+/// builds a crate that lists `dev` in `[package.metadata.docs.rs]`.
+const DOC_DEV: CargoStep = CargoStep {
+    args: &[
+        "doc",
+        "--workspace",
+        "--no-deps",
+        "--features",
+        "dev",
+        "--offline",
+        "--locked",
+    ],
+    env: &[("RUSTDOCFLAGS", "-D warnings")],
+};
+
+/// `test`'s first command: the crates as they ship, with no features.
 const TEST: CargoStep = CargoStep {
     args: &["test", "--workspace", "--offline", "--locked"],
     env: &[],
 };
+
+/// `test`'s second command: the same tests with the `dev` feature on in
+/// each member that declares it. `dev` adds code that only the engine's
+/// own tests use, such as storage's memtable node counts, and the tests
+/// that need it, such as `op_counts::memtable_insert_allocations`.
+const TEST_DEV: CargoStep = CargoStep {
+    args: &[
+        "test",
+        "--workspace",
+        "--features",
+        "dev",
+        "--offline",
+        "--locked",
+    ],
+    env: &[],
+};
+
+/// The commands of `clippy`, in order.
+static CLIPPYS: [&CargoStep; 2] = [&CLIPPY, &CLIPPY_DEV];
+
+/// The commands of `doc`, in order.
+static DOCS: [&CargoStep; 2] = [&DOC, &DOC_DEV];
+
+/// The commands of `test`, in order.
+static TESTS: [&CargoStep; 2] = [&TEST, &TEST_DEV];
+
+/// Runs a check's commands, `steps`, as [`dev_steps`] picks them, each
+/// even after the other fails.
+fn with_dev(
+    workspace: &Workspace,
+    steps: &'static [&'static CargoStep; 2],
+) -> Result<Vec<Finding>, XtaskError> {
+    let metadata = Metadata::load(workspace)?;
+    cargo_steps(dev_steps(&metadata, steps), |step| {
+        cargo_step(workspace, step)
+    })
+}
+
+/// Of a check's commands, `steps`, the plain one and then the same with
+/// `--features dev`: both if a member of the workspace `metadata`
+/// describes declares a `dev` feature, and only the first otherwise,
+/// because cargo rejects `--features dev` when no member declares it.
+fn dev_steps(
+    metadata: &Metadata,
+    steps: &'static [&'static CargoStep; 2],
+) -> &'static [&'static CargoStep] {
+    let dev = metadata
+        .members()
+        .any(|package| package.features.iter().any(|feature| feature == "dev"));
+    if dev { steps } else { &steps[..1] }
+}
 
 /// The cargo command of `step`, run in the workspace's root.
 fn cargo_command(workspace: &Workspace, step: &CargoStep) -> Command {
@@ -232,6 +319,20 @@ fn cargo_step(workspace: &Workspace, step: &CargoStep) -> Result<Vec<Finding>, X
     } else {
         vec![Finding::new("", format!("`{line}` failed ({status})"))]
     })
+}
+
+/// Runs each of `steps` with `run`, even after one fails, and gathers
+/// their findings. An error, such as cargo failing to start, ends the
+/// run, because the next command would meet it too.
+fn cargo_steps(
+    steps: &[&CargoStep],
+    mut run: impl FnMut(&CargoStep) -> Result<Vec<Finding>, XtaskError>,
+) -> Result<Vec<Finding>, XtaskError> {
+    let mut findings = Vec::new();
+    for step in steps {
+        findings.extend(run(step)?);
+    }
+    Ok(findings)
 }
 
 /// Runs every step in `steps` with `run`, even after one fails; the names
@@ -652,6 +753,125 @@ mod tests {
         );
         assert_eq!(DOC.env, [("RUSTDOCFLAGS", "-D warnings")]);
         assert_eq!(TEST.args, ["test", "--workspace", "--offline", "--locked"]);
+        assert_eq!(
+            TEST_DEV.args,
+            [
+                "test",
+                "--workspace",
+                "--features",
+                "dev",
+                "--offline",
+                "--locked"
+            ]
+        );
+        assert!(TEST.env.is_empty() && TEST_DEV.env.is_empty());
+        assert_eq!(
+            CLIPPY_DEV.args,
+            [
+                "clippy",
+                "--workspace",
+                "--all-targets",
+                "--features",
+                "dev",
+                "--offline",
+                "--locked",
+                "--",
+                "-D",
+                "warnings"
+            ]
+        );
+        assert!(CLIPPY.env.is_empty() && CLIPPY_DEV.env.is_empty());
+        assert_eq!(
+            DOC_DEV.args,
+            [
+                "doc",
+                "--workspace",
+                "--no-deps",
+                "--features",
+                "dev",
+                "--offline",
+                "--locked"
+            ]
+        );
+        assert_eq!(DOC_DEV.env, [("RUSTDOCFLAGS", "-D warnings")]);
+        assert_eq!(
+            CLIPPYS.map(|step| step.args),
+            [CLIPPY.args, CLIPPY_DEV.args]
+        );
+        assert_eq!(DOCS.map(|step| step.args), [DOC.args, DOC_DEV.args]);
+        assert_eq!(TESTS.map(|step| step.args), [TEST.args, TEST_DEV.args]);
+    }
+
+    #[test]
+    fn the_dev_commands_run_only_when_a_member_declares_dev() {
+        for steps in [&CLIPPYS, &DOCS, &TESTS] {
+            dev_commands_run_only_when_a_member_declares_dev(steps);
+        }
+    }
+
+    /// Checks that [`dev_steps`] picks both of `steps` only for a
+    /// workspace with a member that declares `dev`.
+    fn dev_commands_run_only_when_a_member_declares_dev(steps: &'static [&'static CargoStep; 2]) {
+        use crate::metadata::tests::{metadata, package};
+        let [plain_step, dev_step] = *steps;
+        let (only, then) = ([plain_step.args], [plain_step.args, dev_step.args]);
+        let args =
+            |m: &Metadata| -> Vec<_> { dev_steps(m, steps).iter().map(|s| s.args).collect() };
+        let plain = package("a", "crates/a", None, &[]);
+        let with = |features: &str| {
+            package("d", "crates/d", None, &[])
+                .replace(r#""features": {}"#, &format!(r#""features": {features}"#))
+        };
+        let dev = with(r#"{"dev": []}"#);
+        let both = ["a-id", "d-id"];
+        assert_eq!(
+            args(&metadata(std::slice::from_ref(&plain), &["a-id"])),
+            only
+        );
+        assert_eq!(args(&metadata(&[plain.clone(), dev.clone()], &both)), then);
+        // Only a feature named exactly `dev` counts, and only a member's.
+        let near = with(r#"{"devx": [], "x": ["dev"]}"#);
+        assert_eq!(args(&metadata(&[plain.clone(), near], &both)), only);
+        assert_eq!(args(&metadata(&[plain, dev], &["a-id"])), only);
+    }
+
+    #[test]
+    fn cargo_steps_runs_every_command_even_after_one_fails() {
+        let mut ran = Vec::new();
+        let findings = cargo_steps(&TESTS, |step| {
+            ran.push(step.args);
+            Ok(vec![Finding::new("", step.args.join(" "))])
+        })
+        .unwrap();
+        assert_eq!(ran, [TEST.args, TEST_DEV.args]);
+        let messages: Vec<_> = findings.iter().map(|f| f.message.as_str()).collect();
+        assert_eq!(
+            messages,
+            [
+                "test --workspace --offline --locked",
+                "test --workspace --features dev --offline --locked"
+            ]
+        );
+    }
+
+    #[test]
+    fn cargo_steps_passes_when_every_command_passes() {
+        let findings = cargo_steps(&TESTS, |_| Ok(Vec::new())).unwrap();
+        assert!(findings.is_empty());
+    }
+
+    #[test]
+    fn cargo_steps_stops_at_an_error() {
+        let mut ran = 0;
+        let result = cargo_steps(&TESTS, |_| {
+            ran += 1;
+            Err(XtaskError::Io {
+                doing: "running cargo".to_owned(),
+                source: std::io::Error::from(std::io::ErrorKind::NotFound),
+            })
+        });
+        assert!(matches!(result, Err(XtaskError::Io { .. })), "{result:?}");
+        assert_eq!(ran, 1);
     }
 
     /// The value `command` sets for the environment variable `key`.
@@ -665,15 +885,16 @@ mod tests {
     #[test]
     fn every_cargo_call_is_offline() {
         let workspace = Workspace::new();
-        let mut commands: Vec<Command> = [&FMT, &CLIPPY, &DOC, &TEST]
-            .into_iter()
-            .map(|step| cargo_command(&workspace, step))
-            .collect();
+        let mut commands: Vec<Command> =
+            [&FMT, &CLIPPY, &DOC, &TEST, &TEST_DEV, &CLIPPY_DEV, &DOC_DEV]
+                .into_iter()
+                .map(|step| cargo_command(&workspace, step))
+                .collect();
         commands.push(Metadata::command(&workspace));
         commands.push(fuzz_command(&workspace, &FuzzOptions::default()));
         commands.push(crash::build_command(&workspace));
         commands.push(crash::exhaustive_command(&workspace, Some(1)));
-        assert_eq!(commands.len(), 8);
+        assert_eq!(commands.len(), 11);
         for command in &commands {
             let args: Vec<_> = command.get_args().collect();
             assert_eq!(
@@ -688,10 +909,9 @@ mod tests {
                 assert!(args.contains(&"--locked".as_ref()), "{args:?}");
             }
         }
-        assert_eq!(
-            env(&commands[2], "RUSTDOCFLAGS"),
-            Some("-D warnings".as_ref())
-        );
+        for doc in [&commands[2], &commands[6]] {
+            assert_eq!(env(doc, "RUSTDOCFLAGS"), Some("-D warnings".as_ref()));
+        }
     }
 
     #[test]

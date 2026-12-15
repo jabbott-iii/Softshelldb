@@ -33,6 +33,7 @@ use super::{
     TRAILER_LEN, TableProperties,
 };
 use crate::bloom::BloomFilter;
+use crate::cache::{BlockCache, BlockKey};
 use crate::error::{CorruptionDetail, Location, Measure, StorageError};
 use crate::key::{self, InternalKey, Sequence, ValueKind};
 
@@ -50,6 +51,10 @@ use crate::key::{self, InternalKey, Sequence, ValueKind};
 /// Each data block is read when a lookup or an iterator reaches it, and
 /// checked as a whole: its checksum, its entries, and that its keys fit
 /// its index entry. A problem found then is an error from that call.
+///
+/// A table that [`Storage`](crate::db::Storage) opens looks for each data
+/// block in the engine's block cache before it reads the file, and keeps
+/// each block it reads there, already checked.
 ///
 /// Cloning a `Table` is cheap: clones share the open file and the blocks
 /// held in memory. A `Table` is `Send` and `Sync`.
@@ -72,6 +77,15 @@ struct Inner {
     filter: BloomFilter,
     /// The properties.
     properties: TableProperties,
+    /// The block cache that keeps the data blocks, if there is one.
+    cached: Option<CachedBlocks>,
+}
+
+/// The block cache a [`Table`] keeps its data blocks in, and the file
+/// number it keeps them under.
+struct CachedBlocks {
+    cache: Arc<BlockCache>,
+    file: u64,
 }
 
 impl Table {
@@ -100,6 +114,35 @@ impl Table {
     ///   [`Measure::Value`] when a key or value in a block read is over its
     ///   limit.
     pub fn open(vfs: &dyn Vfs, path: &Path, limits: &Limits) -> Result<Self, StorageError> {
+        Self::open_with(vfs, path, limits, None)
+    }
+
+    /// Opens the SST file at `path` as [`open`](Self::open) does, then
+    /// looks for each data block in `cache`, under file number `file`,
+    /// before it reads the file, and keeps each block it reads there.
+    /// `file` must be this file's number alone among the files whose blocks
+    /// `cache` keeps, or a read could find another file's block.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`open`](Self::open).
+    pub(crate) fn open_cached(
+        vfs: &dyn Vfs,
+        path: &Path,
+        limits: &Limits,
+        cache: Arc<BlockCache>,
+        file: u64,
+    ) -> Result<Self, StorageError> {
+        Self::open_with(vfs, path, limits, Some(CachedBlocks { cache, file }))
+    }
+
+    /// Opens the SST file at `path`, keeping its data blocks in `cached`.
+    fn open_with(
+        vfs: &dyn Vfs,
+        path: &Path,
+        limits: &Limits,
+        cached: Option<CachedBlocks>,
+    ) -> Result<Self, StorageError> {
         let file = vfs.open_read(path).map_err(StorageError::Io)?;
         let file_bytes = file.len();
         let reader = FileReader {
@@ -158,6 +201,7 @@ impl Table {
                 index,
                 filter,
                 properties,
+                cached,
             }),
         })
     }
@@ -696,11 +740,40 @@ impl Inner {
         }
     }
 
-    /// Reads the data block of `index`'s entry, and checks that its keys
-    /// fit the entry: its last key is the entry's key, and its first comes
-    /// after the entry before's.
+    /// The data block of `index`'s entry: from the block cache, or read
+    /// and checked that its keys fit the entry: its last key is the
+    /// entry's key, and its first comes after the entry before's. A block
+    /// read is then kept in the block cache.
+    ///
+    /// A cached block was checked against the same entry when it was read:
+    /// the data blocks' handles follow one another, so each offset belongs
+    /// to one entry of the index.
     fn data_block(&self, index: &BlockCursor) -> Result<Arc<Block>, StorageError> {
         let handle = handle_in(index, Part::Index).map_err(|e| self.index_error(e))?;
+        let key = self.cached.as_ref().map(|cached| {
+            let key = BlockKey {
+                file: cached.file,
+                offset: handle.offset,
+            };
+            (&cached.cache, key)
+        });
+        if let Some(block) = key.and_then(|(cache, key)| cache.get(key)) {
+            return Ok(block);
+        }
+        let block = self.read_data_block(index, handle)?;
+        if let Some((cache, key)) = key {
+            cache.insert(key, &block);
+        }
+        Ok(block)
+    }
+
+    /// Reads the data block at `handle`, which `index`'s entry holds, and
+    /// checks that its keys fit the entry.
+    fn read_data_block(
+        &self,
+        index: &BlockCursor,
+        handle: BlockHandle,
+    ) -> Result<Arc<Block>, StorageError> {
         let block = self.file.read_entries(BlockKind::Data, handle)?;
         let error = |e| self.file.error(handle.offset, e);
         let mut cursor = BlockCursor::new(Arc::clone(&block));

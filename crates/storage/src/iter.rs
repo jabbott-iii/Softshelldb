@@ -45,6 +45,7 @@ use std::sync::Arc;
 use softshell_core::limits::Limits;
 use softshell_platform::vfs::Vfs;
 
+use crate::cache::Caches;
 use crate::error::StorageError;
 use crate::key::{InternalKey, Sequence};
 use crate::memtable::{self, MemTable};
@@ -183,24 +184,29 @@ impl fmt::Debug for KeyRange {
     }
 }
 
-/// The SST files of one database: where they are, and the limits to read
-/// them with.
+/// The SST files of one database: where they are, the limits to read them
+/// with, and the caches that keep them open and keep their blocks.
 #[derive(Clone, Copy)]
 pub(crate) struct Tables<'a> {
     pub(crate) vfs: &'a dyn Vfs,
     pub(crate) dir: &'a Path,
     pub(crate) limits: &'a Limits,
+    pub(crate) caches: &'a Caches,
 }
 
 impl Tables<'_> {
-    /// Opens `file`. There is no table cache until roadmap task M4.3, so
-    /// each read opens each file it reaches.
+    /// The reader of `file`, from the table cache, or opened and cached,
+    /// with its data blocks kept in the block cache.
     pub(crate) fn open(&self, file: &FileMeta) -> Result<Table, StorageError> {
-        Table::open(
-            self.vfs,
-            &self.dir.join(table_name(file.number)),
-            self.limits,
-        )
+        self.caches.table(file.number, |blocks| {
+            Table::open_cached(
+                self.vfs,
+                &self.dir.join(table_name(file.number)),
+                self.limits,
+                Arc::clone(blocks),
+                file.number,
+            )
+        })
     }
 }
 
@@ -260,9 +266,9 @@ pub(crate) fn get(
 /// [`StorageError::Limit`]. After an error, the iterator returns `None`.
 ///
 /// It borrows the storage and the snapshot. It opens each SST file as the
-/// walk reaches it, with no lock held, so it never blocks a commit or a
-/// flush. Its `Debug` shows no byte of a key or a value, so it is safe to
-/// log.
+/// walk reaches it, or takes it from the table cache, and holds no lock
+/// that a commit or a flush takes, so it never blocks one. Its `Debug`
+/// shows no byte of a key or a value, so it is safe to log.
 pub struct StorageIter<'a> {
     /// Each source and the version it returns next.
     heads: Vec<Head<'a>>,

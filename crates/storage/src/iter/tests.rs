@@ -30,6 +30,7 @@ use softshell_platform::vfs::OpKind;
 
 use super::*;
 use crate::batch::WriteBatch;
+use crate::db::StorageOptions;
 use crate::key::ValueKind;
 use crate::manifest::VersionEdit;
 use crate::sst::{TableOptions, TableWriter};
@@ -84,6 +85,8 @@ fn memtable(versions: &[Write]) -> MemTable {
 struct Fixture {
     vfs: MemVfs,
     limits: Limits,
+    /// Caches of the default sizes, which only this fixture's reads use.
+    caches: Caches,
     memtables: Vec<MemTable>,
     version: Arc<Version>,
     versions: Vec<Write>,
@@ -111,6 +114,7 @@ impl Fixture {
         Self {
             vfs,
             limits: Limits::default(),
+            caches: Caches::from_options(&StorageOptions::default()),
             memtables: memtables.iter().map(|written| memtable(written)).collect(),
             version: Arc::clone(set.current()),
             versions,
@@ -122,6 +126,7 @@ impl Fixture {
             vfs: &self.vfs,
             dir: dir(),
             limits: &self.limits,
+            caches: &self.caches,
         }
     }
 

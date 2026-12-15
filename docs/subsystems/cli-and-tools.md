@@ -145,9 +145,9 @@ passed`; a failing one ends with `== ci: <k> of 9 checks failed: <names>`.
 | `unsafe` | `[workspace.lints]` doesn't set `unsafe_code = "forbid"`; a member lacks `[lints] workspace = true`, sets lints of its own, or isn't on edition 2024; a crate root (the root of any target but a test, benchmark, or example) lacks `#![forbid(unsafe_code)]`; the `unsafe` keyword, `asm!`, `global_asm!`, or `naked_asm!` appears anywhere in a `.rs` file, including doc examples and the Markdown a crate includes as docs with `include_str!`, which the compiler's lint doesn't see; the `unsafe_code` lint is named anywhere but in a `deny` or `forbid` list; or a `#[path]` or `include!` names anything but a relative `.rs` file inside the crate |
 | `features` | A ticked task in `docs/roadmap.md` belongs to no feature in `docs/features.jsonc`, a feature's `ticked` list disagrees with the roadmap, a feature names a task the roadmap lacks or misses a field, or a roadmap line looks like a task but doesn't parse |
 | `fmt` | `cargo fmt --all --check` finds unformatted code |
-| `clippy` | `cargo clippy --workspace --all-targets --offline --locked -- -D warnings` warns |
-| `doc` | `cargo doc --workspace --no-deps --offline --locked` warns, with `RUSTDOCFLAGS="-D warnings"` |
-| `test` | `cargo test --workspace --offline --locked` fails |
+| `clippy` | `cargo clippy --workspace --all-targets --offline --locked -- -D warnings` warns, or, when a member declares a `dev` feature, the same command with `--features dev` warns |
+| `doc` | `cargo doc --workspace --no-deps --offline --locked` warns, with `RUSTDOCFLAGS="-D warnings"`, or, when a member declares a `dev` feature, the same command with `--features dev` warns |
+| `test` | `cargo test --workspace --offline --locked` fails, or, when a member declares a `dev` feature, the same command with `--features dev` fails; the second runs even when the first fails |
 
 `unsafe` uses a small Rust lexer of its own, so the word in a comment or a string doesn't count,
 and the word in a doc example does. Edition 2024 matters to it because that edition requires the
@@ -159,6 +159,16 @@ given.
 
 The five source checks skip `tests/fixtures/`, `fuzz/corpus/`, and `xtask/tests/fixtures/`, which
 hold data. The fixture workspaces of `xtask`'s own tests break the rules on purpose.
+
+`clippy`, `doc`, and `test` each run their command twice, the second time with `--features dev`,
+which turns on the `dev` feature of each member that declares one ("Feature flags" in
+`docs/01-architecture.md`). The first run checks the crates as they ship. The second lints and
+documents the code `dev` adds, as docs.rs documents a crate that lists `dev` in
+`[package.metadata.docs.rs]`, and runs the tests that need it, such as storage's
+`op_counts::memtable_insert_allocations`, which reads the memtable's node counts. The second
+commands came with M4.3, which added storage's `dev` feature. Each runs even when the first fails,
+but only when `cargo metadata` lists a member with a `dev` feature, because cargo rejects a
+feature that no member declares; the fixture workspaces of `xtask`'s tests have none.
 
 ## The fuzzer
 

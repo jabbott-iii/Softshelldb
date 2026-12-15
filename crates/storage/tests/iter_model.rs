@@ -68,9 +68,8 @@ struct Workload {
 }
 
 fn workload(rng: &mut Pcg32, size: u32) -> Workload {
-    // Each commit can make a level-0 file, and until a table cache comes
-    // with roadmap task M4.3 every read opens each file that overlaps its
-    // range, so the workloads stay small.
+    // Each commit can make a level-0 file, and each read may search every
+    // level-0 file that overlaps its range, so the workloads stay small.
     let count = size * 2;
     let steps = (0..count)
         .map(|_| Step {

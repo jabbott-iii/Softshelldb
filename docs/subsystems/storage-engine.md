@@ -39,7 +39,8 @@ both lean on `unsafe` code or memory-mapped files in practice, which ADR-0003 ru
 M3.1 built `key`, `error`, `batch`, and `wal`, M3.2 built `memtable`, M3.3 built `commit` and the
 write half of `db`, M3.4 built `sst` and `bloom`, M3.5 built `manifest`, `version`, the
 crate-private `tree` and `recovery`, and `Storage::flush`, M3.6 built `iter` and the read half
-of `db`, M4.1 built `compaction`, and M4.2 built the crate-private `backpressure`. The task column
+of `db`, M4.1 built `compaction`, M4.2 built the crate-private `backpressure`, and M4.3 built the
+crate-private `cache`. The task column
 names the task that builds each of the others.
 
 | Module | Provides | Task |
@@ -59,7 +60,7 @@ names the task that builds each of the others.
 | `iter` | `KeyRange`, `Direction`, and `StorageIter`: point reads, and merging, level, and bounded iterators, forward and reverse | M3.6 |
 | `compaction` | `BackgroundMode`, and the crate-private scores, picking, merging, output splitting, and compaction filters; the threads that run them live in `commit` | M4.1 |
 | `backpressure` (crate-private) | The slowdown and stall thresholds, their log lines, and the stall causes; `commit` applies them, and the tree waits | M4.2 |
-| `cache` | The sharded block cache and the table cache of open readers | M4.3 |
+| `cache` (crate-private) | The sharded block cache and the table cache of open readers | M4.3 |
 | `db` | `Storage`: open, write, read, iterate, flush, compact, checkpoint, check, stats, and close; `StorageOptions` and `StorageStats` | M3.3–M4.4 |
 
 ## The public interface
@@ -128,9 +129,9 @@ The code settles what the sketch left open:
   `background` is `BackgroundMode::Inline`, which starts neither.
 - **Options:** `StorageOptions` has `limits` and `memtable_bytes` from M3.3, `target_file_bytes`,
   `l1_target_bytes`, `l0_compaction_trigger`, `compaction_threads`, and `background` from M4.1,
-  and `max_immutable_memtables`, `l0_slowdown`, `l0_stop`, and `stall_timeout` from M4.2, with the
-  defaults "Options" lists. It is `#[non_exhaustive]`, so later tasks add the rest of "Options"
-  without breaking callers.
+  `max_immutable_memtables`, `l0_slowdown`, `l0_stop`, and `stall_timeout` from M4.2, and
+  `block_cache_bytes` and `max_open_files` from M4.3, with the defaults "Options" lists. It is
+  `#[non_exhaustive]`, so later tasks add the rest of "Options" without breaking callers.
 - **Batches and limits:** `append` and `write` take the `WriteBatch` by value. `append` refuses an
   empty batch, an `Interval` of zero, and any key or value longer than `StorageOptions::limits`
   allows, before it writes anything. A batch carries the limits it was made with, which can be
@@ -441,6 +442,10 @@ The code settles what the design above left open:
   changes in place the nodes that an earlier insert copied, and copies only the shared nodes left
   on its own path. Versions share their key and value bytes through an `Arc`, so copying a leaf copies at
   most 32 pointers, never the data.
+- **Counting nodes:** since M4.3, under the `dev` feature, the memtable counts the nodes its inserts
+  create, copies and added nodes alike, by comparing each node's address before and after
+  `Arc::make_mut`. `MemTable::node_counts` reports that count with the tree's node count and depth.
+  Without the feature, the counter holds nothing and counts nothing.
 - **Sequence order:** `apply` takes batches in sequence-number order only. A batch must start after
   the last number the memtable holds, or it is refused with `InvalidInput::SequenceNotAfter`; a gap
   is allowed. So no two versions in a memtable have the same internal key. An empty batch, or
@@ -771,8 +776,10 @@ The code settles what the list above left open:
   copied out. `iter` reads the first version of every source before it returns, so an error opening
   or reading a file then is its error. A later one is an item, after which the iterator returns
   `None`. `StorageIter` borrows the `Storage` and the `Snapshot`.
-- **No table cache yet:** each read opens each SST file it reaches with `Table::open`, which reads
-  the file's footer, index, filter, and properties blocks, until M4.3 adds the table cache.
+- **The caches:** in M3.6, each read opened each SST file it reached with `Table::open`, which
+  reads the file's footer, index, filter, and properties blocks. Since M4.3, a read takes the
+  file's reader from the table cache, and each data block from the block cache, and reads the file
+  only on a miss, as "Caches" describes.
 
 ## Compaction
 
@@ -912,13 +919,48 @@ The code settles what the table left open:
 
 ## Caches
 
-M4.3 builds this.
+Built in M4.3 as described here, in the crate-private `cache` module. The block cache saves the read,
+checksum, decompression, and entry checks of a data block that a read needs again, and the table
+cache saves the five reads that open a file (its footer, then its metaindex, index, filter, and
+properties blocks), which every point read and scan did once per file in M3.6.
 
 - **Block cache:** data blocks, after their checksum is verified and they are decompressed, keyed
   by file number and offset. It has 16 shards, each a least-recently-used (LRU) list that evicts
   the block unused for longest, and it charges each block by its size against `block_cache_bytes`.
 - **Table cache:** open SST readers with their index and filter blocks, at most `max_open_files`.
   Evicting a reader closes its file handle.
+
+The code settles what the list above left open:
+
+- **Shares and charges:** each shard holds at most `block_cache_bytes / 16`, rounded down, and a
+  block is charged the length of its contents after decompression. A block larger than its shard's
+  share isn't kept, so the blocks the cache holds never add up to more than `block_cache_bytes`
+  (invariant 10). The maps that index the blocks aren't charged. A key's shard comes from
+  `softshell_core::hash::FastHasher`, which spreads the blocks of one file over every shard.
+- **Recency:** each shard, and the table cache, orders its entries by their last use in a
+  `BTreeMap`, so a lookup or an insert takes time logarithmic in the number of entries, under that
+  shard's lock or the table cache's alone.
+- **Turning them off:** a `block_cache_bytes` of 0 turns the block cache off, and a
+  `max_open_files` of 0 the table cache, so every read reads each block, or opens each file, as in
+  M3.6.
+- **Who uses them:** reads and compactions open every SST file through the crate-private
+  `iter::Tables::open`, so both share the caches. A table opened there looks for each data block
+  in the block cache before it reads the file, and keeps each block it reads. A cached block was
+  checked against the index when it was read, and is returned without being checked again.
+  `Table::open` on its own, which tests and fuzz targets call, uses neither cache.
+- **Misses at once:** no lock is held while a file opens, so two reads that miss the table cache at
+  once may both open the file, and the cache keeps the second reader. A file that fails to open
+  isn't cached, so the next read tries again.
+- **Closing files:** evicting a reader drops the cache's handle, and the file closes once no read
+  or compaction still holds the reader. So `max_open_files` bounds the cache, and reads in progress
+  may hold more files open. `Tree::sweep` drops each file's reader from the table cache before it
+  deletes the file, so the cache never keeps a deleted file open. A deleted file's blocks stay in
+  the block cache until they are evicted; file numbers aren't reused while a database is open, so
+  no other file finds them.
+- **Locks:** the caches' locks come after every other lock, and nothing else is locked while one
+  is held. A lock that a panic poisoned makes its shard, or the table cache, miss and keep nothing,
+  so a read goes to the file instead of failing.
+- **Counters:** the block cache's hits and misses for `stats()` come with M4.4.
 
 ## Checkpoints, checks, and stats
 
@@ -972,7 +1014,7 @@ M4.4 builds this.
    never produces a sequence number at or below it.
 8. A read at a snapshot returns the same results before and after any flush or compaction.
 9. No file is deleted while a live `Version` lists it.
-10. Memory held by the block cache never exceeds `block_cache_bytes` plus one block per shard.
+10. The blocks the block cache holds never add up to more than `block_cache_bytes`.
 11. A point lookup of a present key, in a tree compacted into one level, reads at most one data
     block from disk; a lookup of an absent key usually reads none.
 
@@ -1007,8 +1049,9 @@ seeds from `fuzz/corpus/<target>/`.
 | 3, 5, 8 | `crates/storage/tests/reads.rs`: each snapshot reads as it was, before and after a flush; the writer view sees a commit before it is visible; a memtable waiting for its flush is read; reads go on after writes halt; a damaged file is `Corruption`, and a read that fails mid-walk ends the iterator | M3.6 |
 | 8 | The `iter` module's unit tests: reads over hand-built levels 1–6 against the model, a file outside the range never opened, a level that opens its next file only when the walk reaches it, and `KeyRange`'s bounds | M3.6 |
 | 8 | `memtable_model`: memtable inserts and snapshots against the model | M3.2 |
-| 10 | `block_cache_bound`: fills the cache past its size and checks the charge | M4.3 |
-| 11 | `op_counts`: see below | M4.3 |
+| 10 | `block_cache_bound`, in `src/cache/tests.rs`: inserts 2,000 blocks of random sizes, some larger than a shard's share, into a 64 KiB cache, and checks after each insert that no shard holds more than its share and that the charges add up | M4.3 |
+| — | The rest of `src/cache/tests.rs`: LRU order, replaced and removed entries, a capacity of 0, a poisoned shard, and the table cache's hits, bound, failed opens, and `forget_table`; and `crates/storage/tests/caches.rs`: reads the caches serve read nothing from the `Vfs`, options of 0 turn the caches off, and a file a compaction deletes leaves the table cache, at once or once the snapshot that pins it is gone | M4.3 |
+| 11 | `op_counts`, in `crates/storage/tests/op_counts.rs`: see below | M4.3 |
 
 M3.7 built `crash_points`, `corruption`, and `model_random_ops`. The code settles what the table
 left open:
@@ -1058,3 +1101,28 @@ they use `BackgroundMode::Inline`, a `MemVfs` that counts calls, and fixed seeds
   each insert creates (a plain counter, not an allocator hook, which would need `unsafe`), and an
   insert creates at most one node per tree level, plus one for each node it adds by splitting, as
   "The memtable" says.
+
+M4.3 built these in a module named `op_counts`, so `cargo test op_counts` selects them, over a
+`MemVfs` wrapper in `crates/storage/tests/counting/mod.rs` that counts the opens, reads, and bytes
+written of SST files. The code settles what the list left open:
+
+- **The database for reads:** 100,000 keys of 10 bytes with values of 16, compacted into one file
+  of one level. The block cache is off, so every data block a read needs comes from the `Vfs`, and
+  a full scan first puts every file in the table cache, so no read opens one. A lookup of a present
+  key then reads exactly one block, which the test asserts. It looks up every 7th key and the last,
+  which reaches every data block, because a lookup in a debug build checks a whole block.
+- **Absent keys:** the odd keys between the present ones, drawn from a fixed seed, so each falls in
+  the file's key range and its bloom filter decides.
+- **Entry size:** 37 bytes, an entry that shares no prefix with the key before it: three one-byte
+  lengths, the 18-byte internal key, and the value. No entry is larger, and a block's restart
+  offsets take less than the prefixes its other entries share, so each block holds at least
+  `block_bytes / 37` entries. Scans of 1 to 100,000 keys run in both directions.
+- **Write amplification:** 12,500 puts of 100 random bytes to keys drawn from 12,500, under the
+  default sizes scaled down 4,096 times (16 KiB memtables and files, and a 64 KiB level 1), then a
+  flush, so levels 1–3 hold data. The bytes appended to SST files are divided by the keys' and
+  values' bytes.
+- **Memtable nodes:** under `dev`, `MemTable::node_counts` reports the nodes inserts created, the
+  nodes in the tree, and its depth. With a snapshot that shares every node, an insert creates
+  exactly one copy per level plus one node for each node its splits add, and without one, only the
+  added nodes. The `test` check of `cargo xtask ci` runs the tests a second time with
+  `--features dev`, so CI runs this test too.

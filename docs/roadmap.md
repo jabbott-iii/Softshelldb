@@ -1394,7 +1394,7 @@ cache), and ADR-0016 (checksums and versioned formats).
       stop at the last, then resume once compaction catches up.
   - Verify: `cargo test -p softshell-storage --offline --locked` (expect every result `ok`)
 
-- [ ] **M4.3 — storage: the block cache and table cache**
+- [x] **M4.3 — storage: the block cache and table cache**
   - Note (from M3.2): 2026-12-05: `memtable_insert_allocations` in "Tests" in
     [`subsystems/storage-engine.md`](subsystems/storage-engine.md) now allows one node per tree
     level plus one for each node an insert adds by splitting. Its old bound, one node per level
@@ -1411,6 +1411,44 @@ cache), and ADR-0016 (checksums and versioned formats).
     compactions replaced once no version lists them; the cache must drop a deleted file's reader
     then, or it holds the file open. `compact_range` leaves a range's keys in one level, as
     `op_counts::point_lookup_present` expects.
+  - Note: 2026-12-15: built and verified on Linux x86_64 with rustc 1.100.1, in the new
+    crate-private `cache` module: `BlockCache`, 16 least-recently-used (LRU) shards of decompressed
+    data blocks, and `Caches`, which adds the table cache of open `Table` readers.
+    `StorageOptions` gains `block_cache_bytes` (64 MiB by default) and `max_open_files` (1,000 by
+    default), and 0 turns either cache off. `iter::Tables::open` takes each file from the table
+    cache, so reads and compactions share both caches, and `Tree::sweep` drops a file's reader
+    before it deletes the file. The notes in "Caches" in
+    [`subsystems/storage-engine.md`](subsystems/storage-engine.md) record how the code settles what
+    the design left open. One of them changes invariant 10: a block larger than its shard's
+    sixteenth of `block_cache_bytes` isn't kept, so the cache never holds more than
+    `block_cache_bytes`.
+  - Note: 2026-12-15: `block_cache_bound` and 16 other unit tests are in `src/cache/tests.rs`.
+    `block_cache_bound` inserts 2,000 blocks of 100–6,000 bytes into a 64 KiB cache, and checks
+    each shard and the total after every insert. `tests/caches.rs` (5 tests) counts a database's
+    file opens and reads with the caches on and off, and checks that a file a compaction deletes
+    leaves the table cache, even after a snapshot pinned it; both deletion tests fail without
+    `forget_table` in `Tree::sweep`. The `op_counts` tests are in `tests/op_counts.rs`, over
+    `tests/counting/mod.rs`, a `MemVfs` wrapper that counts the opens, reads, and bytes written of
+    SST files. The storage crate's 403 tests, doc tests included, pass, and 406 with
+    `--features dev`.
+  - Note: 2026-12-15: measured with the block cache off, so every block comes from the `Vfs`. Over
+    100,000 keys in one compacted file, a present key reads exactly 1 data block, and 78 of 10,000
+    absent keys (0.78%) read one, against the limit of 1.2%. A full scan reads 712 data blocks,
+    where its limit allows 905, and scans of 1 to 10,000 keys stay within theirs too.
+    `write_amplification` runs the spec's workload at 1/4096 of the default sizes: it wrote
+    8,347,401 bytes of SST files for 1,375,000 bytes put (6.07×), against the 15× budget. At 1/1024
+    of the default sizes it measured 7.29×. In a debug build the five tests take 6.1 s, 2.0 s,
+    3.5 s, 1.3 s, and 0.12 s.
+  - Note: 2026-12-15: the new `dev` feature in `crates/storage/Cargo.toml` adds
+    `MemTable::node_counts`, which `op_counts::memtable_insert_allocations` and
+    `memtable::tests::the_node_counts_match_the_tree` need. So that CI runs them on every runner,
+    as the M4 exit criteria ask, the `test` check of `cargo xtask ci` now runs the workspace's
+    tests a second time, with `--features dev`, whenever a member declares that feature, as
+    storage does. `clippy` and `doc` run a second time with it too, so CI lints and documents the
+    code `dev` adds, as docs.rs does. Both were the user's choice.
+  - Note: 2026-12-15: left for later: the block cache's hit and miss counters, which M4.4's stats
+    will report. `tests/iter_model.rs` keeps the small workloads M3.6 gave it, although the table cache
+    would now let them grow.
   - Depends: M3.6
   - Do:
     - Build the sharded block cache and the table cache, as "Caches" in
@@ -1448,6 +1486,10 @@ cache), and ADR-0016 (checksums and versioned formats).
     then `compaction_invariants`, in `src/compaction/tests.rs`, checks invariants 6, 7, and 9
     through test-only accessors: `Storage::tree`, `Snapshot::version`, and
     `Tree::compaction_state`.
+  - Note (from M4.3): 2026-12-15: count the block cache's hits and misses in
+    `cache::BlockCache::get`, which every data block lookup of a table opened through the caches
+    calls, under the lock of the block's shard. `tree::Tree` holds the `Caches`. A
+    `block_cache_bytes` of 0 makes every lookup a miss.
   - Depends: M4.1
   - Do:
     - Build `Storage::checkpoint`, `Storage::check`, `CheckReport`, and `StorageStats`, as
@@ -1460,6 +1502,11 @@ cache), and ADR-0016 (checksums and versioned formats).
   - Verify: `cargo test -p softshell-storage --offline --locked` (expect every result `ok`)
 
 - [ ] **M4.5 — bench + xtask: the benchmark harness and storage budgets**
+  - Note (from M4.3): 2026-12-15: `op_counts::write_amplification` runs the write-amplification
+    workload at 1/4096 of the default sizes and measured 6.07×, and 7.29× at 1/1024. More levels
+    hold data at a larger size, so the full-size benchmark may measure more. The point-read budget
+    for a key in the block cache needs `StorageOptions::block_cache_bytes` (64 MiB by default) to
+    hold the workload's blocks.
   - Depends: M4.2, M4.3
   - Do:
     - Build `softshell-bench` and `cargo xtask bench <filter>` with `--check`, as

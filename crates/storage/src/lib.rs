@@ -28,7 +28,8 @@
 //! newest value, or walk a range of keys in either direction, across every memtable and file.
 //! Leveled compaction merges the files level by level, in background threads or on the committing
 //! thread, and drops the versions no reader can see, including a dropped key prefix's. While the
-//! background threads fall behind, backpressure slows commits down, then stops them.
+//! background threads fall behind, backpressure slows commits down, then stops them. A block cache
+//! and a table cache keep the data blocks and the open files that reads need again.
 //!
 //! It depends on `softshell-core`, `softshell-platform`, whose `Vfs` trait is its only way to
 //! files, and `softshell-codec`, whose record framing the WAL uses. It contains no `unsafe` code.
@@ -52,7 +53,8 @@
 //!   internal-key order, in a persistent copy-on-write B-tree whose clones are snapshots.
 //!   [`memtable::MemTable::get`] finds a key's newest version at a sequence number, and
 //!   [`memtable::MemTable::range`] walks the versions of a range of user keys in either
-//!   direction.
+//!   direction. With the `dev` feature, `MemTable::node_counts` reports the tree's nodes and the
+//!   nodes its inserts created.
 //! - The write path: [`db::Storage`] creates a database and commits batches.
 //!   [`db::Storage::append`] numbers a commit and writes it to the WAL and the memtable, and its
 //!   [`commit::CommitTicket`] waits until the commit is durable, as its [`commit::SyncPolicy`]
@@ -66,6 +68,8 @@
 //! - Reads: [`db::Storage::get`] finds a key's value at a [`db::Snapshot`], and
 //!   [`db::Storage::iter`] walks the keys of an [`iter::KeyRange`] in the [`iter::Direction`] it is
 //!   given, as an [`iter::StorageIter`] that merges every memtable and SST file the snapshot pins.
+//!   [`db::StorageOptions::block_cache_bytes`] and [`db::StorageOptions::max_open_files`] size the
+//!   caches that keep checked data blocks and open SST files for reads and compactions.
 //! - Compaction: [`compaction::BackgroundMode`] says whether flushes and compactions run on
 //!   threads of their own or on the committing thread. [`db::Storage::compact_range`] compacts
 //!   every file that may hold a key of a range on the caller's thread, and
@@ -180,6 +184,9 @@
 //!   damaged file, it returns `None`.
 //! - Compaction filters live in memory only: register them again after each open, or a later
 //!   compaction keeps the versions they would have dropped.
+//! - Reads keep up to [`db::StorageOptions::block_cache_bytes`] of data blocks in memory, 64 MiB
+//!   by default, and up to [`db::StorageOptions::max_open_files`] SST files open, 1,000 by
+//!   default, besides the files that reads in progress hold. A value of 0 turns that cache off.
 //! - Under [`compaction::BackgroundMode::Threads`], a commit may wait, with no bound by default,
 //!   while compaction or the flush thread falls behind, and the commits behind it wait too. Set
 //!   [`db::StorageOptions::stall_timeout`] to bound the wait: a commit that runs out of time
@@ -192,6 +199,7 @@
 mod backpressure;
 pub mod batch;
 pub mod bloom;
+mod cache;
 pub mod commit;
 pub mod compaction;
 pub mod db;

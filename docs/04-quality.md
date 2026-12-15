@@ -20,7 +20,7 @@ each one; the ticks in [`roadmap.md`](roadmap.md) say which of those tasks are d
 | Corruption tests | `corruption` in `crates/storage/tests/` | `cargo test` | A flipped bit anywhere in a file going undetected | M3.7 |
 | Isolation tests | `crates/txn/tests/history.rs` | `cargo test` | A read transaction seeing anything but one committed state | M5.2 |
 | Format fixture tests | `tests/fixtures/<format>/v<N>/`, read by each format's tests | `cargo test` | A new version failing to read files an old version wrote | M2.1–M2.4, M3.1, M3.4, M3.5 |
-| Operation-count tests | `op_counts` in the `tests/` of storage, documents, and graph | `cargo test` | A slower algorithm: more blocks read per lookup, more keys scanned per query | M4.3, M6.5, M7.2 |
+| Operation-count tests | `op_counts` in the `tests/` of storage, documents, and graph | `cargo test`; storage's `memtable_insert_allocations` only with `--features dev` | A slower algorithm: more blocks read per lookup, more keys scanned per query | M4.3, M6.5, M7.2 |
 | End-to-end tests | `crates/cli/tests/` | `cargo test` | Mistakes in how the parts fit, by running the built `softshell` binary with real arguments | M4.6, M6.7, M7.5 |
 | Fuzz smoke | `cargo xtask fuzz-smoke` over the targets in `fuzz/` | CI, time-boxed | Panics and hangs in every decoder, and wrong answers where a target can check its own | M0.7, then each decoder's task |
 | Benchmarks | `softshell-bench` through `cargo xtask bench` | The reference machine | A missed budget in `docs/00-overview.md` | M4.5, M5.3, M6.5, M7.2 |
@@ -67,9 +67,9 @@ even after one fails and names the failed ones at the end.
 | Check | Fails when | Task |
 | :- | :- | :- |
 | `fmt` | `cargo fmt --all --check` finds unformatted code | M0.6 |
-| `clippy` | `cargo clippy --workspace --all-targets --offline --locked -- -D warnings` warns | M0.6 |
-| `test` | `cargo test --workspace --offline --locked` fails | M0.6 |
-| `doc` | `cargo doc --workspace --no-deps --offline --locked` warns, with `RUSTDOCFLAGS="-D warnings"` | M0.6 |
+| `clippy` | `cargo clippy --workspace --all-targets --offline --locked -- -D warnings` warns, or the same with `--features dev`, run when a member declares `dev` | M0.6; `--features dev` since M4.3 |
+| `test` | `cargo test --workspace --offline --locked` fails, or the same with `--features dev`, run when a member declares `dev` | M0.6; `--features dev` since M4.3 |
+| `doc` | `cargo doc --workspace --no-deps --offline --locked` warns, with `RUSTDOCFLAGS="-D warnings"`, or the same with `--features dev`, run when a member declares `dev` | M0.6; `--features dev` since M4.3 |
 | `deps` | `Cargo.lock` or a manifest names a package from outside the workspace (ADR-0002) | M0.6 |
 | `layers` | A crate depends on a workspace crate its row of the dependency matrix doesn't allow (ADR-0005) | M0.6 |
 | `headers` | A source file lacks the Apache-2.0 header (ADR-0004) | M0.6 |

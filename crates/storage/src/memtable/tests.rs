@@ -639,6 +639,44 @@ fn an_insert_copies_only_the_path_that_a_snapshot_shares() {
     assert!(branch_splits > 0);
 }
 
+#[cfg(feature = "dev")]
+#[test]
+fn the_node_counts_match_the_tree() {
+    let mut memtable = MemTable::new();
+    let mut created = 0;
+    for n in 0..3_000_u32 {
+        // Every other insert has a snapshot to copy its path from.
+        let snapshot = (n % 2 == 0).then(|| memtable.clone());
+        let old = node_addresses(&memtable);
+        let before = memtable.node_counts();
+        // Keys in a scrambled order, so inserts land all over the tree.
+        apply(
+            &mut memtable,
+            &[(&n.wrapping_mul(2_654_435_761).to_be_bytes(), Some(b"v"))],
+        );
+        let after = memtable.node_counts();
+        let shape = check_tree(&memtable);
+        assert_eq!(
+            (usize::try_from(after.nodes).unwrap(), after.depth),
+            (shape.nodes, shape.depth),
+            "insert {n}"
+        );
+        let new = node_addresses(&memtable).difference(&old).count();
+        assert_eq!(
+            usize::try_from(after.created - before.created).unwrap(),
+            new,
+            "insert {n}"
+        );
+        created += new;
+        drop(snapshot);
+    }
+    assert_eq!(
+        memtable.node_counts().created,
+        u64::try_from(created).unwrap()
+    );
+    assert_eq!(memtable.node_counts().depth, 3);
+}
+
 #[test]
 fn an_insert_with_no_snapshot_changes_nodes_in_place() {
     let mut memtable = MemTable::new();

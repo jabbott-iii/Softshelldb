@@ -69,6 +69,7 @@ fn tree(rotate_bytes: u64) -> (Arc<dyn Vfs>, Tree) {
         segment,
         rotate_bytes,
         Settings::from_options(&StorageOptions::default()),
+        Caches::from_options(&StorageOptions::default()),
     );
     (vfs, tree)
 }

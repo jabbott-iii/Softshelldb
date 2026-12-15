@@ -22,3 +22,15 @@ softshell-codec.workspace = true
 # `FaultVfs`, to check what a crash leaves of a WAL segment ("Feature flags"
 # in docs/01-architecture.md: a feature only through a dev-dependency).
 softshell-platform = { workspace = true, features = ["fault-injection"] }
+
+[features]
+# Checks and counters for the engine's own tests: today the memtable's node
+# counts (`MemTable::node_counts`). A crate turns it on only through a
+# dev-dependency or its own `[features]` table, so no release build
+# includes it ("Feature flags" in docs/01-architecture.md).
+dev = []
+
+# docs.rs builds without features by default, which would leave the items
+# that `dev` adds out of the API reference.
+[package.metadata.docs.rs]
+features = ["dev"]

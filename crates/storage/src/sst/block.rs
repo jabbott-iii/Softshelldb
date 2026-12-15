@@ -341,6 +341,12 @@ impl Block {
         self.kind
     }
 
+    /// The size of the block's contents, after decompression: what the
+    /// block cache charges for it.
+    pub(crate) const fn size(&self) -> usize {
+        self.contents.len()
+    }
+
     /// The offset of restart point `index`.
     fn restart_offset(&self, index: usize) -> Result<usize, SstError> {
         let at = index

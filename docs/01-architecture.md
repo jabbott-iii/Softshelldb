@@ -199,12 +199,12 @@ see until it is dropped, and compaction keeps them.
 | Maintenance (one, in the facade) | Removing dropped keyspaces and collecting stats | Short write transactions, like any caller |
 
 - Lock order, outermost first: writer lock, commit queue, flush lock, version set, then one of the
-  memtable publish, the commit progress, and the snapshot list, then block cache shard. No lock is
-  held across a file read or write, except two. The commit queue is held across the WAL append, and
-  across a memtable switch, which syncs the old WAL segment and creates the new one. The flush lock
-  is held across a flush's file writes, a compaction's manifest edit, and a manifest rotation's
-  file writes; no commit and no reader takes it. A compaction writes its new SST files with no
-  lock held.
+  memtable publish, the commit progress, and the snapshot list, then one block cache shard or the
+  table cache, which are never held together. No lock is held across a file read or write, except
+  two. The commit queue is held across the WAL append, and across a memtable switch, which syncs
+  the old WAL segment and creates the new one. The flush lock is held across a flush's file
+  writes, a compaction's manifest edit, and a manifest rotation's file writes; no commit and no
+  reader takes it. A compaction writes its new SST files with no lock held.
 - A commit that backpressure holds back, under `BackgroundMode::Threads`, waits with the commit
   queue held: 1 ms for a slowdown, or until compaction or the flush thread signals a `Condvar`
   for a stall. So the commits behind it wait too, and readers never wait for it ("Backpressure"

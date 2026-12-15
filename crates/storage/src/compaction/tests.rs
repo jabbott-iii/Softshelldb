@@ -31,6 +31,7 @@ use softshell_platform::vfs::Vfs;
 
 use super::*;
 use crate::batch::WriteBatch;
+use crate::cache::Caches;
 use crate::commit::SyncPolicy;
 use crate::db::{Snapshot, Storage};
 use crate::manifest::VersionEdit;
@@ -630,11 +631,16 @@ fn table(vfs: &dyn Vfs, number: u64, versions: &[Entry<'_>]) -> Arc<FileMeta> {
 /// Default limits that live as long as the test.
 static LIMITS: std::sync::LazyLock<Limits> = std::sync::LazyLock::new(Limits::default);
 
+/// Caches turned off, because tests running at once give their files the
+/// same numbers, and one test's cached file would serve another's read.
+static NO_CACHES: std::sync::LazyLock<Caches> = std::sync::LazyLock::new(|| Caches::new(0, 0));
+
 fn tables(vfs: &dyn Vfs) -> Tables<'_> {
     Tables {
         vfs,
         dir: dir(),
         limits: &LIMITS,
+        caches: &NO_CACHES,
     }
 }
 

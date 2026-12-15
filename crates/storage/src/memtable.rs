@@ -99,6 +99,8 @@ pub struct MemTable {
     data_bytes: usize,
     /// The sequence number of the last version applied.
     last_sequence: Sequence,
+    /// The nodes inserts created, under the `dev` feature.
+    counter: Counter,
 }
 
 impl MemTable {
@@ -110,6 +112,7 @@ impl MemTable {
             len: 0,
             data_bytes: 0,
             last_sequence: Sequence::ZERO,
+            counter: Counter::new(),
         }
     }
 
@@ -289,16 +292,133 @@ impl MemTable {
         self.last_sequence
     }
 
+    /// What the tree's nodes count: the nodes every insert so far created,
+    /// the nodes in the tree, and its depth. Available with the `dev`
+    /// feature only.
+    ///
+    /// An insert creates at most one node per level of the tree, plus one
+    /// for each node it adds: it copies each node on its path that a
+    /// snapshot shares, and a split adds its right half, and a new root
+    /// when the root splits.
+    ///
+    /// ```
+    /// use softshell_core::limits::Limits;
+    /// use softshell_storage::batch::WriteBatch;
+    /// use softshell_storage::key::Sequence;
+    /// use softshell_storage::memtable::MemTable;
+    ///
+    /// let mut memtable = MemTable::new();
+    /// let mut batch = WriteBatch::new(1024, &Limits::default());
+    /// batch.put(b"tide", b"high")?;
+    /// memtable.apply(Sequence::new(1).ok_or("out of range")?, &batch)?;
+    /// let before = memtable.node_counts();
+    ///
+    /// // With a snapshot holding the root, the next insert copies it.
+    /// let snapshot = memtable.clone();
+    /// memtable.apply(Sequence::new(2).ok_or("out of range")?, &batch)?;
+    /// let after = memtable.node_counts();
+    /// assert_eq!(after.created - before.created, 1);
+    /// assert_eq!((after.nodes, after.depth), (1, 1));
+    /// assert_eq!(snapshot.len(), 1);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    #[cfg(feature = "dev")]
+    #[must_use]
+    pub fn node_counts(&self) -> NodeCounts {
+        let mut depth: usize = 1;
+        let mut node = &*self.root;
+        while let Node::Branch { children, .. } = node {
+            depth = depth.saturating_add(1);
+            node = child(children, 0);
+        }
+        NodeCounts {
+            created: self.counter.created,
+            nodes: self.counter.nodes,
+            depth,
+        }
+    }
+
     /// Inserts `version`, making a new root when the old one splits.
     fn insert(&mut self, version: Arc<Stored>) {
-        if let Some(Split { separator, right }) = Arc::make_mut(&mut self.root).insert(version) {
+        let root = make_mut(&mut self.root, &mut self.counter);
+        if let Some(Split { separator, right }) = root.insert(version, &mut self.counter) {
             let left = Arc::clone(&self.root);
             self.root = Arc::new(Node::Branch {
                 separators: vec![separator],
                 children: vec![left, right],
             });
+            self.counter.added();
         }
     }
+}
+
+/// What the nodes of a [`MemTable`]'s tree count, from
+/// [`MemTable::node_counts`]. Available with the `dev` feature only.
+#[cfg(feature = "dev")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub struct NodeCounts {
+    /// The nodes that every insert into this memtable, or into the
+    /// memtable it was cloned from, created: copies of the nodes a snapshot
+    /// shared, the halves that splits added, and new roots.
+    pub created: u64,
+    /// The nodes in the tree.
+    pub nodes: u64,
+    /// The levels of the tree: 1 while the root is a leaf.
+    pub depth: usize,
+}
+
+/// The nodes inserts create, counted under the `dev` feature only. Without
+/// it, this holds and counts nothing, so release builds don't pay for it.
+#[derive(Clone, Copy)]
+struct Counter {
+    /// Every node created: copies and added nodes.
+    #[cfg(feature = "dev")]
+    created: u64,
+    /// The nodes in the tree.
+    #[cfg(feature = "dev")]
+    nodes: u64,
+}
+
+impl Counter {
+    /// The count of a new memtable, whose tree is one empty leaf.
+    const fn new() -> Self {
+        Self {
+            #[cfg(feature = "dev")]
+            created: 0,
+            #[cfg(feature = "dev")]
+            nodes: 1,
+        }
+    }
+
+    /// Counts a copy of a node that a snapshot shared.
+    fn copied(&mut self) {
+        #[cfg(feature = "dev")]
+        {
+            self.created = self.created.saturating_add(1);
+        }
+    }
+
+    /// Counts a node the tree gained: the right half of a split, or a new
+    /// root.
+    fn added(&mut self) {
+        #[cfg(feature = "dev")]
+        {
+            self.created = self.created.saturating_add(1);
+            self.nodes = self.nodes.saturating_add(1);
+        }
+    }
+}
+
+/// The node `node` points to, to change it: copied first, which `counter`
+/// counts, when a snapshot shares it.
+fn make_mut<'a>(node: &'a mut Arc<Node>, counter: &mut Counter) -> &'a mut Node {
+    let before = Arc::as_ptr(node);
+    let node = Arc::make_mut(node);
+    if !std::ptr::eq(before, &*node) {
+        counter.copied();
+    }
+    node
 }
 
 impl Default for MemTable {
@@ -512,8 +632,9 @@ struct Split {
 impl Node {
     /// Inserts `version` under this node, copying each node on the way
     /// down that a snapshot shares, and returns the split this node made
-    /// when it passed [`MAX_ENTRIES`].
-    fn insert(&mut self, version: Arc<Stored>) -> Option<Split> {
+    /// when it passed [`MAX_ENTRIES`]. `counter` counts the nodes it
+    /// creates.
+    fn insert(&mut self, version: Arc<Stored>, counter: &mut Counter) -> Option<Split> {
         match self {
             Self::Leaf(versions) => {
                 let at = versions.partition_point(|old| old.key < version.key);
@@ -527,6 +648,7 @@ impl Node {
                         .first()
                         .expect("the right half of a leaf that split holds 17 versions"),
                 );
+                counter.added();
                 Some(Split {
                     separator,
                     right: Arc::new(Self::Leaf(right)),
@@ -538,7 +660,8 @@ impl Node {
             } => {
                 let at = separators.partition_point(|separator| separator.key < version.key);
                 let child = children.get_mut(at).expect(ONE_MORE_CHILD);
-                let Split { separator, right } = Arc::make_mut(child).insert(version)?;
+                let Split { separator, right } =
+                    make_mut(child, counter).insert(version, counter)?;
                 separators.insert(at, separator);
                 children.insert(at.saturating_add(1), right);
                 if children.len() <= MAX_ENTRIES {
@@ -553,6 +676,7 @@ impl Node {
                 let separator = separators
                     .pop()
                     .expect("the left half of a branch that split holds 16 separators");
+                counter.added();
                 Some(Split {
                     separator,
                     right: Arc::new(Self::Branch {

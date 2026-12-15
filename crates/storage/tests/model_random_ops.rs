@@ -119,9 +119,9 @@ fn pick<T: Copy>(rng: &mut Pcg32, from: &[T]) -> T {
 }
 
 fn workload(rng: &mut Pcg32, size: u32) -> Workload {
-    // Each reopen flushes the WAL to a level-0 file, and until a table
-    // cache comes with roadmap task M4.3 every read opens each file that
-    // overlaps its range, so the workloads stay small.
+    // Each reopen flushes the WAL to a level-0 file, and each read may
+    // search every level-0 file that overlaps its range, so the workloads
+    // stay small.
     let count = size + 8;
     let ops = (0..count)
         .map(|_| match rng.range(0..21) {

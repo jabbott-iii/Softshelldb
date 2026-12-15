@@ -35,6 +35,7 @@ use softshell_platform::error::VfsErrorKind;
 use softshell_platform::vfs::{FileLock, Vfs};
 
 use crate::batch::WriteBatch;
+use crate::cache::Caches;
 use crate::commit::{CommitTicket, Shared, SyncPolicy};
 use crate::compaction::{BackgroundMode, Settings};
 use crate::error::StorageError;
@@ -77,6 +78,13 @@ pub struct StorageOptions {
     /// waits for every flush itself. Applies under
     /// [`BackgroundMode::Threads`] only. Default: 2.
     pub max_immutable_memtables: NonZeroUsize,
+    /// The bytes of data blocks the block cache keeps, already checked and
+    /// decompressed, so a read that needs one again doesn't read the file.
+    /// The cache has 16 shards, which each keep an equal share, and a
+    /// block larger than its shard's share isn't kept, so the cache never
+    /// holds more than this. Each block is charged the size of its
+    /// contents. 0 turns the cache off. Default: 64 MiB.
+    pub block_cache_bytes: usize,
     /// The size at which a compaction starts a new file: once the file it
     /// writes holds this many bytes of finished data blocks, the next user
     /// key goes to a new file. One key's versions never span two files of
@@ -118,6 +126,13 @@ pub struct StorageOptions {
     /// Where flushes and compactions run. Default:
     /// [`BackgroundMode::Threads`].
     pub background: BackgroundMode,
+    /// The most SST files the table cache keeps open, each with its index
+    /// and filter blocks in memory, so a read doesn't open a file again.
+    /// Past it, the file unused for longest leaves the cache, and closes
+    /// once no read is using it. Reads and compactions in progress may hold
+    /// more files open. 0 turns the cache off, so each read opens each file
+    /// it reaches. Default: 1,000.
+    pub max_open_files: usize,
 }
 
 impl Default for StorageOptions {
@@ -127,6 +142,7 @@ impl Default for StorageOptions {
             limits: Limits::default(),
             memtable_bytes: 64 * 1024 * 1024,
             max_immutable_memtables: NonZeroUsize::new(2).unwrap_or(NonZeroUsize::MIN),
+            block_cache_bytes: 64 * 1024 * 1024,
             target_file_bytes: 64 * 1024 * 1024,
             l1_target_bytes: NonZeroU64::new(256 * 1024 * 1024).unwrap_or(NonZeroU64::MIN),
             l0_compaction_trigger: NonZeroUsize::new(4).unwrap_or(NonZeroUsize::MIN),
@@ -136,6 +152,7 @@ impl Default for StorageOptions {
             compaction_threads: NonZeroUsize::new((cores / 2).clamp(1, 4))
                 .unwrap_or(NonZeroUsize::MIN),
             background: BackgroundMode::Threads,
+            max_open_files: 1000,
         }
     }
 }
@@ -315,6 +332,7 @@ impl Storage {
             recovered.wal.number(),
             ROTATE_BYTES,
             Settings::from_options(&options),
+            Caches::from_options(&options),
         );
         let shared = Arc::new(Shared::new(
             tree,

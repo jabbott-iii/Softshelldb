@@ -19,6 +19,7 @@ use softshell_platform::mem::MemVfs;
 use softshell_platform::vfs::Vfs;
 
 use super::*;
+use crate::cache::Caches;
 use crate::compaction::Settings;
 use crate::db::StorageOptions;
 use crate::manifest::{ManifestWriter, ROTATE_BYTES};
@@ -76,6 +77,7 @@ fn shared() -> Arc<Shared> {
         segment,
         ROTATE_BYTES,
         Settings::from_options(&StorageOptions::default()),
+        Caches::from_options(&StorageOptions::default()),
     );
     // No background thread starts, and nothing runs inline.
     let options = StorageOptions {
