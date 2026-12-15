@@ -331,6 +331,13 @@ pub enum CorruptionDetail {
     /// database was created; or the WAL segment the manifest's log number
     /// names when a later segment shows that it was created.
     MissingFile,
+    /// The file reads as its format says, but isn't what the files that
+    /// name it record, as [`Storage::check`](crate::db::Storage::check)
+    /// finds: an SST file whose size, key range, or sequence range isn't
+    /// what the manifest lists for it, or a manifest, the one `CURRENT`
+    /// names, whose edits don't build the version that the open engine
+    /// reads. The file was replaced, or the record of it is wrong.
+    DiffersFromManifest,
 }
 
 impl CorruptionDetail {
@@ -350,7 +357,8 @@ impl CorruptionDetail {
             | Self::WrongSegment { .. }
             | Self::SequenceGap { .. }
             | Self::BadChecksum
-            | Self::MissingFile => None,
+            | Self::MissingFile
+            | Self::DiffersFromManifest => None,
         }
     }
 }
@@ -407,6 +415,9 @@ impl fmt::Display for CorruptionDetail {
             Self::Current(_) => f.write_str("the CURRENT file isn't valid"),
             Self::Manifest(_) => f.write_str("the manifest isn't valid there"),
             Self::MissingFile => f.write_str("the file is missing, and the database needs it"),
+            Self::DiffersFromManifest => f.write_str(
+                "the file isn't what the manifest records: its size, keys, or sequence numbers differ",
+            ),
         }
     }
 }
@@ -457,6 +468,10 @@ pub enum InvalidInput {
     /// An SST file was finished with no entries. Every SST holds at least
     /// one, so its smallest and largest keys exist.
     EmptyTable,
+    /// A checkpoint's destination holds files or directories. A checkpoint
+    /// writes only into an empty or missing directory, so it never mixes
+    /// its files with another database's.
+    DestinationNotEmpty,
 }
 
 impl fmt::Display for InvalidInput {
@@ -481,6 +496,9 @@ impl fmt::Display for InvalidInput {
                 "an SST entry whose key doesn't come after the key of the entry before it",
             ),
             Self::EmptyTable => f.write_str("an SST file with no entries"),
+            Self::DestinationNotEmpty => {
+                f.write_str("the checkpoint's destination isn't an empty directory")
+            }
         }
     }
 }

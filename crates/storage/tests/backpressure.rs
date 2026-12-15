@@ -177,6 +177,20 @@ fn value(storage: &Storage, key: &str) -> Option<String> {
         .map(|value| String::from_utf8(value).expect("the tests write UTF-8 values"))
 }
 
+/// The backpressure counters of `stats`: slowed commits, compaction
+/// stalls, flush stalls, and the time stalls and slowdowns took.
+fn backpressure(stats: &StorageStats) -> (u64, u64, u64, Duration) {
+    (
+        stats.slowed_commits,
+        stats.compaction_stalls,
+        stats.flush_stalls,
+        stats.stall_time,
+    )
+}
+
+/// The backpressure counters while nothing has held a commit back.
+const NONE_HELD_BACK: (u64, u64, u64, Duration) = (0, 0, 0, Duration::ZERO);
+
 #[test]
 fn commits_slow_down_then_stop_as_level_0_grows_and_resume_once_compaction_catches_up() {
     let vfs = fault_vfs();
@@ -186,7 +200,7 @@ fn commits_slow_down_then_stop_as_level_0_grows_and_resume_once_compaction_catch
 
     // Below `l0_slowdown`, nothing holds a commit back.
     flush_file(&storage, 3);
-    assert_eq!(storage.stats(), StorageStats::default());
+    assert_eq!(backpressure(&storage.stats()), NONE_HELD_BACK);
 
     // At `l0_slowdown`, 3 files, each commit waits 1 ms.
     let started = Instant::now();
@@ -281,7 +295,7 @@ fn a_switch_waits_for_a_flush_once_max_immutable_memtables_wait() {
 
     // One memtable waits for the held flush, so a second may queue.
     commit(&storage, &[("c", "3")]).expect("a second memtable may wait");
-    assert_eq!(storage.stats(), StorageStats::default());
+    assert_eq!(backpressure(&storage.stats()), NONE_HELD_BACK);
 
     // Two wait, so the next switch waits, and nothing is written meanwhile.
     let before = storage.writer_view().sequence();
@@ -423,7 +437,7 @@ fn level_0_thresholds_below_the_trigger_act_as_the_trigger() {
     let (written, entries) = join("a commit stopped below the trigger", writer);
     written.expect("the commit succeeds");
     assert_eq!(info(entries), Vec::<String>::new());
-    assert_eq!(storage.stats(), StorageStats::default());
+    assert_eq!(backpressure(&storage.stats()), NONE_HELD_BACK);
 }
 
 #[test]
@@ -459,7 +473,7 @@ fn inline_commits_are_never_held_back() {
         })
     };
     join("an inline commit stopped", writer).expect("every commit succeeds");
-    assert_eq!(storage.stats(), StorageStats::default());
+    assert_eq!(backpressure(&storage.stats()), NONE_HELD_BACK);
     assert_eq!(value(&storage, "a").as_deref(), Some("3"));
     assert_eq!(value(&storage, "o").as_deref(), Some("3"));
 }

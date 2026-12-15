@@ -28,8 +28,9 @@
 //! Run with `--verify`, it reopens the database the kill left and checks
 //! that it holds exactly the workload's state after the last acknowledged
 //! commit or the one after it, which may have been durable before its
-//! acknowledgment was printed. Then it checks that the database takes a
-//! new commit and keeps it across a reopen.
+//! acknowledgment was printed, and that `Storage::check` finds no problem
+//! in its files. Then it checks that the database takes a new commit and
+//! keeps it across a reopen.
 //!
 //! Its design is in "Crash runs" in `docs/subsystems/cli-and-tools.md`.
 
@@ -52,6 +53,7 @@ use softshell_core::limits::Limits;
 use softshell_platform::os::OsVfs;
 use softshell_platform::vfs::Vfs;
 use softshell_storage::batch::WriteBatch;
+use softshell_storage::check::CheckReport;
 use softshell_storage::commit::SyncPolicy;
 use softshell_storage::compaction::BackgroundMode;
 use softshell_storage::db::{Snapshot, Storage, StorageOptions};
@@ -299,12 +301,24 @@ fn verify(vfs: &Arc<dyn Vfs>, dir: &Path, seed: u64, acked: u64) -> Result<Strin
         }
     }
     compare(&db, &at, &model)?;
+    sound(&db.check())?;
     drop(at);
     let added = keeps_a_new_commit(vfs, db, dir)?;
     Ok(format!(
         "verified: recovered through sequence {recovered}, acknowledged through {acked}; \
          a new commit at {added} survived a reopen"
     ))
+}
+
+/// Checks that `report`, of the recovered database, holds no problem.
+fn sound(report: &CheckReport) -> Result<(), Failure> {
+    if report.is_sound() {
+        Ok(())
+    } else {
+        Err(Failure::Wrong(format!(
+            "the check of the recovered database found problems: {report}"
+        )))
+    }
 }
 
 /// Checks that `db` at `at` holds exactly `model`'s keys and values: in a
@@ -777,6 +791,19 @@ mod tests {
                 length + 1
             )
         );
+    }
+
+    #[test]
+    fn verify_fails_on_a_problem_the_check_reports() {
+        assert!(sound(&CheckReport::default()).is_ok());
+        let mut report = CheckReport::default();
+        report.problems.push(StorageError::Corruption {
+            file: dir().join("000007.sst"),
+            offset: 0,
+            detail: softshell_storage::error::CorruptionDetail::MissingFile,
+        });
+        let expected = format!("the check of the recovered database found problems: {report}");
+        assert_eq!(wrong(sound(&report).map(|()| String::new())), expected);
     }
 
     #[test]

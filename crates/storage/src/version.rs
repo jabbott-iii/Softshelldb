@@ -160,6 +160,14 @@ impl Version {
         })
     }
 
+    /// A version with `levels` as they are, which may break the level
+    /// invariants that [`VersionSet::apply`] keeps, for tests of the checks
+    /// that find such a version.
+    #[cfg(test)]
+    pub(crate) const fn from_levels(levels: [Vec<Arc<FileMeta>>; LEVELS]) -> Self {
+        Self { levels }
+    }
+
     /// The number of live files at every level together.
     #[must_use]
     pub fn file_count(&self) -> usize {

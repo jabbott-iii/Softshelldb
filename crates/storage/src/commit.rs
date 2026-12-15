@@ -59,6 +59,7 @@ mod tests;
 use std::collections::{BTreeSet, VecDeque};
 use std::fmt;
 use std::num::NonZeroUsize;
+use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -71,7 +72,7 @@ use softshell_platform::vfs::WritableFile;
 use crate::backpressure::{self, Cause, Rules, SLOWDOWN, Stall};
 use crate::batch::WriteBatch;
 use crate::compaction::BackgroundMode;
-use crate::db::{StorageOptions, StorageStats};
+use crate::db::{SYNC_BUCKETS, StorageOptions, StorageStats};
 use crate::error::{InvalidInput, Measure, StorageError};
 use crate::iter::KeyRange;
 use crate::key::Sequence;
@@ -244,6 +245,66 @@ struct Progress {
     halted: bool,
     /// The syncer thread must return.
     stopping: bool,
+    /// What the commits and syncs have done since open.
+    counts: CommitCounts,
+}
+
+/// What the commits and WAL syncs have done since open, for
+/// [`Storage::stats`](crate::db::Storage::stats).
+#[derive(Clone, Copy, Debug, Default)]
+struct CommitCounts {
+    /// The commits appended.
+    commits: u64,
+    /// The commits that the last successful sync covered, counted from
+    /// open: every commit up to it is durable.
+    synced_commits: u64,
+    /// The bytes of the keys and values the commits wrote.
+    user_bytes: u64,
+    /// The successful WAL syncs.
+    wal_syncs: u64,
+    /// How many commits each sync made durable, by power of two.
+    commits_per_sync: [u64; SYNC_BUCKETS],
+}
+
+impl CommitCounts {
+    /// Counts the appended commit `batch`. Called with the commit's
+    /// `register`, under the same lock, so a sync that covers the commit
+    /// counts it.
+    fn committed(&mut self, batch: &WriteBatch) {
+        self.commits = self.commits.saturating_add(1);
+        self.user_bytes = self.user_bytes.saturating_add(user_bytes(batch));
+    }
+
+    /// Counts a successful sync that covered every commit up to the
+    /// `commits`th since open.
+    fn synced(&mut self, commits: u64) {
+        let covered = commits.saturating_sub(self.synced_commits);
+        self.synced_commits = self.synced_commits.max(commits);
+        self.wal_syncs = self.wal_syncs.saturating_add(1);
+        if let Some(bucket) = self.commits_per_sync.get_mut(sync_bucket(covered)) {
+            *bucket = bucket.saturating_add(1);
+        }
+    }
+}
+
+/// The bytes of `batch`'s keys and values: each put's key and value, and
+/// each delete's key, as [`StorageStats::user_bytes`] counts them.
+fn user_bytes(batch: &WriteBatch) -> u64 {
+    batch.iter().fold(0_u64, |sum, op| {
+        let len = op
+            .key()
+            .len()
+            .saturating_add(op.value().map_or(0, <[u8]>::len));
+        sum.saturating_add(u64::try_from(len).unwrap_or(u64::MAX))
+    })
+}
+
+/// The bucket of [`StorageStats::commits_per_sync`] that a sync of
+/// `commits` commits falls in: `floor(log2(commits))`, the last bucket for
+/// more, and the first for 0, which no sync covers.
+fn sync_bucket(commits: u64) -> usize {
+    let log = usize::try_from(commits.max(1).ilog2()).unwrap_or(usize::MAX);
+    log.min(SYNC_BUCKETS.saturating_sub(1))
 }
 
 /// A commit that isn't visible yet.
@@ -288,6 +349,7 @@ impl Shared {
                 deadline: None,
                 halted: false,
                 stopping: false,
+                counts: CommitCounts::default(),
             }),
             changed: Condvar::new(),
             syncer_wake: Condvar::new(),
@@ -368,7 +430,10 @@ impl Shared {
         queue.last = last;
         // Registered under the queue's lock, so commits are pending in
         // commit order.
-        let wake_syncer = lock(&self.progress)?.register(last, policy, Instant::now());
+        let mut progress = lock(&self.progress)?;
+        progress.counts.committed(batch);
+        let wake_syncer = progress.register(last, policy, Instant::now());
+        drop(progress);
         drop(queue);
         if wake_syncer {
             self.syncer_wake.notify_all();
@@ -388,10 +453,35 @@ impl Shared {
         &self.tree
     }
 
-    /// How often and how long backpressure has held commits back.
+    /// What the engine has done since open: the backpressure counters,
+    /// the commits' and syncs', and the tree's. See
+    /// [`Storage::stats`](crate::db::Storage::stats).
     pub(crate) fn stats(&self) -> StorageStats {
-        // Every field is a counter that is whole on its own.
-        lock_even_if_poisoned(&self.stats).clone()
+        // Every field is a counter that is whole on its own, so a lock a
+        // panic poisoned still holds counts worth reporting.
+        let counts = lock_even_if_poisoned(&self.progress).counts;
+        let mut stats = lock_even_if_poisoned(&self.stats).clone();
+        stats.user_bytes = counts.user_bytes;
+        stats.wal_syncs = counts.wal_syncs;
+        stats.commits_per_sync = counts.commits_per_sync;
+        self.tree.add_stats(&mut stats);
+        stats
+    }
+
+    /// Checks every file of the database. See
+    /// [`Storage::check`](crate::db::Storage::check).
+    pub(crate) fn check(&self) -> crate::check::CheckReport {
+        crate::check::run(&self.tree, &self.limits)
+    }
+
+    /// Writes a checkpoint as of `at` into `dest`. See
+    /// [`Storage::checkpoint`](crate::db::Storage::checkpoint).
+    pub(crate) fn checkpoint(
+        &self,
+        at: &crate::checkpoint::Pinned<'_>,
+        dest: &Path,
+    ) -> Result<(), StorageError> {
+        crate::checkpoint::write(&self.tree, &self.limits, at, dest)
     }
 
     /// Applies the level-0 rules of backpressure, under the queue's lock:
@@ -930,6 +1020,7 @@ impl Shared {
         mut file: Box<dyn WritableFile>,
     ) -> Result<MutexGuard<'a, Progress>, StorageError> {
         let target = progress.appended;
+        let commits = progress.counts.commits;
         drop(progress);
         let result = file.sync_data();
         let mut progress = match lock(&self.progress) {
@@ -945,6 +1036,7 @@ impl Shared {
         let outcome = match result {
             Ok(()) => {
                 progress.synced(target);
+                progress.counts.synced(commits);
                 Ok(())
             }
             Err(error) => {

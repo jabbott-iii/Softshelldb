@@ -39,8 +39,8 @@ both lean on `unsafe` code or memory-mapped files in practice, which ADR-0003 ru
 M3.1 built `key`, `error`, `batch`, and `wal`, M3.2 built `memtable`, M3.3 built `commit` and the
 write half of `db`, M3.4 built `sst` and `bloom`, M3.5 built `manifest`, `version`, the
 crate-private `tree` and `recovery`, and `Storage::flush`, M3.6 built `iter` and the read half
-of `db`, M4.1 built `compaction`, M4.2 built the crate-private `backpressure`, and M4.3 built the
-crate-private `cache`. The task column
+of `db`, M4.1 built `compaction`, M4.2 built the crate-private `backpressure`, M4.3 built the
+crate-private `cache`, and M4.4 built `check` and the crate-private `checkpoint`. The task column
 names the task that builds each of the others.
 
 | Module | Provides | Task |
@@ -61,6 +61,8 @@ names the task that builds each of the others.
 | `compaction` | `BackgroundMode`, and the crate-private scores, picking, merging, output splitting, and compaction filters; the threads that run them live in `commit` | M4.1 |
 | `backpressure` (crate-private) | The slowdown and stall thresholds, their log lines, and the stall causes; `commit` applies them, and the tree waits | M4.2 |
 | `cache` (crate-private) | The sharded block cache and the table cache of open readers | M4.3 |
+| `check` | `CheckReport`, and the integrity check that `Storage::check` runs | M4.4 |
+| `checkpoint` (crate-private) | What `Storage::checkpoint` copies and writes | M4.4 |
 | `db` | `Storage`: open, write, read, iterate, flush, compact, checkpoint, check, stats, and close; `StorageOptions` and `StorageStats` | M3.3–M4.4 |
 
 ## The public interface
@@ -69,8 +71,8 @@ M3.3 built the write half as sketched here: `open`, `append`, `write`, `snapshot
 and `close`, in the `db` module, with `CommitTicket` and `SyncPolicy` in `commit`. M3.5 built
 `flush` and the open that recovers. M3.6 built the read half, `get` and `iter`, with `KeyRange`,
 `Direction`, and `StorageIter` in the `iter` module. M4.1 built `compact_range` and the
-compaction filter calls. M4.2 built `stats`, with the backpressure counters only. M4.4 adds the
-other maintenance calls and the rest of `StorageStats`.
+compaction filter calls. M4.2 built `stats`, with the backpressure counters only. M4.4 built
+`checkpoint`, `check`, and the rest of `StorageStats`, as sketched here.
 
 ```rust
 pub struct Storage { /* … */ }
@@ -960,11 +962,12 @@ The code settles what the list above left open:
 - **Locks:** the caches' locks come after every other lock, and nothing else is locked while one
   is held. A lock that a panic poisoned makes its shard, or the table cache, miss and keep nothing,
   so a read goes to the file instead of failing.
-- **Counters:** the block cache's hits and misses for `stats()` come with M4.4.
+- **Counters:** since M4.4, the block cache counts each lookup as a hit or a miss, which
+  `stats()` reports, as "Checkpoints, checks, and stats" describes.
 
 ## Checkpoints, checks, and stats
 
-M4.4 builds this.
+Built in M4.4. The design was:
 
 - `checkpoint(dest)` pauses file deletions, flushes, copies every live SST through the `Vfs`,
   writes a new manifest holding a snapshot of the current version, a fresh `CURRENT`, and the same
@@ -978,6 +981,76 @@ M4.4 builds this.
   syncs with a histogram of commits per sync, flush and compaction times, data blocks read from
   disk, and bloom filter probes and false positives. M4.2 built `stats()` with the stall counters
   only: `slowed_commits`, `compaction_stalls`, `flush_stalls`, and `stall_time`.
+
+The code settles what the design left open:
+
+- **A checkpoint doesn't flush.** A flush writes every commit appended so far, including commits
+  after the visible sequence number that aren't durable yet, so a flushed copy wouldn't hold
+  exactly the commits visible when the checkpoint began. Instead, `checkpoint` takes a snapshot at
+  the visible sequence number. The snapshot pins its version, so no compaction deletes the files
+  being copied, and that pin is the pause in deletions the design calls for. It copies each SST
+  file the version lists, byte for byte in 1 MiB chunks, and syncs it; a memtable switch syncs
+  the WAL before the memtable is queued, so a flushed file holds no commit past the snapshot. It
+  writes each memtable the snapshot pins, oldest first, to a new level-0 SST file, with only the
+  versions at or before the snapshot's sequence number, numbered from the source's file numbers.
+  Then it writes `IDENTITY` with the same database ID, a manifest whose last sequence number is
+  the snapshot's, and `CURRENT`, last. The copy has no WAL segment.
+- **Checkpoint errors.** `dest` must be empty or missing, or the checkpoint returns
+  `InvalidInput::DestinationNotEmpty` and writes nothing; it creates `dest` and its parents. An SST
+  file that isn't the size the manifest records is `Corruption` with
+  `CorruptionDetail::DiffersFromManifest`. A checkpoint that fails never halts writes, and leaves
+  `dest` without `CURRENT`: opening it then fails if it holds an SST file, and otherwise creates a
+  new, empty database. A copy with a memtable's file also has an empty `tmp/` directory, from the
+  SST writer.
+- **What the check reads.** `check` holds the manifest's lock, which every install holds while it
+  appends its edit, while it copies the version set and the list of live WAL segments and reads
+  `IDENTITY`, `CURRENT`, and the manifest `CURRENT` names. Then, with the lock released, it reads
+  every SST file and WAL segment. It reports `IDENTITY` holding another database's ID,
+  and an `IDENTITY` or `CURRENT` that doesn't read. It replays the whole manifest as a file that
+  a newer one follows (`FilePosition::Earlier`), because the engine syncs each edit before going
+  on, so a torn last edit is corruption too, unless a write to the manifest failed and halted
+  writes; then its last edit may be torn, and the engine's version may lack it. Otherwise, a
+  manifest that replays to a version, log number, or last sequence number other than the
+  engine's is `DiffersFromManifest` at the manifest's end. The level invariants, 6 and 7
+  below, are checked on the engine's version, and a file whose smallest key comes after its
+  largest is reported too, each as `CorruptionDetail::Manifest` at offset 0 of the manifest.
+- **Each SST file.** A file that is missing is `MissingFile`. One whose size, key range, or
+  sequence range differs from the manifest's is `DiffersFromManifest` at offset 0. Then every
+  data block is read and checked, a damaged one reported at its offset, and the rest read on.
+  When every block reads, the entries, smallest and largest keys, sequence range, and raw data
+  size must match the properties block, or the check reports `SstError::BadProperties` at the
+  properties' offset. Every user key must pass the bloom filter, or it reports
+  `SstError::FilterMissesKeys` at the filter's offset, because a lookup trusts the filter and
+  would miss such a key.
+- **Each WAL segment.** Each live segment is read, oldest first, with each batch right after the
+  one before it, from the manifest's last sequence number on. The newest may end in a torn tail,
+  because commits may be appending to it. As at open, damage of a kind a cut-short write leaves,
+  in the newest segment's last 32 KiB block, reads as a torn tail, so the check doesn't report
+  it. A segment a flush deleted after the lock was released is skipped; after a skipped or
+  damaged segment, the next batch may start anywhere.
+- **The report.** `CheckReport` lists every problem as a `StorageError`, in the order found, and
+  counts the SST files, data blocks, entries, manifest edits, WAL segments, and batches it read.
+  Its `Display` gives one line of counts, then each problem with its causes. The check reads
+  tables without the block cache, so its reads count in no stat.
+- **What the check can't reach.** Recovery replays the WAL into a level-0 file, rewrites the
+  manifest, and deletes the old WAL segments before the first commit, so damage to the manifest,
+  `CURRENT`, `IDENTITY`, or a WAL segment of a closed database fails the open, or is a torn tail
+  the open drops, before a check can run. The check finds what an open lets through: damaged SST
+  files, mainly, and damage that arises while the database is open.
+- **Stats.** `StorageStats` and `LevelStats` are `#[non_exhaustive]`, with public fields.
+  `user_bytes` counts each put's key and value and each delete's key. Each level's `files` and
+  `bytes` are its files now; `bytes_written` counts what flushes, into level 0, and compactions
+  wrote into it, `bytes_read` what compactions read from it, and `compactions` the compactions
+  that wrote into it. `wal_syncs` counts successful syncs, and `commits_per_sync` has 16 buckets
+  (`SYNC_BUCKETS`): bucket `i` counts syncs that covered from `2^i` to `2^(i+1) − 1` commits, and
+  the last bucket every larger sync. `flush_time` and `compaction_time` sum each one's time from
+  its first read or write to its install. The block cache counts each lookup as a hit or a miss,
+  and `data_blocks_read` the blocks read after a miss. `filter_probes` counts each file a `get`
+  searched, and `filter_false_positives` each probe the filter passed for a file that then held no
+  version of the key. `write_amplification()` divides every level's `bytes_written` by
+  `user_bytes`, and `space_amplification()` divides every level's bytes by the deepest non-empty
+  level's. Every counter starts at 0 at open, and each is read on its own, so two may be a moment
+  apart.
 
 ## Options
 
@@ -1036,12 +1109,15 @@ seeds from `fuzz/corpus/<target>/`.
 | 1, 2, 4, 5 | The rest of `crates/storage/tests/recovery.rs`: reopening with every commit after a clean close and, under both directory profiles, every synced commit after a crash; a torn tail dropped, logged, and never read again; memtable switches and a failed switch; the files open deletes and keeps; the database ID kept; foreign, missing, and damaged files, including a dropped flush edit whose WAL segment is gone and a segment recovery never created; and a first open and a reopen cut short at each write | M3.5 |
 | 4 | `a_second_open_fails_with_locked`, in `write_path.rs`: a second open fails with `Locked`, and an open after close succeeds | M3.5 |
 | 3, 4 | The rest of `crates/storage/tests/write_path.rs`: halting after a failed WAL write and a failed `Interval` sync, the syncer's timing, commit order across policies, dropped tickets, close, and a crash after a sync | M3.3 |
-| 5 | `corruption`: flips each byte of each file type in turn, then opens and reads | M3.7 |
+| 5 | `corruption`: flips each byte of each file type in turn, then opens, checks, and reads; since M4.4, each change the open lets through must be in the check's report, as corruption of the changed file at or before the changed byte | M3.7, extended in M4.4 |
 | 5 | `crates/storage/tests/sst.rs`: every one-byte change and every cut-off copy of a table is `Corruption`; a handle outside the file or over the limit is rejected before its block is read; each layout, checksum, metaindex, properties, and index check rejects a hand-built file; and `sst_model` reads random tables as a `BTreeMap` model does | M3.4 |
 | 5 | Fuzz targets `wal_segment`, `wal_batch`, `sst_block`, `sst_footer`, `sst_file`, `manifest`, `current_file`, and `identity_file` | M3.1, M3.4, M3.5 |
 | 5 | `fixtures_v1`: reads every committed fixture of every version and checks its contents | M3.1, M3.4, M3.5 |
 | 6, 7, 9 | `compaction_invariants`, in `src/compaction/tests.rs`: random writes, snapshots, flushes, and `compact_range` calls under small, random options, checking all three after each operation, and that the directory holds exactly the files of the current version once the snapshots are gone | M4.1 |
-| 6, 7, 9 | `check()` after every install under the `dev` feature | M4.4 |
+| 6, 7 | Under the `dev` feature, every flush and compaction checks the level invariants after it installs, and panics on a broken one. It reads only memory, because the engine's tests count every file system operation; `check()` reports a file missing from the disk | M4.4 |
+| 5, 6, 7 | `crates/storage/tests/check.rs`: a sound database checks sound, new, and while commits, flushes, and compactions run; and the check reports a changed data block no read reached, a missing SST file, two SST files swapped, a changed WAL record before the newest segment's last block, a changed last manifest edit, a manifest missing an installed edit, a foreign `IDENTITY`, and a missing `CURRENT`, each with its file and offset, and every problem at once. The `check` module's unit tests check the level invariants over versions built by hand, and the SST module's unit tests the block, properties, and filter checks | M4.4 |
+| 2, 3 | `crates/storage/tests/checkpoint.rs`: a checkpoint during commits under three sync policies, with switches, flushes, and compactions, opens holding exactly the commits through one sequence number between the visible ones before and after it; a commit held at its sync is left out; every level, the memtable, and its tombstones are copied, with the same database ID; a new database's copy opens empty; a destination that isn't empty is refused; and a failed checkpoint leaves no `CURRENT` and writes go on | M4.4 |
+| — | `crates/storage/tests/stats.rs`: each level's files and bytes, flushes, compactions, and the bytes each read and wrote; WAL syncs by commits per sync, with group commit; block cache hits, misses, and blocks read, with the cache on and off; filter probes and false positives; and write and space amplification | M4.4 |
 | 8 | `a_snapshot_reads_the_same_before_and_after_a_compaction`, in `crates/storage/tests/compaction.rs`, in both background modes; the rest of that file checks compaction filters and `compact_range` | M4.1 |
 | — | `crates/storage/tests/backpressure.rs`: with a compaction held, commits slow down at `l0_slowdown`, stop at `l0_stop` writing nothing, and resume once it installs; with a flush held, a switch waits once `max_immutable_memtables` wait; a stall past `stall_timeout` returns `Stalled`, and one during which writes halt returns `Halted`; thresholds below the trigger act as the trigger; and `Inline` commits are never held back. The `backpressure` module's unit tests check the thresholds and the log lines | M4.2 |
 | 8 | `model_random_ops`: random puts, deletes, snapshots, flushes, compactions, and reopens against a `BTreeMap` model | M3.7, extended in M4.1 |

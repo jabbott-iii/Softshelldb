@@ -1119,6 +1119,29 @@ pub fn read_manifest(
     database: Id,
     limits: &Limits,
 ) -> Result<ManifestReplay, StorageError> {
+    let bytes = read_manifest_bytes(vfs, path)?;
+    let replayed = replay(path, &bytes, database, limits)?;
+    if let Some(torn) = replayed.torn {
+        log::warn!(
+            "manifest {} ends in a torn edit at offset {}: replay dropped its last {} bytes",
+            path.display(),
+            torn.offset,
+            torn.bytes
+        );
+    }
+    Ok(replayed)
+}
+
+/// The whole contents of the manifest at `path`.
+///
+/// # Errors
+///
+/// [`StorageError::Corruption`] with [`CorruptionDetail::MissingFile`]
+/// when the manifest is missing, [`StorageError::Limit`] with
+/// [`Measure::Manifest`] when it is larger than [`MAX_MANIFEST_BYTES`],
+/// which is checked before anything is read, and [`StorageError::Io`] when
+/// it can't be read.
+pub(crate) fn read_manifest_bytes(vfs: &dyn Vfs, path: &Path) -> Result<Vec<u8>, StorageError> {
     let file = vfs
         .open_read(path)
         .map_err(|err| missing_or_io(path, err))?;
@@ -1139,16 +1162,7 @@ pub fn read_manifest(
     let mut bytes = vec![0; usize::try_from(len).unwrap_or(usize::MAX)];
     file.read_exact_at(0, &mut bytes)
         .map_err(StorageError::Io)?;
-    let replayed = replay(path, &bytes, database, limits)?;
-    if let Some(torn) = replayed.torn {
-        log::warn!(
-            "manifest {} ends in a torn edit at offset {}: replay dropped its last {} bytes",
-            path.display(),
-            torn.offset,
-            torn.bytes
-        );
-    }
-    Ok(replayed)
+    Ok(bytes)
 }
 
 /// Replays a manifest whose whole contents are `bytes`, read from `path`:
@@ -1183,7 +1197,22 @@ pub fn replay(
     database: Id,
     limits: &Limits,
 ) -> Result<ManifestReplay, StorageError> {
-    let mut reader = framing::Reader::new(bytes, FilePosition::Last);
+    replay_at(path, bytes, database, limits, FilePosition::Last)
+}
+
+/// [`replay`], reading the manifest as a file at `position`: with
+/// [`FilePosition::Earlier`], damage of the kind a crash leaves is
+/// corruption too, never a torn edit. `Storage::check` reads the live
+/// manifest of an open database this way, because the engine syncs each
+/// edit before it goes on, so a whole manifest it writes never ends torn.
+pub(crate) fn replay_at(
+    path: &Path,
+    bytes: &[u8],
+    database: Id,
+    limits: &Limits,
+    position: FilePosition,
+) -> Result<ManifestReplay, StorageError> {
+    let mut reader = framing::Reader::new(bytes, position);
     match reader.next() {
         Some(Ok(record)) => {
             let header =

@@ -39,6 +39,12 @@
 //! The file's blocks stay in the block cache until they are evicted: file
 //! numbers are never reused while a database is open, so no other file
 //! finds them.
+//!
+//! Every read and compaction of an SST file passes through the block
+//! cache, even one of 0 bytes, so the block cache also counts what they
+//! did, for [`Storage::stats`](crate::db::Storage::stats): its hits and
+//! misses, the data blocks read from files, and the bloom filter probes of
+//! point reads, with their false positives.
 
 #![deny(clippy::indexing_slicing, clippy::arithmetic_side_effects)]
 
@@ -47,6 +53,7 @@ mod tests;
 
 use std::collections::BTreeMap;
 use std::hash::{BuildHasher, Hash};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use softshell_core::hash::{FastBuildHasher, FastHashMap};
@@ -174,6 +181,48 @@ pub(crate) struct BlockKey {
     pub(crate) offset: u64,
 }
 
+/// What the reads through a [`BlockCache`] have done since it was made.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ReadCounts {
+    /// Data block lookups the cache served.
+    pub(crate) hits: u64,
+    /// Data block lookups the cache didn't serve.
+    pub(crate) misses: u64,
+    /// Data blocks read from files, and checked, after a miss.
+    pub(crate) blocks_read: u64,
+    /// Point reads of a file that probed its bloom filter.
+    pub(crate) filter_probes: u64,
+    /// Probes the filter passed, after which the file held no version of
+    /// the key at or before the read's sequence number.
+    pub(crate) filter_false_positives: u64,
+}
+
+/// The counters behind [`ReadCounts`]. Each is a plain event count that
+/// nothing else depends on, so `Relaxed` ordering is enough: a reader of
+/// the stats may see one counter a little ahead of another, and every
+/// count is exact once the reads it counts have returned.
+#[derive(Debug, Default)]
+struct Counters {
+    hits: AtomicU64,
+    misses: AtomicU64,
+    blocks_read: AtomicU64,
+    filter_probes: AtomicU64,
+    filter_false_positives: AtomicU64,
+}
+
+/// What a [`Table`] that reads through the block cache counts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReadEvent {
+    /// A data block was read from the file.
+    BlockRead,
+    /// A point read probed the bloom filter, which passed it or not.
+    FilterProbe {
+        /// Whether the filter passed the key, and the read then found no
+        /// version of it.
+        false_positive: bool,
+    },
+}
+
 /// The block cache: data blocks read from SST files, already checked and
 /// decompressed, in [`SHARDS`] shards that each hold at most an equal share
 /// of the capacity.
@@ -181,6 +230,8 @@ pub(crate) struct BlockCache {
     shards: [Mutex<Lru<BlockKey, Arc<Block>>>; SHARDS],
     /// Picks each key's shard.
     hasher: FastBuildHasher,
+    /// What the reads through the cache have done.
+    counters: Counters,
 }
 
 impl BlockCache {
@@ -191,6 +242,33 @@ impl BlockCache {
         Self {
             shards: std::array::from_fn(|_| Mutex::new(Lru::new(share))),
             hasher: FastBuildHasher::default(),
+            counters: Counters::default(),
+        }
+    }
+
+    /// What the reads through the cache have done since it was made.
+    pub(crate) fn counts(&self) -> ReadCounts {
+        let c = &self.counters;
+        ReadCounts {
+            hits: c.hits.load(Ordering::Relaxed),
+            misses: c.misses.load(Ordering::Relaxed),
+            blocks_read: c.blocks_read.load(Ordering::Relaxed),
+            filter_probes: c.filter_probes.load(Ordering::Relaxed),
+            filter_false_positives: c.filter_false_positives.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Counts `event`, which a table that reads through the cache saw.
+    pub(crate) fn count(&self, event: ReadEvent) {
+        let c = &self.counters;
+        match event {
+            ReadEvent::BlockRead => add_one(&c.blocks_read),
+            ReadEvent::FilterProbe { false_positive } => {
+                add_one(&c.filter_probes);
+                if false_positive {
+                    add_one(&c.filter_false_positives);
+                }
+            }
         }
     }
 
@@ -208,9 +286,14 @@ impl BlockCache {
         self.shards.get(at).unwrap_or(first)
     }
 
-    /// The block at `key`, if the cache holds it.
+    /// The block at `key`, if the cache holds it. Counts a hit or a miss.
     pub(crate) fn get(&self, key: BlockKey) -> Option<Arc<Block>> {
-        lock(self.shard(key))?.get(&key)
+        let found = lock(self.shard(key)).and_then(|mut shard| shard.get(&key));
+        add_one(match found {
+            Some(_) => &self.counters.hits,
+            None => &self.counters.misses,
+        });
+        found
     }
 
     /// Keeps `block` as the block at `key`, evicting the least recently
@@ -221,6 +304,13 @@ impl BlockCache {
             shard.insert(key, Arc::clone(block), block.size());
         }
     }
+}
+
+/// Adds one to `counter`. At a billion events a second, a `u64` takes 584
+/// years to wrap, and a wrapped count would only be wrong, so the add
+/// wraps rather than check.
+fn add_one(counter: &AtomicU64) {
+    counter.fetch_add(1, Ordering::Relaxed);
 }
 
 /// The block cache and the table cache of one database.
@@ -274,5 +364,10 @@ impl Caches {
         if let Some(mut tables) = lock(&self.tables) {
             tables.remove(&number);
         }
+    }
+
+    /// What reads and compactions have done through the block cache.
+    pub(crate) fn counts(&self) -> ReadCounts {
+        self.blocks.counts()
     }
 }

@@ -105,9 +105,9 @@
     {
       "name": "Checkpoints and integrity checks",
       "area": "Storage",
-      "summary": "A running database will be able to write a consistent copy of itself to another directory, check every checksum and ordering rule in its files, and report statistics.",
+      "summary": "The storage engine writes a copy of a running database, holding exactly the commits visible when the copy began, to another directory, where it opens as a database. It checks every checksum, ordering rule, and recorded property of its files while writes go on, and reports every problem with its file and offset. It counts each level's files and bytes, flushes, compactions, WAL syncs, cache hits, and filter probes, with write and space amplification. The database will offer the same through its own API, a background thread, and `softshell checkpoint`.",
       "tasks": ["M4.4", "M5.5"],
-      "ticked": []
+      "ticked": ["M4.4"]
     },
     {
       "name": "Benchmarks",

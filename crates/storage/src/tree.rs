@@ -64,7 +64,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use softshell_core::id::Id;
 use softshell_core::limits::Limits;
@@ -74,10 +74,14 @@ use softshell_platform::vfs::Vfs;
 use crate::cache::Caches;
 use crate::commit::{lock, lock_even_if_poisoned, wait};
 use crate::compaction::{self, Filter, Horizon, RangePick, Settings, Work};
+use crate::db::{LevelStats, StorageStats};
 use crate::error::StorageError;
 use crate::iter::{KeyRange, Tables};
 use crate::key::Sequence;
-use crate::manifest::{ManifestWriter, VersionEdit, edit_error, write_current};
+use crate::manifest::{
+    ManifestWriter, VersionEdit, edit_error, manifest_name, read_current, read_identity,
+    read_manifest_bytes, write_current,
+};
 use crate::memtable::MemTable;
 use crate::sst::{TableOptions, TableWriter, table_name};
 use crate::version::{FileMeta, LEVELS, Level, Version, VersionSet};
@@ -161,6 +165,82 @@ struct State {
     /// The compaction filters, by prefix, with the sequence number of each
     /// drop.
     filters: BTreeMap<Vec<u8>, Sequence>,
+    /// What flushes and compactions have done since open.
+    work_done: WorkDone,
+}
+
+/// What flushes and compactions have done since open, for
+/// [`Storage::stats`](crate::db::Storage::stats).
+#[derive(Clone, Copy, Debug, Default)]
+struct WorkDone {
+    /// Each level's compactions and bytes read and written. Its `files` and
+    /// `bytes` stay 0: they come from the current version.
+    levels: [LevelStats; LEVELS],
+    flushes: u64,
+    flush_time: Duration,
+    compactions: u64,
+    compaction_time: Duration,
+}
+
+impl WorkDone {
+    /// The counters of `level`.
+    fn level(&mut self, level: Level) -> Option<&mut LevelStats> {
+        self.levels.get_mut(usize::from(level.get()))
+    }
+
+    /// Counts a flush that wrote `bytes` to level 0 and took `took`.
+    fn flushed(&mut self, bytes: u64, took: Duration) {
+        self.flushes = self.flushes.saturating_add(1);
+        self.flush_time = self.flush_time.saturating_add(took);
+        if let Some(level) = self.level(Level::ZERO) {
+            level.bytes_written = level.bytes_written.saturating_add(bytes);
+        }
+    }
+
+    /// Counts the compaction `work`, which wrote `bytes` and took `took`.
+    /// A compaction that writes reads every file it holds, and one that
+    /// writes nothing deletes them unread.
+    fn compacted(&mut self, work: &Work, bytes: u64, took: Duration) {
+        self.compactions = self.compactions.saturating_add(1);
+        self.compaction_time = self.compaction_time.saturating_add(took);
+        let Some(output) = work.output() else {
+            return;
+        };
+        for (at, file) in work.files() {
+            if let Some(level) = self.level(at) {
+                level.bytes_read = level.bytes_read.saturating_add(file.size);
+            }
+        }
+        if let Some(level) = self.level(output) {
+            level.compactions = level.compactions.saturating_add(1);
+            level.bytes_written = level.bytes_written.saturating_add(bytes);
+        }
+    }
+}
+
+/// What [`Storage::check`](crate::db::Storage::check) reads of the tree
+/// under the install lock, so the version, the live WAL segments, and the
+/// files that name the manifest agree with one another. Holding the
+/// version keeps every file it lists on disk until the check drops it.
+pub(crate) struct CheckView {
+    /// The database's ID.
+    pub(crate) database: Id,
+    /// The version set the engine reads, with the current version.
+    pub(crate) versions: VersionSet,
+    /// The WAL segments that may hold commits not yet in an SST file.
+    pub(crate) segments: BTreeSet<u64>,
+    /// The ID that `IDENTITY` holds.
+    pub(crate) identity: Result<Id, StorageError>,
+    /// The path of the manifest that `CURRENT` names, or of the live one
+    /// when `CURRENT` doesn't read.
+    pub(crate) manifest: PathBuf,
+    /// Whether `CURRENT` reads.
+    pub(crate) current: Result<(), StorageError>,
+    /// The manifest's whole contents.
+    pub(crate) manifest_bytes: Result<Vec<u8>, StorageError>,
+    /// Whether a write to the live manifest failed, so its last edit may
+    /// be torn, and the engine's version may lack it.
+    pub(crate) manifest_failed: bool,
 }
 
 /// Whether [`Tree::next_job`] waits for a compaction to become due.
@@ -291,6 +371,7 @@ impl Tree {
                 cursors: Default::default(),
                 obsolete: Vec::new(),
                 filters: BTreeMap::new(),
+                work_done: WorkDone::default(),
             }),
             wake: Condvar::new(),
             flushed: Condvar::new(),
@@ -581,7 +662,9 @@ impl Tree {
             let job = (front.memtable.clone(), front.log_number);
             (job.0, job.1, state.versions.take_file_number())
         };
+        let started = Instant::now();
         let file = write_table(&*self.vfs, &self.dir, number, &memtable, &self.limits)?;
+        let bytes = file.size;
         let mut edit = VersionEdit::new();
         edit.set_log_number(log_number);
         edit.set_last_sequence(memtable.last_sequence());
@@ -600,6 +683,7 @@ impl Tree {
             // Only file numbers were taken since the check, which can't
             // make the edit fail.
             apply_edit(&mut state.versions, &manifest.writer, &edit)?;
+            state.work_done.flushed(bytes, started.elapsed());
             state.immutables.pop_front();
             let obsolete: Vec<u64> = state.segments.range(..log_number).copied().collect();
             for number in &obsolete {
@@ -692,6 +776,10 @@ impl Tree {
             self.remove_obsolete(&path);
             log::debug!("deleted {}: no version lists it", path.display());
         }
+        // Every install sweeps after it: a flush, a compaction, and the
+        // inline work after a commit.
+        #[cfg(feature = "dev")]
+        self.check_installed();
     }
 
     /// Adds a compaction filter, or replaces the one for `prefix`, and
@@ -878,6 +966,7 @@ impl Tree {
         job: Job<'_>,
         halted: impl Fn() -> bool,
     ) -> Result<Vec<u64>, StorageError> {
+        let started = Instant::now();
         let outputs = match job.work.output() {
             None => Vec::new(),
             Some(output) => {
@@ -897,7 +986,7 @@ impl Tree {
         if halted() {
             return Err(StorageError::Halted);
         }
-        let added = self.install(&job, outputs)?;
+        let added = self.install(&job, outputs, started)?;
         drop(job);
         self.sweep();
         Ok(added)
@@ -907,7 +996,12 @@ impl Tree {
     /// `outputs`: it deletes every file the job holds and adds `outputs`
     /// to the level the job writes. The deleted files go on the obsolete
     /// list. Returns the new files' numbers.
-    fn install(&self, job: &Job<'_>, outputs: Vec<FileMeta>) -> Result<Vec<u64>, StorageError> {
+    fn install(
+        &self,
+        job: &Job<'_>,
+        outputs: Vec<FileMeta>,
+        started: Instant,
+    ) -> Result<Vec<u64>, StorageError> {
         let mut manifest = lock(&self.manifest)?;
         if manifest.failed {
             return Err(StorageError::Halted);
@@ -917,6 +1011,9 @@ impl Tree {
             edit.delete_file(level, file.number);
         }
         let added: Vec<u64> = outputs.iter().map(|file| file.number).collect();
+        let written = outputs
+            .iter()
+            .fold(0_u64, |sum, file| sum.saturating_add(file.size));
         if let Some(output) = job.work.output() {
             for file in outputs {
                 edit.add_file(output, file);
@@ -931,6 +1028,9 @@ impl Tree {
         {
             let mut state = lock(&self.state)?;
             apply_edit(&mut state.versions, &manifest.writer, &edit)?;
+            state
+                .work_done
+                .compacted(&job.work, written, started.elapsed());
             for (_, file) in job.work.files() {
                 state.busy.remove(&file.number);
                 state.obsolete.push((file.number, Arc::downgrade(file)));
@@ -947,6 +1047,106 @@ impl Tree {
         self.work.notify_all();
         self.compacted.notify_all();
         Ok(added)
+    }
+
+    /// Adds to `stats` what the tree knows: each level's files and bytes
+    /// now, what flushes and compactions have done, and what reads did
+    /// through the block cache.
+    pub(crate) fn add_stats(&self, stats: &mut StorageStats) {
+        // Every counter is whole on its own, so a lock a panic poisoned
+        // still holds counts worth reporting.
+        let state = lock_even_if_poisoned(&self.state);
+        let done = state.work_done;
+        let current = Arc::clone(state.versions.current());
+        drop(state);
+        for (at, level) in (0..=Level::MAX.get())
+            .filter_map(Level::new)
+            .zip(&mut stats.levels)
+        {
+            let files = current.files(at);
+            let counted = done
+                .levels
+                .get(usize::from(at.get()))
+                .copied()
+                .unwrap_or_default();
+            *level = LevelStats {
+                files: files.len(),
+                bytes: files
+                    .iter()
+                    .fold(0_u64, |sum, file| sum.saturating_add(file.size)),
+                ..counted
+            };
+        }
+        stats.flushes = done.flushes;
+        stats.flush_time = done.flush_time;
+        stats.compactions = done.compactions;
+        stats.compaction_time = done.compaction_time;
+        let reads = self.caches.counts();
+        stats.block_cache_hits = reads.hits;
+        stats.block_cache_misses = reads.misses;
+        stats.data_blocks_read = reads.blocks_read;
+        stats.filter_probes = reads.filter_probes;
+        stats.filter_false_positives = reads.filter_false_positives;
+    }
+
+    /// What [`Storage::check`](crate::db::Storage::check) checks, read under
+    /// the install lock: no flush or compaction installs meanwhile, so the
+    /// manifest on disk holds exactly the version the engine reads. Reading
+    /// `CURRENT`, `IDENTITY`, and the manifest holds the lock that much
+    /// longer; a flush or compaction ready to install waits for it.
+    pub(crate) fn check_view(&self) -> CheckView {
+        // A poisoned lock means a panic during an install, which halted
+        // writes; the files are still worth checking.
+        let manifest = lock_even_if_poisoned(&self.manifest);
+        let (versions, segments) = {
+            let state = lock_even_if_poisoned(&self.state);
+            (state.versions.clone(), state.segments.clone())
+        };
+        let identity = read_identity(&*self.vfs, &self.dir);
+        let current = read_current(&*self.vfs, &self.dir);
+        let path = match &current {
+            Ok(number) => self.dir.join(manifest_name(*number)),
+            Err(_) => manifest.writer.path().to_path_buf(),
+        };
+        let manifest_bytes = read_manifest_bytes(&*self.vfs, &path);
+        CheckView {
+            database: self.database,
+            versions,
+            segments,
+            identity,
+            manifest: path,
+            current: current.map(|_| ()),
+            manifest_bytes,
+            manifest_failed: manifest.failed,
+        }
+    }
+
+    /// Whether WAL segment `number` may still hold commits not yet in an
+    /// SST file, so it must be on disk.
+    pub(crate) fn segment_is_live(&self, number: u64) -> bool {
+        lock_even_if_poisoned(&self.state)
+            .segments
+            .contains(&number)
+    }
+
+    /// Under the `dev` feature, after every install: checks that the
+    /// current version keeps the level invariants, 6 and 7 in the storage
+    /// spec, and panics if it doesn't, because that is a bug in the engine.
+    /// It reads only memory: the engine's tests count every file system
+    /// operation, so a check that listed the directory would change them.
+    #[cfg(feature = "dev")]
+    fn check_installed(&self) {
+        if std::thread::panicking() {
+            return;
+        }
+        let state = lock_even_if_poisoned(&self.state);
+        let problems =
+            crate::check::level_problems(state.versions.current(), state.versions.last_sequence());
+        drop(state);
+        assert!(
+            problems.is_empty(),
+            "an install broke the level invariants: {problems:?}"
+        );
     }
 
     /// The current version set, for tests.

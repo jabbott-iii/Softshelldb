@@ -42,6 +42,7 @@ fn progress() -> Progress {
         deadline: None,
         halted: false,
         stopping: false,
+        counts: CommitCounts::default(),
     }
 }
 
@@ -226,4 +227,49 @@ fn sequence_numbers_run_out_after_the_last_one() {
     // Neither reached the WAL.
     assert_eq!(shared.appended(), Sequence::ZERO);
     assert!(format!("{:?}", lock(&shared.queue).unwrap().wal).contains("last: None"));
+}
+
+#[test]
+fn a_sync_falls_in_the_bucket_of_the_power_of_two_at_or_below_its_commits() {
+    let cases = [
+        (0, 0),
+        (1, 0),
+        (2, 1),
+        (3, 1),
+        (4, 2),
+        (15, 3),
+        (16, 4),
+        ((1 << 15) - 1, 14),
+        (1 << 15, 15),
+        (u64::MAX, 15),
+    ];
+    for (commits, bucket) in cases {
+        assert_eq!(sync_bucket(commits), bucket, "{commits} commits");
+    }
+}
+
+#[test]
+fn commit_counts_add_each_syncs_new_commits_to_its_bucket() {
+    let mut counts = CommitCounts::default();
+    let batch = put(b"key", b"value");
+    for _ in 0..5 {
+        counts.committed(&batch);
+    }
+    counts.synced(1);
+    counts.synced(5);
+    // A sync that covers no commit since the last still counts, in the
+    // first bucket.
+    counts.synced(5);
+    let mut buckets = [0; SYNC_BUCKETS];
+    buckets[0] = 2;
+    buckets[2] = 1;
+    assert_eq!(
+        (
+            counts.commits,
+            counts.user_bytes,
+            counts.wal_syncs,
+            counts.commits_per_sync
+        ),
+        (5, 40, 3, buckets)
+    );
 }

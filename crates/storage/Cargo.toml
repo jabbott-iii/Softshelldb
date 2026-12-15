@@ -24,8 +24,9 @@ softshell-codec.workspace = true
 softshell-platform = { workspace = true, features = ["fault-injection"] }
 
 [features]
-# Checks and counters for the engine's own tests: today the memtable's node
-# counts (`MemTable::node_counts`). A crate turns it on only through a
+# Checks and counters for the engine's own tests: the memtable's node counts
+# (`MemTable::node_counts`), and a check of the level invariants after every
+# install, which panics on a broken one. A crate turns it on only through a
 # dev-dependency or its own `[features]` table, so no release build
 # includes it ("Feature flags" in docs/01-architecture.md).
 dev = []

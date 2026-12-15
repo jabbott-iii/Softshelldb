@@ -284,8 +284,8 @@ target for at least an hour. The `softshell-fuzz` crate in `fuzz/` is a binary w
 
 ## Crash runs
 
-Built in M3.8 as this section describes, except the integrity check, which `Storage::check`
-brings in M4.4. `bench/` holds the `crash-workload` binary, because only `softshell-bench` and
+Built in M3.8 as this section describes; M4.4 added the integrity check to the verifier.
+`bench/` holds the `crash-workload` binary, because only `softshell-bench` and
 `softshell-fuzz` may depend on every crate. It opens a database over `OsVfs` and runs the
 deterministic workload of a seed until it is killed: commits of one to eight puts and deletes
 over 400 keys, all under `SyncPolicy::Always`, with an explicit flush about once in 64 steps and
@@ -310,8 +310,8 @@ workload's live keys, compacts into level 2. After each commit returns, it print
 - The verifier reopens the database and checks that it holds exactly the workload's state after
   the last acknowledged commit, or after the one after it, which may have become durable before
   the kill stopped its `ack`: in a forward scan, a reverse scan, and a read of each of the 400
-  keys. Then it checks that the database takes a new commit and keeps it across a reopen. Once
-  M4.4 builds `Storage::check`, the verifier also requires it to find nothing.
+  keys. Then it requires `Storage::check` to find no problem in the database's files, and checks
+  that the database takes a new commit and keeps it across a reopen.
 - A round is a finding when the verifier fails, or when `crash-workload` ends before its kill. A
   finding moves the directory the kill left to `<target>/crash-findings/<seed>/`, where
   `<target>` is cargo's target directory, `target/` unless `CARGO_TARGET_DIR` names another. It

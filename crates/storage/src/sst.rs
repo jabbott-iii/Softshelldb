@@ -645,8 +645,19 @@ pub enum SstError {
     /// and `properties`.
     BadMetaindex,
     /// The properties disagree with themselves or with the rest of the
-    /// file, as [`TableProperties`] says.
+    /// file, as [`TableProperties`] says, or, as
+    /// [`Storage::check`](crate::db::Storage::check) finds, with the data
+    /// blocks: their entry count, smallest or largest key, sequence range,
+    /// or size before compression.
     BadProperties,
+    /// The bloom filter rejects user keys that the data blocks hold, so a
+    /// lookup of any of them would skip the file and miss its versions.
+    /// Only [`Storage::check`](crate::db::Storage::check), which reads
+    /// every block, finds it.
+    FilterMissesKeys {
+        /// How many user keys the filter rejects.
+        keys: u64,
+    },
 }
 
 impl SstError {
@@ -734,6 +745,10 @@ impl fmt::Display for SstError {
             Self::BadProperties => f.write_str(
                 "the properties block disagrees with itself or with the rest of the file",
             ),
+            Self::FilterMissesKeys { keys } => write!(
+                f,
+                "the bloom filter rejects {keys} user keys that the data blocks hold"
+            ),
         }
     }
 }
@@ -756,7 +771,8 @@ impl Error for SstError {
             | Self::Misplaced { .. }
             | Self::IndexMismatch
             | Self::BadMetaindex
-            | Self::BadProperties => None,
+            | Self::BadProperties
+            | Self::FilterMissesKeys { .. } => None,
         }
     }
 }

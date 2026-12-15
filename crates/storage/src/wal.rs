@@ -347,6 +347,10 @@ pub struct Replayer {
     limits: Limits,
     /// The last sequence number replayed, or `after` before the first.
     last: Sequence,
+    /// Whether the next batch must start right after `last`. Only
+    /// [`forget_anchor`](Self::forget_anchor) clears it, until a batch is
+    /// read.
+    anchored: bool,
 }
 
 impl Replayer {
@@ -358,7 +362,17 @@ impl Replayer {
             database,
             limits,
             last: after,
+            anchored: true,
         }
+    }
+
+    /// Lets the next batch start at any sequence number, as the first of a
+    /// log whose earlier batches are unknown. `Storage::check` reads the
+    /// live segments of an open database this way after a segment it
+    /// couldn't read, so one damaged or deleted segment isn't reported
+    /// again as a gap in the next.
+    pub(crate) const fn forget_anchor(&mut self) {
+        self.anchored = false;
     }
 
     /// The last sequence number replayed so far, or `after` before the
@@ -515,7 +529,7 @@ impl Replayer {
             .map_err(|err| batch_error(path, offset, err))?;
         // `Sequence::MAX` is below `u64::MAX`, so this never saturates.
         let expected = self.last.get().saturating_add(1);
-        if first.get() != expected {
+        if self.anchored && first.get() != expected {
             return Err(corruption(
                 path,
                 offset,
@@ -538,12 +552,13 @@ impl Replayer {
         })?;
         apply(first, batch)?;
         self.last = last;
+        self.anchored = true;
         Ok(())
     }
 }
 
 /// The whole contents of the file at `path`.
-fn read_file(vfs: &dyn Vfs, path: &Path) -> Result<Vec<u8>, StorageError> {
+pub(crate) fn read_file(vfs: &dyn Vfs, path: &Path) -> Result<Vec<u8>, StorageError> {
     let file = vfs.open_read(path).map_err(StorageError::Io)?;
     // A `u64` always fits the `usize` of the 64-bit targets (ADR-0006).
     let len = usize::try_from(file.len()).unwrap_or(usize::MAX);

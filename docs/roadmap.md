@@ -1237,6 +1237,8 @@ durable), ADR-0016 (checksums and versioned formats), and ADR-0018 (our own test
     `Storage::check` comes with M4.4, whose note says to add it. Until then it compares a forward
     scan, a reverse scan, and a read of each of the workload's 400 keys with the workload's state,
     and requires one more commit to survive a reopen.
+  - Note: 2026-12-15: M4.4 added `Storage::check` to the verifier, which now fails a round when
+    the check reports a problem.
   - Note: 2026-12-14: on the development machine's ext4 file system, the workload commits about
     every 7 ms, bound by `fsync`, and a round takes about 1 s with its verification.
     `cargo xtask crash --minutes 5` made 354 kills and found all 24,435 acknowledged commits after
@@ -1462,7 +1464,7 @@ cache), and ADR-0016 (checksums and versioned formats).
     `cargo test -p softshell-storage --features dev --offline --locked op_counts` (expect every
     result `ok`)
 
-- [ ] **M4.4 — storage: checkpoints, integrity checks, and stats**
+- [x] **M4.4 — storage: checkpoints, integrity checks, and stats**
   - Note (from M3.4): 2026-12-05: `Table::open` checks only what it can without reading every data
     block. So `check()` must read every block of each table and compare it with the properties: the
     entry count, the smallest key, the raw data size, and the sequence range. It must also check
@@ -1490,6 +1492,35 @@ cache), and ADR-0016 (checksums and versioned formats).
     `cache::BlockCache::get`, which every data block lookup of a table opened through the caches
     calls, under the lock of the block's shard. `tree::Tree` holds the `Caches`. A
     `block_cache_bytes` of 0 makes every lookup a miss.
+  - Note: 2026-12-15: built `Storage::checkpoint`, `Storage::check`, the new public `check`
+    module with `CheckReport`, the crate-private `checkpoint` module, and the rest of
+    `StorageStats`, with `LevelStats` and `SYNC_BUCKETS`. "Checkpoints, checks, and stats" in
+    [`subsystems/storage-engine.md`](subsystems/storage-engine.md) records what the code settled.
+    `checkpoint` returns `Result<(), StorageError>`, as the spec's sketch has it. New error
+    variants, each in a `#[non_exhaustive]` enum: `CorruptionDetail::DiffersFromManifest`,
+    `InvalidInput::DestinationNotEmpty`, and `SstError::FilterMissesKeys`.
+  - Note: 2026-12-15: unlike the design, a checkpoint doesn't flush. A flush writes the commits
+    after the visible sequence number too, and the copy must hold exactly the visible ones. It copies the SST files of a snapshot's pinned version and writes the snapshot's
+    memtables, cut at its sequence number, to new level-0 files. The copy has no WAL segment.
+  - Note: 2026-12-15: the `dev` check after each install checks only the level invariants, 6 and
+    7, in memory. Listing the directory, to check invariant 9 as well, added a file system
+    operation to every install, which broke the operation counts that `tests/write_path.rs`
+    asserts under `--features dev`, as `cargo xtask ci` runs it. `compaction_invariants` still
+    checks invariant 9, and `check()` reports a missing SST file.
+  - Note: 2026-12-15: how the second `Accept` criterion is met: recovery reads `IDENTITY`,
+    `CURRENT`, the manifest, and every WAL segment, so a change to one of them fails the open, or
+    is a torn tail the open drops, before a check can run. `tests/corruption.rs` now runs `check`
+    after every open that succeeds, and requires each change the open lets through, all of them
+    in SST files, to be reported as corruption of that file at or before the changed byte; and a
+    database recovered past a torn tail, and each unchanged image, to check sound. With `check`
+    made to report nothing, four of the `corruption` tests failed, on 849 to 1,086 changes each.
+  - Note: 2026-12-15: `user_bytes` counts each put's key and value and each delete's key, from the
+    batch, not the memtable's bytes, which add an 8-byte trailer to each key. The four
+    `assert_eq!(storage.stats(), StorageStats::default())` lines in `tests/backpressure.rs` now
+    compare the four backpressure counters with 0, because a database that held no commit back
+    still counts its flushes and syncs. The user agreed to this test change on 2026-12-15.
+  - Note: 2026-12-15: `crash-workload --verify` now fails a round when `Storage::check` reports a
+    problem, after the state comparison, as the note from M3.8 asked.
   - Depends: M4.1
   - Do:
     - Build `Storage::checkpoint`, `Storage::check`, `CheckReport`, and `StorageStats`, as
@@ -1523,6 +1554,12 @@ cache), and ADR-0016 (checksums and versioned formats).
     `cargo xtask ci` (expect `== ci: all 9 checks passed`)
 
 - [ ] **M4.6 — cli: `softshell check`, `dump`, and `stats`**
+  - Note (from M4.4): 2026-12-15: `Storage` has no read-only open. Recovery flushes the WAL into
+    a level-0 file, writes a new manifest and `CURRENT`, and deletes the old WAL segments and
+    manifest, so `softshell check`, which the CLI spec says opens the database read-only, would
+    change the files it checks. Damage to `IDENTITY`, `CURRENT`, the manifest, or a WAL segment
+    also fails the open with `Corruption` before `Storage::check` can run, so `admin::check_dir`
+    must report an open that fails with `Corruption` as a problem too, with its file and offset.
   - Depends: M4.4
   - Do:
     - Build `softshelldb::admin` (`check_dir`, `dump_file`, and `stats_dir`), as "Tools for the
@@ -1623,6 +1660,11 @@ ADR-0012 (one ordered key space and the catalog), and ADR-0019 (standard-library
     `cargo xtask fuzz-smoke --target catalog_entry --secs 60` (expect no findings)
 
 - [ ] **M5.5 — softshelldb: the maintenance thread, checkpoints, and stats**
+  - Note (from M4.4): 2026-12-15: `Storage::checkpoint` copies every SST file through the `Vfs`,
+    which has no call for a hard link, and writes the memtables, cut at the snapshot, to new SST
+    files instead of copying the WAL. "Checkpoints, checks, and stats" in
+    [`subsystems/facade.md`](subsystems/facade.md) plans hard links and a WAL copy; either needs
+    the `Vfs` and the storage engine to change first.
   - Depends: M5.4, M4.4
   - Do:
     - Build the maintenance thread with the dropped-keyspace sweep and the stats refresh,

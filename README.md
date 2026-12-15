@@ -71,7 +71,13 @@ snapshot keeps reading what it read. Backpressure slows commits down,
 then stops them, while compaction or the flush thread falls behind, so
 level 0 and the memtables waiting in memory stay bounded. A block cache
 keeps recently read data blocks in memory, and a table cache keeps
-recently used SST files open, each up to a configured limit. Its
+recently used SST files open, each up to a configured limit. A
+checkpoint copies a running database, holding exactly the commits
+visible when it began, to a directory where it opens as a database. An
+integrity check reads every block of every live file while writes go
+on, and reports every problem with its file and offset, and stats count
+each level's files and bytes, flushes, compactions, WAL syncs, cache
+hits, and filter probes. Its
 tests crash it with `FaultVfs` at every sync point, under each sync
 policy, and check that it recovers a prefix of the commit order holding
 every commit promised durable. They also change every byte of a
@@ -80,15 +86,15 @@ data, and check random operations and reopens against a model. A crash
 runner, `cargo xtask crash`, kills a real process at random moments while
 it commits to a database on disk, then reopens what each kill left and
 checks that it holds every acknowledged commit, and exactly the state
-after one of the workload's commits. Its kills land during compactions
-too. The other
+after one of the workload's commits, with no problem the integrity
+check can find. Its kills land during compactions too. The other
 crates are still stubs. The 10 published crates hold their names on
 crates.io as empty 0.1.0 crates, released from a version tag by the
 release workflow. M0.8, the CI workflow on four runners, waits on its
 first run from a pull request. M1.3
 and M1.4, the real filesystem on macOS and Windows, wait on M0.8. The
-next task is M4.4: checkpoints, integrity checks, and stats, which will
-copy a running database, check every file it holds, and report counters.
+next task is M4.5: the benchmark harness, which will measure the
+storage engine against its performance budgets on the reference machine.
 The design, the decisions behind it, and the task-by-task plan are in
 [`docs/`](docs):
 

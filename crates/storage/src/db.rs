@@ -36,6 +36,7 @@ use softshell_platform::vfs::{FileLock, Vfs};
 
 use crate::batch::WriteBatch;
 use crate::cache::Caches;
+use crate::check::CheckReport;
 use crate::commit::{CommitTicket, Shared, SyncPolicy};
 use crate::compaction::{BackgroundMode, Settings};
 use crate::error::StorageError;
@@ -45,7 +46,7 @@ use crate::manifest::ROTATE_BYTES;
 use crate::memtable::MemTable;
 use crate::recovery::recover;
 use crate::tree::{Registration, Tree};
-use crate::version::Version;
+use crate::version::{LEVELS, Version};
 
 /// The file in the database directory that an open [`Storage`] holds an
 /// exclusive lock on. It holds no data.
@@ -157,15 +158,49 @@ impl Default for StorageOptions {
     }
 }
 
-/// What a [`Storage`] has done since it was opened, as [`Storage::stats`]
-/// reports it.
+/// The number of buckets in [`StorageStats::commits_per_sync`].
+pub const SYNC_BUCKETS: usize = 16;
+
+/// What a [`Storage`] has done since it was opened, and the size of each
+/// level now, as [`Storage::stats`] reports it.
 ///
-/// It counts the commits that backpressure held back while flushes or
-/// compactions fell behind. Roadmap task M4.4 adds the engine's other
-/// counters, so new fields may come in any release.
+/// Every counter starts at 0 when the database opens: the work of an
+/// earlier open, and of recovery, isn't counted. Each counter is exact,
+/// but they are read one at a time while the engine runs, so two of them
+/// may be a moment apart. New fields may come in any release.
+///
+/// ```
+/// use std::path::Path;
+/// use std::sync::Arc;
+///
+/// use softshell_core::limits::Limits;
+/// use softshell_platform::mem::MemVfs;
+/// use softshell_storage::batch::WriteBatch;
+/// use softshell_storage::commit::SyncPolicy;
+/// use softshell_storage::db::{Storage, StorageOptions};
+///
+/// let storage = Storage::open(Arc::new(MemVfs::new()), Path::new("db"), StorageOptions::default())?;
+/// let mut batch = WriteBatch::new(1 << 20, &Limits::default());
+/// batch.put(b"tide", b"high")?;
+/// storage.write(batch, SyncPolicy::Always)?;
+/// storage.flush()?;
+///
+/// let stats = storage.stats();
+/// assert_eq!(stats.user_bytes, 8);
+/// assert_eq!((stats.wal_syncs, stats.flushes), (1, 1));
+/// assert_eq!(stats.levels[0].files, 1);
+/// assert!(stats.write_amplification().is_some_and(|amp| amp > 1.0));
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct StorageStats {
+    /// Each level's files and the work compactions did on it, from level 0
+    /// to level 6.
+    pub levels: [LevelStats; LEVELS],
+    /// The bytes of the keys and values commits wrote: each put's key and
+    /// value, and each delete's key. Write amplification divides by it.
+    pub user_bytes: u64,
     /// Commits that waited 1 ms because level 0 held
     /// [`StorageOptions::l0_slowdown`] files or more.
     pub slowed_commits: u64,
@@ -179,6 +214,97 @@ pub struct StorageStats {
     /// The time commits spent slowed down or stalled, summed over the
     /// commits, each counted when it ends.
     pub stall_time: Duration,
+    /// The WAL syncs that succeeded.
+    pub wal_syncs: u64,
+    /// How many commits each successful WAL sync made durable, as a
+    /// histogram: bucket `i` counts the syncs that covered from `2^i` to
+    /// `2^(i+1) − 1` commits, so bucket 0 counts the syncs of one commit,
+    /// bucket 1 those of 2 or 3, and so on. The last bucket also counts
+    /// every larger sync. Group commit shows as syncs in the higher
+    /// buckets.
+    pub commits_per_sync: [u64; SYNC_BUCKETS],
+    /// The memtables flushed to level-0 files.
+    pub flushes: u64,
+    /// The time flushes took, from writing the file to installing it,
+    /// summed.
+    pub flush_time: Duration,
+    /// The compactions that installed: merges and rewrites, and the
+    /// compactions that delete files a compaction filter emptied, without
+    /// reading them.
+    pub compactions: u64,
+    /// The time those compactions took, from reading their first file to
+    /// installing their last, summed.
+    pub compaction_time: Duration,
+    /// Data block lookups of reads and compactions that the block cache
+    /// served.
+    pub block_cache_hits: u64,
+    /// Data block lookups of reads and compactions that the block cache
+    /// didn't serve. A [`StorageOptions::block_cache_bytes`] of 0 makes
+    /// every lookup a miss.
+    pub block_cache_misses: u64,
+    /// The data blocks that reads and compactions read from SST files
+    /// after a miss. [`check`](Storage::check), which reads every block of
+    /// every file on its own, isn't counted.
+    pub data_blocks_read: u64,
+    /// Point reads that probed a file's bloom filter: one for each file a
+    /// [`get`](Storage::get) searched.
+    pub filter_probes: u64,
+    /// Probes the filter passed for a file that then held no version of
+    /// the key at or before the read's sequence number: the searches the
+    /// filter could have saved.
+    pub filter_false_positives: u64,
+}
+
+impl StorageStats {
+    /// Write amplification: the bytes flushes and compactions wrote to SST
+    /// files, over every level, divided by [`user_bytes`](Self::user_bytes).
+    /// `None` before the first commit.
+    #[must_use]
+    pub fn write_amplification(&self) -> Option<f64> {
+        let written: u64 = self.levels.iter().map(|level| level.bytes_written).sum();
+        ratio(written, self.user_bytes)
+    }
+
+    /// Space amplification, estimated as the bytes of every level's files
+    /// divided by the bytes of the deepest level that holds any. In a
+    /// tree whose deepest level holds every key once, older versions and
+    /// tombstones in the levels above make up the rest. `None` while no
+    /// level holds a file.
+    #[must_use]
+    pub fn space_amplification(&self) -> Option<f64> {
+        let total: u64 = self.levels.iter().map(|level| level.bytes).sum();
+        let deepest = self.levels.iter().rev().find(|level| level.files > 0)?;
+        ratio(total, deepest.bytes)
+    }
+}
+
+/// `numerator / denominator`, or `None` when the denominator is 0.
+fn ratio(numerator: u64, denominator: u64) -> Option<f64> {
+    // No `From` converts a `u64` to an `f64`. `as` rounds a value past
+    // 2^53 to the nearest `f64`, which moves the ratio by less than one
+    // part in 2^52; smaller values convert exactly.
+    (denominator > 0).then(|| numerator as f64 / denominator as f64)
+}
+
+/// One level's files now, and what flushes and compactions did to it since
+/// the database opened, in [`StorageStats::levels`].
+///
+/// New fields may come in any release.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct LevelStats {
+    /// The files the level holds now.
+    pub files: usize,
+    /// Their size, in bytes.
+    pub bytes: u64,
+    /// The compactions that wrote new files into the level: merges from
+    /// the level above, and rewrites of the level's own files.
+    pub compactions: u64,
+    /// The bytes of the level's files that compactions read and merged.
+    pub bytes_read: u64,
+    /// The bytes of the files that flushes, into level 0, and compactions
+    /// wrote into the level.
+    pub bytes_written: u64,
 }
 
 /// A view of the database at one sequence number: every commit up to it,
@@ -694,11 +820,114 @@ impl Storage {
         self.shut_down()
     }
 
-    /// What the storage has done since it was opened: today, how often and
-    /// how long backpressure held commits back.
+    /// What the storage holds and has done since it was opened: each
+    /// level's files and bytes, the bytes commits wrote and the WAL syncs
+    /// that made them durable, flushes and compactions, reads through the
+    /// block cache and the bloom filters, and how often and how long
+    /// backpressure held commits back. See [`StorageStats`].
     #[must_use]
     pub fn stats(&self) -> StorageStats {
         self.shared.stats()
+    }
+
+    /// Writes a copy of the database into `dest`, as of the visible state
+    /// when it starts, while commits, flushes, and compactions go on. The
+    /// copy opens as a database, with the same database ID, holding exactly
+    /// the commits that were visible when the checkpoint began.
+    ///
+    /// `dest` must be an empty directory, or missing; it and its parents
+    /// are created. The copy holds every SST file the snapshot's version
+    /// lists, copied through the `Vfs`, and one new level-0 SST file for
+    /// each memtable that holds a commit of the snapshot. It has no WAL
+    /// segment. Every file is synced, and `CURRENT` is written last, so a
+    /// copy that a crash or an error cuts short has no `CURRENT`: opening it
+    /// fails if it holds an SST file, and otherwise creates a new, empty
+    /// database. Delete it, and try again.
+    ///
+    /// ```
+    /// use std::path::Path;
+    /// use std::sync::Arc;
+    ///
+    /// use softshell_core::limits::Limits;
+    /// use softshell_platform::mem::MemVfs;
+    /// use softshell_storage::batch::WriteBatch;
+    /// use softshell_storage::commit::SyncPolicy;
+    /// use softshell_storage::db::{Storage, StorageOptions};
+    ///
+    /// let vfs = Arc::new(MemVfs::new());
+    /// let storage = Storage::open(vfs.clone(), Path::new("db"), StorageOptions::default())?;
+    /// let mut batch = WriteBatch::new(1 << 20, &Limits::default());
+    /// batch.put(b"tide", b"low")?;
+    /// storage.write(batch, SyncPolicy::Always)?;
+    /// storage.checkpoint(Path::new("copy"))?;
+    ///
+    /// let copy = Storage::open(vfs, Path::new("copy"), StorageOptions::default())?;
+    /// assert_eq!(copy.get(b"tide", &copy.snapshot())?, Some(b"low".to_vec()));
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// - [`StorageError::InvalidInput`] with
+    ///   [`InvalidInput::DestinationNotEmpty`](crate::error::InvalidInput::DestinationNotEmpty)
+    ///   when `dest` holds anything.
+    /// - [`StorageError::Io`] when a file can't be read, written, or
+    ///   synced, or `dest` can't be created.
+    /// - [`StorageError::Corruption`] when an SST file to copy isn't the
+    ///   size the manifest records.
+    /// - [`StorageError::Limit`] when a memtable's versions don't fit one
+    ///   SST file under [`StorageOptions::limits`].
+    ///
+    /// None of them halts writes: the database itself is unchanged.
+    pub fn checkpoint(&self, dest: &Path) -> Result<(), StorageError> {
+        let at = self.snapshot();
+        self.shared.checkpoint(
+            &crate::checkpoint::Pinned {
+                sequence: at.sequence,
+                memtables: &at.memtables,
+                version: &at.version,
+            },
+            dest,
+        )
+    }
+
+    /// Reads every file of the database and checks it, while commits,
+    /// flushes, and compactions go on, and returns what it found. The
+    /// [`check`](crate::check) module says what it checks.
+    ///
+    /// It goes on after each problem, so the report lists them all, each
+    /// naming its file and, for corruption, the offset in it. Reads find
+    /// damage only in the blocks they reach, so run a check to find damage
+    /// that no read has reached yet. It reads every byte of every SST file
+    /// and live WAL segment, so it takes about as long as reading the whole
+    /// database once.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::path::Path;
+    /// use std::sync::Arc;
+    ///
+    /// use softshell_core::limits::Limits;
+    /// use softshell_platform::mem::MemVfs;
+    /// use softshell_storage::batch::WriteBatch;
+    /// use softshell_storage::commit::SyncPolicy;
+    /// use softshell_storage::db::{Storage, StorageOptions};
+    ///
+    /// let storage = Storage::open(Arc::new(MemVfs::new()), Path::new("db"), StorageOptions::default())?;
+    /// let mut batch = WriteBatch::new(1 << 20, &Limits::default());
+    /// batch.put(b"tide", b"low")?;
+    /// storage.write(batch, SyncPolicy::Always)?;
+    /// storage.flush()?;
+    ///
+    /// let report = storage.check();
+    /// assert!(report.is_sound(), "{report}");
+    /// assert_eq!((report.tables, report.entries), (1, 1));
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    #[must_use]
+    pub fn check(&self) -> CheckReport {
+        self.shared.check()
     }
 
     /// The tree of files, for tests.

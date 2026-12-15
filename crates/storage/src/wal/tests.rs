@@ -656,6 +656,48 @@ fn a_gap_inside_a_segment_is_corruption_at_the_batch_after_it() {
 }
 
 #[test]
+fn a_replayer_that_forgets_its_anchor_takes_the_next_batch_wherever_it_starts() {
+    let vfs = mem();
+    write_segment(&vfs, DB, 1, &[(5, &puts(1, 1)), (6, &puts(2, 1))]);
+    let bytes = read(&vfs, &path(1));
+    let read_with = |forget: bool| {
+        let mut replayer = Replayer::new(DB, seq(1), Limits::default());
+        if forget {
+            replayer.forget_anchor();
+        }
+        let mut applied = Vec::new();
+        let result =
+            replayer.read_segment(&path(1), 1, &bytes, FilePosition::Earlier, |first, _| {
+                applied.push(first);
+                Ok(())
+            });
+        (
+            result.map(|torn| torn.is_none()),
+            applied,
+            replayer.last_sequence(),
+        )
+    };
+    // Anchored after 1, a first batch at 5 is a gap.
+    let (result, applied, last) = read_with(false);
+    assert_eq!(
+        corruption(result.map(|_| None)),
+        (
+            path(1),
+            39,
+            CorruptionDetail::SequenceGap {
+                expected: 2,
+                found: seq(5)
+            }
+        )
+    );
+    assert_eq!((applied, last), (vec![], seq(1)));
+    // Unanchored, it starts at 5, and the anchor holds again after it.
+    let (result, applied, last) = read_with(true);
+    assert!(result.unwrap(), "the segment reads to its end");
+    assert_eq!((applied, last), (vec![seq(5), seq(6)], seq(7)));
+}
+
+#[test]
 fn a_batch_repeated_in_the_next_segment_is_corruption() {
     let vfs = mem();
     let two = puts(2, 1);

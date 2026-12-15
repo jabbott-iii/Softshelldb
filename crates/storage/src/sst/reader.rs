@@ -33,7 +33,7 @@ use super::{
     TRAILER_LEN, TableProperties,
 };
 use crate::bloom::BloomFilter;
-use crate::cache::{BlockCache, BlockKey};
+use crate::cache::{BlockCache, BlockKey, ReadEvent};
 use crate::error::{CorruptionDetail, Location, Measure, StorageError};
 use crate::key::{self, InternalKey, Sequence, ValueKind};
 
@@ -71,6 +71,11 @@ struct Inner {
     file_bytes: u64,
     /// The index block's offset, where errors in its handles are found.
     index_offset: u64,
+    /// The filter block's offset, where a problem with the filter is found.
+    filter_offset: u64,
+    /// The properties block's offset, where a problem with the properties
+    /// is found.
+    properties_offset: u64,
     /// The index block.
     index: Arc<Block>,
     /// The bloom filter.
@@ -198,6 +203,8 @@ impl Table {
                 file: reader,
                 file_bytes,
                 index_offset: footer.index.offset,
+                filter_offset,
+                properties_offset: at,
                 index,
                 filter,
                 properties,
@@ -251,16 +258,86 @@ impl Table {
     /// opened with.
     pub fn get(&self, user_key: &[u8], at: Sequence) -> Result<Option<TableEntry>, StorageError> {
         if !self.may_contain(user_key) {
+            self.inner.count(ReadEvent::FilterProbe {
+                false_positive: false,
+            });
             return Ok(None);
         }
         let inner = &*self.inner;
         let target = InternalKey::new(user_key, at, ValueKind::Put);
         let mut cursor = TwoLevel::new(inner);
         cursor.seek(inner, target.as_bytes())?;
-        if !cursor.is_valid() || cursor.user_key() != user_key {
+        let found = cursor.is_valid() && cursor.user_key() == user_key;
+        inner.count(ReadEvent::FilterProbe {
+            false_positive: !found,
+        });
+        if !found {
             return Ok(None);
         }
         cursor.entry(inner).map(Some)
+    }
+
+    /// Reads every data block from the file, ignoring the block cache, and
+    /// checks the file as a whole: each block as a read would check it,
+    /// then that the properties agree with the blocks (the entry count,
+    /// the smallest and largest keys, the sequence range, and the data's
+    /// size before compression) and that the bloom filter passes every
+    /// user key the blocks hold. A lookup trusts the filter, so a filter
+    /// that misses a key would hide the key's versions, and only this
+    /// check finds that.
+    ///
+    /// It goes on past a damaged block, so `problems` gets one error for
+    /// each damaged block, and each user key the filter misses. The
+    /// properties are compared only when every block read.
+    pub(crate) fn verify(&self, problems: &mut Vec<StorageError>) -> TableTally {
+        let inner = &*self.inner;
+        let mut tally = TableTally::default();
+        let mut seen = Seen::default();
+        let mut index = BlockCursor::new(Arc::clone(&inner.index));
+        if let Err(error) = index.seek_to_first() {
+            problems.push(inner.index_error(error));
+            return tally;
+        }
+        let mut whole = true;
+        while index.is_valid() {
+            let block = handle_in(&index, Part::Index)
+                .map_err(|e| inner.index_error(e))
+                .and_then(|handle| inner.read_data_block(&index, handle).map(|b| (handle, b)));
+            match block {
+                Ok((handle, block)) => {
+                    tally.data_blocks = tally.data_blocks.saturating_add(1);
+                    let at = handle.offset;
+                    if let Err(error) = seen.add_block(&block, &inner.filter, &mut tally) {
+                        whole = false;
+                        problems.push(inner.file.error(at, error));
+                    }
+                }
+                Err(error) => {
+                    whole = false;
+                    problems.push(error);
+                }
+            }
+            if let Err(error) = index.advance() {
+                problems.push(inner.index_error(error));
+                return tally;
+            }
+        }
+        if seen.missed_by_filter > 0 {
+            problems.push(inner.file.error(
+                inner.filter_offset,
+                SstError::FilterMissesKeys {
+                    keys: seen.missed_by_filter,
+                },
+            ));
+        }
+        if whole && !seen.matches(&inner.properties) {
+            problems.push(
+                inner
+                    .file
+                    .error(inner.properties_offset, SstError::BadProperties),
+            );
+        }
+        tally
     }
 
     /// Every version of every user key in `user_keys`, in internal-key
@@ -725,7 +802,100 @@ impl TwoLevel {
     }
 }
 
+/// What [`Table::verify`] read.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct TableTally {
+    /// The data blocks it read and checked.
+    pub(crate) data_blocks: u64,
+    /// The entries in those blocks.
+    pub(crate) entries: u64,
+}
+
+/// What [`Table::verify`] has found in the data blocks so far, to compare
+/// with the properties.
+#[derive(Debug, Default)]
+struct Seen {
+    entries: u64,
+    smallest: Option<InternalKey>,
+    largest: Option<InternalKey>,
+    sequences: Option<(Sequence, Sequence)>,
+    raw_data_bytes: u64,
+    /// The last user key whose filter probe was made.
+    user_key: Option<Vec<u8>>,
+    /// The user keys the filter rejected.
+    missed_by_filter: u64,
+}
+
+impl Seen {
+    /// Adds the entries of `block`, a data block read in file order, and
+    /// probes `filter` with each user key that starts there.
+    ///
+    /// # Errors
+    ///
+    /// [`SstError::NotInternalKey`], or an error walking the block, which
+    /// [`Block::decode`] has already ruled out.
+    fn add_block(
+        &mut self,
+        block: &Arc<Block>,
+        filter: &BloomFilter,
+        tally: &mut TableTally,
+    ) -> Result<(), SstError> {
+        self.raw_data_bytes = self
+            .raw_data_bytes
+            .saturating_add(u64::try_from(block.size()).unwrap_or(u64::MAX));
+        let mut cursor = BlockCursor::new(Arc::clone(block));
+        cursor.seek_to_first()?;
+        while cursor.is_valid() {
+            let key = InternalKey::decode(cursor.key()).ok_or(SstError::NotInternalKey {
+                part: Part::Data,
+                offset: u64::try_from(cursor.offset()).unwrap_or(u64::MAX),
+            })?;
+            self.add_key(key, filter);
+            tally.entries = tally.entries.saturating_add(1);
+            cursor.advance()?;
+        }
+        Ok(())
+    }
+
+    /// Adds one entry's key.
+    fn add_key(&mut self, key: InternalKey, filter: &BloomFilter) {
+        self.entries = self.entries.saturating_add(1);
+        let sequence = key.sequence();
+        self.sequences = Some(match self.sequences {
+            None => (sequence, sequence),
+            Some((low, high)) => (low.min(sequence), high.max(sequence)),
+        });
+        if self.user_key.as_deref() != Some(key.user_key()) {
+            if !filter.may_contain(key.user_key()) {
+                self.missed_by_filter = self.missed_by_filter.saturating_add(1);
+            }
+            self.user_key = Some(key.user_key().to_vec());
+        }
+        if self.smallest.is_none() {
+            self.smallest = Some(key.clone());
+        }
+        self.largest = Some(key);
+    }
+
+    /// Whether the blocks hold what `properties` say.
+    fn matches(&self, properties: &TableProperties) -> bool {
+        self.entries == properties.entries
+            && self.smallest.as_ref() == Some(&properties.smallest)
+            && self.largest.as_ref() == Some(&properties.largest)
+            && self.sequences == Some((properties.smallest_sequence, properties.largest_sequence))
+            && self.raw_data_bytes == properties.raw_data_bytes
+    }
+}
+
 impl Inner {
+    /// Counts `event` in the block cache's counters, when the table reads
+    /// through the block cache. A table opened on its own counts nothing.
+    fn count(&self, event: ReadEvent) {
+        if let Some(cached) = &self.cached {
+            cached.cache.count(event);
+        }
+    }
+
     /// An error found in the index block.
     fn index_error(&self, error: SstError) -> StorageError {
         self.file.error(self.index_offset, error)
@@ -762,6 +932,7 @@ impl Inner {
         }
         let block = self.read_data_block(index, handle)?;
         if let Some((cache, key)) = key {
+            cache.count(ReadEvent::BlockRead);
             cache.insert(key, &block);
         }
         Ok(block)

@@ -21,6 +21,7 @@
     reason = "test code indexes with known-good values"
 )]
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use softshell_core::bytes::{ByteReader, ByteWriter};
@@ -28,9 +29,13 @@ use softshell_core::crc32c;
 use softshell_core::error::CoreError;
 use softshell_core::limits::Limits;
 use softshell_core::varint;
+use softshell_platform::mem::MemVfs;
+use softshell_platform::vfs::Vfs;
 
 use super::*;
+use crate::error::{CorruptionDetail, StorageError};
 use crate::key::{InternalKey, Sequence, ValueKind};
+use crate::sst::reader::TableTally;
 
 fn seq(n: u64) -> Sequence {
     Sequence::new(n).unwrap()
@@ -922,6 +927,10 @@ fn sst_errors_say_what_is_wrong_without_key_bytes() {
             SstError::IndexMismatch,
             "a data block's keys don't fit between its index entry and the one before it",
         ),
+        (
+            SstError::FilterMissesKeys { keys: 3 },
+            "the bloom filter rejects 3 user keys that the data blocks hold",
+        ),
     ];
     for (error, text) in cases {
         assert_eq!(error.to_string(), text);
@@ -946,4 +955,204 @@ fn sst_errors_say_what_is_wrong_without_key_bytes() {
         Some(CoreError::VarintNonMinimal { offset: 2 }.to_string())
     );
     assert!(std::error::Error::source(&SstError::BadMetaindex).is_none());
+}
+
+// `Table::verify`, which `Storage::check` runs on each table.
+
+/// The directory the verify tests write their table in.
+fn table_dir() -> &'static std::path::Path {
+    std::path::Path::new("db")
+}
+
+/// A table of `count` puts, `k001` and on, each with a value of 100 bytes,
+/// in data blocks of 512 bytes, all stored uncompressed, so a test can
+/// change its blocks in place. Returns its file system and path.
+fn plain_table(count: u64) -> (MemVfs, PathBuf) {
+    let vfs = MemVfs::new();
+    vfs.create_dir_all(table_dir()).unwrap();
+    let options = TableOptions {
+        block_bytes: 512,
+        compression: Compression::None,
+    };
+    let mut writer =
+        TableWriter::create(&vfs, table_dir(), 1, options, &Limits::default()).unwrap();
+    for n in 1..=count {
+        writer
+            .add(format!("k{n:03}").as_bytes(), seq(n), Some(&[b'v'; 100]))
+            .unwrap();
+    }
+    let path = writer.finish().unwrap().path;
+    (vfs, path)
+}
+
+/// The whole file at `path`.
+fn file_bytes(vfs: &MemVfs, path: &std::path::Path) -> Vec<u8> {
+    let file = vfs.open_read(path).unwrap();
+    let mut bytes = vec![0; usize::try_from(file.len()).unwrap()];
+    file.read_exact_at(0, &mut bytes).unwrap();
+    bytes
+}
+
+/// Replaces the file at `path` with `bytes`.
+fn replace_file(vfs: &MemVfs, path: &std::path::Path, bytes: &[u8]) {
+    vfs.remove(path).unwrap();
+    vfs.create_new(path).unwrap().append(bytes).unwrap();
+}
+
+/// Where a table's data blocks, filter, and properties are, from its
+/// footer, index, and metaindex. Every block must be stored uncompressed.
+fn layout(bytes: &[u8]) -> (Vec<BlockHandle>, BlockHandle, BlockHandle) {
+    let footer = Footer::decode(&bytes[bytes.len().checked_sub(FOOTER_BYTES).unwrap()..]).unwrap();
+    let entries = |handle: BlockHandle, kind| {
+        let start = usize::try_from(handle.offset).unwrap();
+        let end = start
+            .checked_add(usize::try_from(handle.size).unwrap())
+            .unwrap();
+        assert_eq!(bytes[end], Compression::None.to_byte());
+        let block = Block::decode(bytes[start..end].to_vec(), kind, &Limits::default()).unwrap();
+        let mut cursor = BlockCursor::new(Arc::new(block));
+        cursor.seek_to_first().unwrap();
+        let mut entries = Vec::new();
+        while cursor.is_valid() {
+            entries.push((cursor.key().to_vec(), cursor.value().to_vec()));
+            cursor.advance().unwrap();
+        }
+        entries
+    };
+    let handle = |value: &[u8]| BlockHandle::decode(&mut ByteReader::new(value)).unwrap();
+    let data = entries(footer.index, BlockKind::Index)
+        .iter()
+        .map(|(_, value)| handle(value))
+        .collect();
+    let meta = entries(footer.metaindex, BlockKind::Metaindex);
+    let named = |name: &[u8]| handle(&meta.iter().find(|(key, _)| key == name).unwrap().1);
+    (data, named(b"filter"), named(b"properties"))
+}
+
+/// Writes `contents` over the stored bytes of the uncompressed block at
+/// `handle`, which must be as long, and its trailer's checksum to match.
+fn rewrite_block(bytes: &mut [u8], handle: BlockHandle, contents: &[u8]) {
+    let start = usize::try_from(handle.offset).unwrap();
+    let end = start.checked_add(contents.len()).unwrap();
+    assert_eq!(u64::try_from(contents.len()).unwrap(), handle.size);
+    bytes[start..end].copy_from_slice(contents);
+    let type_byte = Compression::None.to_byte();
+    let checksum = crc32c::mask(crc32c::extend(crc32c::crc32c(contents), &[type_byte]));
+    let checksum_at = end.checked_add(1).unwrap()..end.checked_add(BLOCK_TRAILER_BYTES).unwrap();
+    bytes[checksum_at].copy_from_slice(&checksum.to_le_bytes());
+}
+
+/// Verifies the table at `path`, and returns what it found and counted.
+fn verify(vfs: &MemVfs, path: &std::path::Path) -> (Vec<StorageError>, TableTally) {
+    let table = Table::open(vfs, path, &Limits::default()).unwrap();
+    let mut problems = Vec::new();
+    let tally = table.verify(&mut problems);
+    (problems, tally)
+}
+
+/// The SST error of a corruption of `path` at `offset`, or a panic.
+fn sst_error_at(problem: &StorageError, path: &std::path::Path, offset: u64) -> SstError {
+    match problem {
+        StorageError::Corruption {
+            file,
+            offset: at,
+            detail: CorruptionDetail::Sst(error),
+        } if file == path && *at == offset => error.clone(),
+        other => panic!(
+            "expected an SST corruption of {} at {offset}, got {other:?}",
+            path.display()
+        ),
+    }
+}
+
+#[test]
+fn verify_reads_every_block_of_a_sound_table() {
+    let (vfs, path) = plain_table(20);
+    let (data, _, _) = layout(&file_bytes(&vfs, &path));
+    assert!(data.len() > 3, "{} data blocks", data.len());
+    let (problems, tally) = verify(&vfs, &path);
+    assert!(problems.is_empty(), "{problems:?}");
+    assert_eq!(
+        tally,
+        TableTally {
+            data_blocks: u64::try_from(data.len()).unwrap(),
+            entries: 20,
+        }
+    );
+}
+
+#[test]
+fn verify_reports_each_damaged_block_and_reads_the_rest() {
+    let (vfs, path) = plain_table(20);
+    let mut bytes = file_bytes(&vfs, &path);
+    let (data, _, _) = layout(&bytes);
+    for handle in [data[0], data[2]] {
+        bytes[usize::try_from(handle.offset)
+            .unwrap()
+            .checked_add(3)
+            .unwrap()] ^= 0x01;
+    }
+    replace_file(&vfs, &path, &bytes);
+    let (problems, tally) = verify(&vfs, &path);
+    assert_eq!(problems.len(), 2, "{problems:?}");
+    for (problem, handle) in problems.iter().zip([data[0], data[2]]) {
+        assert_eq!(
+            sst_error_at(problem, &path, handle.offset),
+            SstError::BlockChecksum {
+                part: Part::Data,
+                handle
+            }
+        );
+    }
+    // The other blocks read; the properties aren't compared, because the
+    // damaged blocks' entries are missing.
+    assert_eq!(
+        tally.data_blocks,
+        u64::try_from(data.len().checked_sub(2).unwrap()).unwrap()
+    );
+}
+
+#[test]
+fn verify_reports_properties_that_the_blocks_do_not_match() {
+    let (vfs, path) = plain_table(20);
+    let mut bytes = file_bytes(&vfs, &path);
+    let (_, _, at) = layout(&bytes);
+    let start = usize::try_from(at.offset).unwrap();
+    let stored = &bytes[start
+        ..start
+            .checked_add(usize::try_from(at.size).unwrap())
+            .unwrap()];
+    let mut properties = TableProperties::decode(stored, &Limits::default()).unwrap();
+    // 21 takes one varint byte, as 20 does, so the block keeps its size.
+    properties.entries = 21;
+    rewrite_block(&mut bytes, at, &properties.encode());
+    replace_file(&vfs, &path, &bytes);
+    let (problems, tally) = verify(&vfs, &path);
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert_eq!(
+        sst_error_at(&problems[0], &path, at.offset),
+        SstError::BadProperties
+    );
+    assert_eq!(tally.entries, 20);
+}
+
+#[test]
+fn verify_reports_a_filter_that_misses_keys() {
+    let (vfs, path) = plain_table(20);
+    let mut bytes = file_bytes(&vfs, &path);
+    let (_, filter, _) = layout(&bytes);
+    // A filter with no bit set rejects every key.
+    rewrite_block(
+        &mut bytes,
+        filter,
+        &vec![0; usize::try_from(filter.size).unwrap()],
+    );
+    replace_file(&vfs, &path, &bytes);
+    let (problems, tally) = verify(&vfs, &path);
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert_eq!(
+        sst_error_at(&problems[0], &path, filter.offset),
+        SstError::FilterMissesKeys { keys: 20 }
+    );
+    assert_eq!(tally.entries, 20);
 }

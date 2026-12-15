@@ -46,7 +46,11 @@ prefix's data; `Storage::compact_range` compacts a range on demand (M4.1). Backp
 commits down, then stops them, while compaction or the flush thread falls behind, and
 `Storage::stats` counts each stall (M4.2). A block cache keeps data blocks already read and
 checked, and a table cache keeps SST files open, so a read that needs them again reads nothing
-from the files (M4.3). The next release will publish them. The repository's
+from the files (M4.3). `Storage::checkpoint` writes a copy that opens as a database and holds
+exactly the commits visible when it began; `Storage::check` reads every block of every live file
+and reports every problem with its file and offset; and `Storage::stats` counts each level's
+files and bytes, flushes, compactions, WAL syncs, cache hits, and bloom filter probes, with write
+and space amplification (M4.4). The next release will publish them. The repository's
 tests crash the engine at every sync point and change every byte of its files (M3.7), and its
 crash runner kills a real process during commits, flushes, and compactions (M3.8). Version 0.2.0
 shipped before any of these crash tests ran, so don't keep data in it that you can't lose. Version
@@ -121,8 +125,10 @@ On Linux, `softshell_platform::os::OsVfs` puts the database on the real filesyst
 
 ## Features
 
-- `dev`, off by default: counters for the engine's own tests, today `MemTable::node_counts`, the
-  nodes the memtable's inserts create. Leave it off in release builds.
+- `dev`, off by default: checks and counters for the engine's own tests. It adds
+  `MemTable::node_counts`, the nodes the memtable's inserts create, and a check of the level
+  invariants after every flush and compaction installs its files, which panics on a broken one.
+  Leave it off in release builds.
 
 ## Platforms
 

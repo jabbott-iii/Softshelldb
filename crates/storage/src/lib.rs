@@ -29,7 +29,10 @@
 //! Leveled compaction merges the files level by level, in background threads or on the committing
 //! thread, and drops the versions no reader can see, including a dropped key prefix's. While the
 //! background threads fall behind, backpressure slows commits down, then stops them. A block cache
-//! and a table cache keep the data blocks and the open files that reads need again.
+//! and a table cache keep the data blocks and the open files that reads need again. A checkpoint
+//! copies the database as of one snapshot into a directory where it opens as a database, an
+//! integrity check reads every file and reports every problem it finds, and stats count what the
+//! engine holds and has done since it opened.
 //!
 //! It depends on `softshell-core`, `softshell-platform`, whose `Vfs` trait is its only way to
 //! files, and `softshell-codec`, whose record framing the WAL uses. It contains no `unsafe` code.
@@ -77,7 +80,15 @@
 //! - Backpressure: [`db::StorageOptions::l0_slowdown`], [`db::StorageOptions::l0_stop`], and
 //!   [`db::StorageOptions::max_immutable_memtables`] say when a commit waits for compaction or a
 //!   flush, and [`db::StorageOptions::stall_timeout`] how long it may.
-//!   [`db::Storage::stats`] returns [`db::StorageStats`], which counts the commits held back.
+//! - Checkpoints, checks, and stats: [`db::Storage::checkpoint`] writes a copy of the database
+//!   that holds exactly the commits visible when it began. [`db::Storage::check`] reads every
+//!   block of every live file, and returns a [`check::CheckReport`] of every problem, each naming
+//!   its file and offset. [`db::Storage::stats`] returns [`db::StorageStats`]: each level's
+//!   [`db::LevelStats`], WAL syncs with a histogram of commits per sync, flush and compaction
+//!   work, block cache and bloom filter counts, the commits backpressure held back, and write and
+//!   space amplification.
+//!   With the `dev` feature, every flush and compaction checks the level invariants after it
+//!   installs its files, and panics on a broken one.
 //! - SST files: [`sst::TableWriter`] writes versions in internal-key order to a new file, and
 //!   [`sst::Table`] opens one, checking its layout before it reads a block, then finds a key's
 //!   newest version at a sequence number with [`sst::Table::get`] or walks a range with
@@ -191,15 +202,26 @@
 //!   while compaction or the flush thread falls behind, and the commits behind it wait too. Set
 //!   [`db::StorageOptions::stall_timeout`] to bound the wait: a commit that runs out of time
 //!   returns [`error::StorageError::Stalled`], having written nothing, and writes go on.
+//! - A checkpoint's destination must be empty or missing. A checkpoint that fails never halts
+//!   writes, but it leaves the destination without `CURRENT`, so opening it fails or creates a
+//!   new, empty database: delete it and try again.
+//! - [`db::Storage::check`] reads every byte of every SST file and live WAL segment, so it costs
+//!   about as much as reading the whole database. It runs while writes go on, and holds the lock
+//!   that flushes and compactions take to install their files only while it reads `IDENTITY`,
+//!   `CURRENT`, and the manifest. As at open, damage
+//!   in the newest WAL segment's last 32 KiB block of the kind a cut-short write leaves reads as
+//!   a torn tail, not a problem.
 //! - [`batch::WriteBatch`]'s, [`wal::SegmentWriter`]'s, the memtable types', the write path's
 //!   types', the read types', the SST types', the manifest and version types', and the compaction
-//!   types' `Debug`, and every error's `Display`, show no byte of a key or a value, so they are
-//!   safe to log.
+//!   types' `Debug`, every error's `Display`, and [`check::CheckReport`]'s `Debug` and `Display`,
+//!   show no byte of a key or a value, so they are safe to log.
 
 mod backpressure;
 pub mod batch;
 pub mod bloom;
 mod cache;
+pub mod check;
+mod checkpoint;
 pub mod commit;
 pub mod compaction;
 pub mod db;

@@ -48,6 +48,7 @@ use softshell_platform::fault::{DirProfile, FaultVfs};
 use softshell_platform::mem::MemVfs;
 use softshell_platform::vfs::{OpKind, Vfs};
 use softshell_storage::batch::WriteBatch;
+use softshell_storage::check::CheckReport;
 use softshell_storage::commit::SyncPolicy;
 use softshell_storage::db::{Storage, StorageOptions};
 use softshell_storage::error::StorageError;
@@ -286,9 +287,9 @@ fn flushed() -> Image {
     image
 }
 
-/// Opens `vfs`, which holds `image` with one byte of `file` changed, reads
-/// everything, and returns how the change was found.
-fn open_changed(image: &Image, vfs: &Arc<MemVfs>, file: &str) -> Result<Found, String> {
+/// Opens `vfs`, which holds `image` with byte `at` of `file` changed,
+/// checks it, reads everything, and returns how the change was found.
+fn open_changed(image: &Image, vfs: &Arc<MemVfs>, file: &str, at: usize) -> Result<Found, String> {
     let states = states();
     let (last, full) = states.last_key_value().expect("there are commits");
     let (opened, logs) = log::capture(|| open(vfs));
@@ -298,6 +299,14 @@ fn open_changed(image: &Image, vfs: &Arc<MemVfs>, file: &str) -> Result<Found, S
         Err(error) => return Err(format!("the open failed with {error:?}, not `Corruption`")),
     };
     let torn = torn_tail(&logs, file)?;
+    let report = storage.check();
+    if torn {
+        if !report.is_sound() {
+            return Err(format!("after a torn tail, the check found {report}"));
+        }
+    } else {
+        reports_the_change(&report, file, at)?;
+    }
     let recovered = storage.snapshot().sequence().get();
     let state = if torn {
         newest_wal_only(image, file, recovered, *last)?;
@@ -324,6 +333,32 @@ fn open_changed(image: &Image, vfs: &Arc<MemVfs>, file: &str) -> Result<Found, S
             Ok(Found::TornTail)
         }
     }
+}
+
+/// Checks that `report` holds one problem or more, and that each is
+/// corruption of `file` at or before byte `at`, where it was changed.
+fn reports_the_change(report: &CheckReport, file: &str, at: usize) -> Result<(), String> {
+    let path = dir().join(file);
+    let at = u64::try_from(at).expect("a test file's offsets fit a u64");
+    if report.is_sound() {
+        return Err(format!("the check found nothing: {report}"));
+    }
+    for problem in &report.problems {
+        match problem {
+            StorageError::Corruption {
+                file: found,
+                offset,
+                ..
+            } if *found == path && *offset <= at => {}
+            other => {
+                return Err(format!(
+                    "the check reported {}, not corruption of {file} at or before byte {at}",
+                    Chain::new(other)
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Whether a record is a warning or an error.
@@ -490,7 +525,7 @@ fn flip_every_byte(image: &Image) -> Vec<String> {
         for at in 0..bytes.len() {
             for mask in MASKS {
                 let vfs = image.load(file, at, mask);
-                let result = catch_unwind(AssertUnwindSafe(|| open_changed(image, &vfs, file)))
+                let result = catch_unwind(AssertUnwindSafe(|| open_changed(image, &vfs, file, at)))
                     .unwrap_or_else(|_| Err("it panicked".to_owned()));
                 if let Err(error) = result {
                     failures.push(format!(
@@ -515,6 +550,8 @@ fn each_image_opens_with_every_commit() {
         let storage = opened.expect("the image opens");
         assert!(!logs.iter().any(is_warning), "{}: {logs:?}", image.name);
         assert_eq!(storage.snapshot().sequence().get(), 8, "{}", image.name);
+        let report = storage.check();
+        assert!(report.is_sound(), "{}: {report}", image.name);
         assert_eq!(read(&storage, full), Ok(false), "{}", image.name);
         storage.close().expect("the database closes");
     }
@@ -594,6 +631,10 @@ fn a_change_is_found_at_open_by_a_read_or_as_a_torn_tail() {
     for (file, expected) in cases {
         let last = image.files[&file].len() - 1;
         let vfs = image.load(&file, last, 0xFF);
-        assert_eq!(open_changed(&image, &vfs, &file), Ok(expected), "{file}");
+        assert_eq!(
+            open_changed(&image, &vfs, &file, last),
+            Ok(expected),
+            "{file}"
+        );
     }
 }
