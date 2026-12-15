@@ -27,7 +27,8 @@
 //! recovers every durable commit from those files and the WAL. Reads at a snapshot find a key's
 //! newest value, or walk a range of keys in either direction, across every memtable and file.
 //! Leveled compaction merges the files level by level, in background threads or on the committing
-//! thread, and drops the versions no reader can see, including a dropped key prefix's.
+//! thread, and drops the versions no reader can see, including a dropped key prefix's. While the
+//! background threads fall behind, backpressure slows commits down, then stops them.
 //!
 //! It depends on `softshell-core`, `softshell-platform`, whose `Vfs` trait is its only way to
 //! files, and `softshell-codec`, whose record framing the WAL uses. It contains no `unsafe` code.
@@ -69,6 +70,10 @@
 //!   threads of their own or on the committing thread. [`db::Storage::compact_range`] compacts
 //!   every file that may hold a key of a range on the caller's thread, and
 //!   [`db::Storage::add_compaction_filter`] makes compactions drop a key prefix's older versions.
+//! - Backpressure: [`db::StorageOptions::l0_slowdown`], [`db::StorageOptions::l0_stop`], and
+//!   [`db::StorageOptions::max_immutable_memtables`] say when a commit waits for compaction or a
+//!   flush, and [`db::StorageOptions::stall_timeout`] how long it may.
+//!   [`db::Storage::stats`] returns [`db::StorageStats`], which counts the commits held back.
 //! - SST files: [`sst::TableWriter`] writes versions in internal-key order to a new file, and
 //!   [`sst::Table`] opens one, checking its layout before it reads a block, then finds a key's
 //!   newest version at a sequence number with [`sst::Table::get`] or walks a range with
@@ -175,11 +180,16 @@
 //!   damaged file, it returns `None`.
 //! - Compaction filters live in memory only: register them again after each open, or a later
 //!   compaction keeps the versions they would have dropped.
+//! - Under [`compaction::BackgroundMode::Threads`], a commit may wait, with no bound by default,
+//!   while compaction or the flush thread falls behind, and the commits behind it wait too. Set
+//!   [`db::StorageOptions::stall_timeout`] to bound the wait: a commit that runs out of time
+//!   returns [`error::StorageError::Stalled`], having written nothing, and writes go on.
 //! - [`batch::WriteBatch`]'s, [`wal::SegmentWriter`]'s, the memtable types', the write path's
 //!   types', the read types', the SST types', the manifest and version types', and the compaction
 //!   types' `Debug`, and every error's `Display`, show no byte of a key or a value, so they are
 //!   safe to log.
 
+mod backpressure;
 pub mod batch;
 pub mod bloom;
 pub mod commit;

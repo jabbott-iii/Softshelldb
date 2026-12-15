@@ -42,12 +42,13 @@ After the 0.2.0 release, the repository added reads through `Storage`: a key's v
 and range scans in either direction over every memtable and SST file (M3.6). It also added leveled
 compaction, which merges SST files level by level in background threads or on the committing
 thread, drops the versions no snapshot can see, and, through compaction filters, a dropped key
-prefix's data; `Storage::compact_range` compacts a range on demand (M4.1). The next release will
-publish them. The repository's tests crash the engine at every sync point and change every byte of
-its files (M3.7), and its crash runner kills a real process during commits, flushes, and
-compactions (M3.8). Version 0.2.0 shipped before any of these crash tests ran, so don't keep data in
-it that you can't lose. Version 0.1.0 is an empty placeholder
-that held this name on crates.io. The
+prefix's data; `Storage::compact_range` compacts a range on demand (M4.1). Backpressure slows
+commits down, then stops them, while compaction or the flush thread falls behind, and
+`Storage::stats` counts each stall (M4.2). The next release will publish them. The repository's
+tests crash the engine at every sync point and change every byte of its files (M3.7), and its
+crash runner kills a real process during commits, flushes, and compactions (M3.8). Version 0.2.0
+shipped before any of these crash tests ran, so don't keep data in it that you can't lose. Version
+0.1.0 is an empty placeholder that held this name on crates.io. The
 [changelog](https://github.com/jabbott-iii/softshellDB/blob/main/CHANGELOG.md) lists what each
 version contains, and the
 [roadmap](https://github.com/jabbott-iii/softshellDB/blob/main/docs/roadmap.md) tracks the work.
@@ -107,6 +108,9 @@ On Linux, `softshell_platform::os::OsVfs` puts the database on the real filesyst
   the engine never retries. Reopen the database to recover.
 - Open a database with limits at least as large as those it was written with, or replay fails with
   `StorageError::Limit`.
+- While compaction or the flush thread falls behind, a commit waits for it, with no bound unless
+  `StorageOptions::stall_timeout` sets one. A commit that runs out of time returns
+  `StorageError::Stalled` and writes nothing.
 
 "Using it safely" in the API reference lists the rest.
 

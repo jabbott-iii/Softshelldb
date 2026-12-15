@@ -26,6 +26,7 @@ use std::fmt;
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use softshell_core::error::Chain;
 use softshell_core::limits::Limits;
@@ -34,7 +35,7 @@ use softshell_platform::error::VfsErrorKind;
 use softshell_platform::vfs::{FileLock, Vfs};
 
 use crate::batch::WriteBatch;
-use crate::commit::{Background, CommitTicket, Shared, SyncPolicy};
+use crate::commit::{CommitTicket, Shared, SyncPolicy};
 use crate::compaction::{BackgroundMode, Settings};
 use crate::error::StorageError;
 use crate::iter::{self, Direction, KeyRange, StorageIter};
@@ -68,6 +69,14 @@ pub struct StorageOptions {
     /// holds ([`MemTable::data_bytes`](crate::memtable::MemTable::data_bytes)).
     /// 0 switches before every commit. Default: 64 MiB.
     pub memtable_bytes: usize,
+    /// The number of full memtables that may wait for the flush thread.
+    /// Once that many wait, a commit that must switch to a new memtable
+    /// first waits until one is flushed, so at most this many full
+    /// memtables and the active one are in memory.
+    /// [`flush`](Storage::flush) switches without waiting, because it then
+    /// waits for every flush itself. Applies under
+    /// [`BackgroundMode::Threads`] only. Default: 2.
+    pub max_immutable_memtables: NonZeroUsize,
     /// The size at which a compaction starts a new file: once the file it
     /// writes holds this many bytes of finished data blocks, the next user
     /// key goes to a new file. One key's versions never span two files of
@@ -81,6 +90,26 @@ pub struct StorageOptions {
     /// The number of level-0 files at which level 0 is compacted into
     /// level 1. Default: 4.
     pub l0_compaction_trigger: NonZeroUsize,
+    /// The number of level-0 files at which each commit waits 1 ms before
+    /// it writes anything, so compaction can catch up. A value below
+    /// [`l0_compaction_trigger`](Self::l0_compaction_trigger) acts as the
+    /// trigger, because no compaction runs below it. Applies under
+    /// [`BackgroundMode::Threads`] only. Default: 8.
+    pub l0_slowdown: NonZeroUsize,
+    /// The number of level-0 files at which commits wait, before they write
+    /// anything, until compaction brings the count below it. A value below
+    /// [`l0_compaction_trigger`](Self::l0_compaction_trigger) acts as the
+    /// trigger, because no compaction runs below it, so the wait would
+    /// never end. Applies under [`BackgroundMode::Threads`] only.
+    /// Default: 12.
+    pub l0_stop: NonZeroUsize,
+    /// How long a commit may wait for compaction at
+    /// [`l0_stop`](Self::l0_stop), or for a flush at
+    /// [`max_immutable_memtables`](Self::max_immutable_memtables), before it
+    /// gives up with [`StorageError::Stalled`]. The time counts from the
+    /// call to [`append`](Storage::append). `None` waits as long as it
+    /// takes. Default: `None`.
+    pub stall_timeout: Option<Duration>,
     /// The number of compaction threads under
     /// [`BackgroundMode::Threads`]. Default: half the CPU cores that
     /// [`std::thread::available_parallelism`] reports, at least 1 and at
@@ -97,14 +126,42 @@ impl Default for StorageOptions {
         Self {
             limits: Limits::default(),
             memtable_bytes: 64 * 1024 * 1024,
+            max_immutable_memtables: NonZeroUsize::new(2).unwrap_or(NonZeroUsize::MIN),
             target_file_bytes: 64 * 1024 * 1024,
             l1_target_bytes: NonZeroU64::new(256 * 1024 * 1024).unwrap_or(NonZeroU64::MIN),
             l0_compaction_trigger: NonZeroUsize::new(4).unwrap_or(NonZeroUsize::MIN),
+            l0_slowdown: NonZeroUsize::new(8).unwrap_or(NonZeroUsize::MIN),
+            l0_stop: NonZeroUsize::new(12).unwrap_or(NonZeroUsize::MIN),
+            stall_timeout: None,
             compaction_threads: NonZeroUsize::new((cores / 2).clamp(1, 4))
                 .unwrap_or(NonZeroUsize::MIN),
             background: BackgroundMode::Threads,
         }
     }
+}
+
+/// What a [`Storage`] has done since it was opened, as [`Storage::stats`]
+/// reports it.
+///
+/// It counts the commits that backpressure held back while flushes or
+/// compactions fell behind. Roadmap task M4.4 adds the engine's other
+/// counters, so new fields may come in any release.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct StorageStats {
+    /// Commits that waited 1 ms because level 0 held
+    /// [`StorageOptions::l0_slowdown`] files or more.
+    pub slowed_commits: u64,
+    /// Commits that stalled until compaction brought level 0 below
+    /// [`StorageOptions::l0_stop`] files, counted when each stall starts.
+    pub compaction_stalls: u64,
+    /// Commits that stalled until the flush thread flushed a memtable,
+    /// because [`StorageOptions::max_immutable_memtables`] were waiting for
+    /// it, counted when each stall starts.
+    pub flush_stalls: u64,
+    /// The time commits spent slowed down or stalled, summed over the
+    /// commits, each counted when it ends.
+    pub stall_time: Duration,
 }
 
 /// A view of the database at one sequence number: every commit up to it,
@@ -264,12 +321,7 @@ impl Storage {
             recovered.wal,
             sync_file,
             recovered.last,
-            options.limits,
-            options.memtable_bytes,
-            Background {
-                mode: options.background,
-                compaction_threads: options.compaction_threads,
-            },
+            &options,
         ));
         shared.start_background()?;
         Ok(Self {
@@ -294,13 +346,23 @@ impl Storage {
     /// When the active memtable's data has reached
     /// [`StorageOptions::memtable_bytes`], the commit first switches to a
     /// new memtable and WAL segment: it syncs the old segment, creates the
-    /// new one, and queues the full memtable for the flush thread. Nothing
-    /// slows commits while memtables wait for it until roadmap task M4.2
-    /// adds backpressure.
+    /// new one, and queues the full memtable for the flush thread.
     ///
-    /// Under [`BackgroundMode::Inline`], the commit then flushes every
-    /// memtable queued, and runs every compaction that is due, before it
-    /// returns.
+    /// Under [`BackgroundMode::Threads`], backpressure holds the commit
+    /// back, before it writes anything, while the background threads fall
+    /// behind. While level 0 holds [`StorageOptions::l0_stop`] files or
+    /// more, it waits until compaction brings the count below that; while
+    /// it then holds [`StorageOptions::l0_slowdown`] files or more, it
+    /// waits 1 ms; and when it must switch memtables while
+    /// [`StorageOptions::max_immutable_memtables`] already wait for the
+    /// flush thread, it waits until one is flushed. It waits with the
+    /// commit queue's lock held, so the commits after it wait too. Each
+    /// stall's start and end are logged at `info`, and
+    /// [`stats`](Self::stats) counts them.
+    ///
+    /// Under [`BackgroundMode::Inline`], nothing holds the commit back: it
+    /// flushes every memtable queued, and runs every compaction that is
+    /// due, before it returns.
     ///
     /// # Errors
     ///
@@ -313,8 +375,10 @@ impl Storage {
     /// - [`StorageError::Limit`] for a key or value longer than
     ///   [`StorageOptions::limits`] allows.
     /// - [`StorageError::Thread`] when the syncer thread can't start.
-    /// - [`StorageError::Halted`] when an earlier write, sync, or flush
-    ///   failed.
+    /// - [`StorageError::Stalled`] when backpressure held the commit back
+    ///   longer than [`StorageOptions::stall_timeout`].
+    /// - [`StorageError::Halted`] when an earlier write, sync, flush, or
+    ///   compaction failed, including while the commit waited.
     /// - [`StorageError::Io`] when the WAL write fails, or a switch fails
     ///   to sync the old segment or create the new one. Writes are then
     ///   halted, and later ones return `Halted`.
@@ -610,6 +674,13 @@ impl Storage {
     /// the last successful sync may not be durable.
     pub fn close(mut self) -> Result<(), StorageError> {
         self.shut_down()
+    }
+
+    /// What the storage has done since it was opened: today, how often and
+    /// how long backpressure held commits back.
+    #[must_use]
+    pub fn stats(&self) -> StorageStats {
+        self.shared.stats()
     }
 
     /// The tree of files, for tests.

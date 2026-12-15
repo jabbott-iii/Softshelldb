@@ -67,7 +67,9 @@ the SST files, and a flush never changes what a snapshot reads. Leveled
 compaction merges the SST files level by level, in background threads or
 on the committing thread. It drops the versions no snapshot can see, and
 compaction filters drop the keys under a dropped prefix, while each
-snapshot keeps reading what it read. Its
+snapshot keeps reading what it read. Backpressure slows commits down,
+then stops them, while compaction or the flush thread falls behind, so
+level 0 and the memtables waiting in memory stay bounded. Its
 tests crash it with `FaultVfs` at every sync point, under each sync
 policy, and check that it recovers a prefix of the commit order holding
 every commit promised durable. They also change every byte of a
@@ -83,8 +85,8 @@ crates.io as empty 0.1.0 crates, released from a version tag by the
 release workflow. M0.8, the CI workflow on four runners, waits on its
 first run from a pull request. M1.3
 and M1.4, the real filesystem on macOS and Windows, wait on M0.8. The
-next task is M4.2: write backpressure, which slows writers down, then
-stops them, when level 0 holds too many files.
+next task is M4.3: the block cache and the table cache, which keep
+recently read blocks and open SST files in memory.
 The design, the decisions behind it, and the task-by-task plan are in
 [`docs/`](docs):
 

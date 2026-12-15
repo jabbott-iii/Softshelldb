@@ -39,8 +39,8 @@ both lean on `unsafe` code or memory-mapped files in practice, which ADR-0003 ru
 M3.1 built `key`, `error`, `batch`, and `wal`, M3.2 built `memtable`, M3.3 built `commit` and the
 write half of `db`, M3.4 built `sst` and `bloom`, M3.5 built `manifest`, `version`, the
 crate-private `tree` and `recovery`, and `Storage::flush`, M3.6 built `iter` and the read half
-of `db`, and M4.1 built `compaction`. The task column names the task that builds each of the
-others.
+of `db`, M4.1 built `compaction`, and M4.2 built the crate-private `backpressure`. The task column
+names the task that builds each of the others.
 
 | Module | Provides | Task |
 | :- | :- | :- |
@@ -58,8 +58,9 @@ others.
 | `recovery` (crate-private) | What `open` reads, replays, writes, and deletes before the first commit | M3.5 |
 | `iter` | `KeyRange`, `Direction`, and `StorageIter`: point reads, and merging, level, and bounded iterators, forward and reverse | M3.6 |
 | `compaction` | `BackgroundMode`, and the crate-private scores, picking, merging, output splitting, and compaction filters; the threads that run them live in `commit` | M4.1 |
+| `backpressure` (crate-private) | The slowdown and stall thresholds, their log lines, and the stall causes; `commit` applies them, and the tree waits | M4.2 |
 | `cache` | The sharded block cache and the table cache of open readers | M4.3 |
-| `db` | `Storage`: open, write, read, iterate, flush, compact, checkpoint, check, stats, and close | M3.3–M4.4 |
+| `db` | `Storage`: open, write, read, iterate, flush, compact, checkpoint, check, stats, and close; `StorageOptions` and `StorageStats` | M3.3–M4.4 |
 
 ## The public interface
 
@@ -67,7 +68,8 @@ M3.3 built the write half as sketched here: `open`, `append`, `write`, `snapshot
 and `close`, in the `db` module, with `CommitTicket` and `SyncPolicy` in `commit`. M3.5 built
 `flush` and the open that recovers. M3.6 built the read half, `get` and `iter`, with `KeyRange`,
 `Direction`, and `StorageIter` in the `iter` module. M4.1 built `compact_range` and the
-compaction filter calls. M4.4 adds the other maintenance calls.
+compaction filter calls. M4.2 built `stats`, with the backpressure counters only. M4.4 adds the
+other maintenance calls and the rest of `StorageStats`.
 
 ```rust
 pub struct Storage { /* … */ }
@@ -110,9 +112,9 @@ impl CommitTicket {
 `StorageError` keeps the kinds that "Errors" in [`docs/01-architecture.md`](../01-architecture.md)
 lists apart: `Corruption { file, offset, detail }`, `Io`, `Limit`, `InvalidInput`, `Halted`, and
 `Locked`, plus `Stalled` (a commit waited longer than `stall_timeout`) and `Closed`. M3.1 built the
-first four, which the WAL needs, M3.3 built `Halted`, and M3.5 built `Locked`; the `db` module
-adds the others (M4.2–M4.4). M3.3 also added `Thread(io::Error)`: the OS couldn't start a thread the engine needs,
-such as the WAL syncer, which a caller handles as an I/O error.
+first four, which the WAL needs, M3.3 built `Halted`, M3.5 built `Locked`, and M4.2 built
+`Stalled`; a later task adds `Closed`. M3.3 also added `Thread(io::Error)`: the OS couldn't start
+a thread the engine needs, such as the WAL syncer, which a caller handles as an I/O error.
 
 The code settles what the sketch left open:
 
@@ -124,10 +126,11 @@ The code settles what the sketch left open:
   `RandomState`, because `OsEntropy` is built on Linux only until M1.3 and M1.4. Open then starts
   the flush thread, `softshell-flush`, and, since M4.1, the compaction threads, unless
   `background` is `BackgroundMode::Inline`, which starts neither.
-- **Options:** `StorageOptions` has `limits` and `memtable_bytes` from M3.3, and `target_file_bytes`,
+- **Options:** `StorageOptions` has `limits` and `memtable_bytes` from M3.3, `target_file_bytes`,
   `l1_target_bytes`, `l0_compaction_trigger`, `compaction_threads`, and `background` from M4.1,
-  with the defaults "Options" lists. It is `#[non_exhaustive]`, so later tasks add the rest of
-  "Options" without breaking callers.
+  and `max_immutable_memtables`, `l0_slowdown`, `l0_stop`, and `stall_timeout` from M4.2, with the
+  defaults "Options" lists. It is `#[non_exhaustive]`, so later tasks add the rest of "Options"
+  without breaking callers.
 - **Batches and limits:** `append` and `write` take the `WriteBatch` by value. `append` refuses an
   empty batch, an `Interval` of zero, and any key or value longer than `StorageOptions::limits`
   allows, before it writes anything. A batch carries the limits it was made with, which can be
@@ -495,8 +498,9 @@ The code settles what the steps above left open:
   puts in the new segment's sync handle, so a sync always covers every commit appended before it
   started. It queues the full memtable for the flush thread. Commits wait while the switch syncs;
   `memtable_bytes` of 0 switches before every commit. A failed sync or create halts writes.
-- **Backpressure:** none yet. Immutable memtables queue for the flush thread without a bound until
-  M4.2 adds `max_immutable_memtables` and the stall.
+- **Backpressure:** since M4.2, under `BackgroundMode::Threads`, `append` applies the rules of
+  "Backpressure" under the commit queue's lock, before the switch and the WAL append, so at most
+  `max_immutable_memtables` memtables wait for the flush thread, besides the ones `flush` queues.
 
 ## Halting on a failed write or sync
 
@@ -757,11 +761,12 @@ The code settles what the list above left open:
   next version of every source and takes the smallest internal key, or the largest in reverse; on a
   tie, the newer source's. Each step scans every source, so it takes time linear in their number.
   Compaction (M4.1) brings level 0 back under `l0_compaction_trigger` files whenever it keeps up,
-  but until backpressure (M4.2) stops writers, flushes that outpace it can still grow level 0.
-  With the default options after M4.2, a read has about 21 sources: up to three memtables, about
-  12 level-0 files (`l0_stop`), and six deeper levels. Going forward, a key's versions come
-  newest first, and the first at or below the snapshot decides the key. In reverse they come oldest
-  first, so the walk reads every version of a key and takes the last one at or below the snapshot.
+  and backpressure (M4.2) stops commits at `l0_stop` files when it doesn't. With the default
+  options, a read has about 21 sources: up to three memtables, about 12 level-0 files (`l0_stop`,
+  plus one for each memtable already queued when commits stopped), and six deeper levels. Going
+  forward, a key's versions come newest first, and the first at or below the snapshot decides the
+  key. In reverse they come oldest first, so the walk reads every version of a key and takes the
+  last one at or below the snapshot.
 - **Items and errors:** each item is `Result<(Vec<u8>, Vec<u8>), StorageError>`, the key and value
   copied out. `iter` reads the first version of every source before it returns, so an error opening
   or reading a file then is its error. A later one is an item, after which the iterator returns
@@ -857,8 +862,9 @@ The code settles what the list above left open:
 
 ## Backpressure
 
-M4.2 builds this. Backpressure slows or stops commits when background work falls behind, so that
-level 0 and the memtables can't grow without bound.
+Built in M4.2, in the crate-private `backpressure` module, `commit`, and the tree, as described
+here except where the notes after the table say otherwise. Backpressure slows or stops commits
+when background work falls behind, so that level 0 and the memtables can't grow without bound.
 
 | Condition | Effect on commits |
 | :- | :- |
@@ -869,6 +875,40 @@ level 0 and the memtables can't grow without bound.
 Each stall's start, end, and cause are logged at `info` and counted in the stats. A stall never
 fails a commit by itself. A commit that waits longer than `stall_timeout`, which is off by
 default, returns `Stalled`, and a waiting commit returns `Halted` if writes halt meanwhile.
+
+The code settles what the table left open:
+
+- **Where a commit waits:** `append` applies the rules after it checks for a halt and before it
+  switches memtables or writes anything, with the commit queue's lock held: first the stop, then
+  the slowdown, then, only if the commit must switch memtables, the memtable rule. So one stalled
+  commit holds back every commit behind it, and the 1 ms delays add up instead of overlapping,
+  so slowed commits run at most about 1,000 a second, from every writer together. `flush` and
+  `compact_range` take the same lock, so they wait behind a stalled commit too; neither is held
+  back itself.
+- **The memtable rule:** a commit waits for a flush only when it must switch memtables while
+  `max_immutable_memtables` already wait. A commit that fits the active memtable goes on: the
+  bound on memory, `max_immutable_memtables` full memtables plus the active one, holds without
+  stopping it. `flush` switches without waiting, then waits for every flush itself.
+- **Thresholds below the trigger:** `l0_slowdown` and `l0_stop` below `l0_compaction_trigger` act
+  as the trigger. No compaction runs while level 0 holds fewer files, so a stop there would never
+  end. A trigger of `NonZeroUsize::MAX`, which holds compaction off, holds this backpressure off
+  too.
+- **Inline mode:** under `BackgroundMode::Inline`, no rule applies. Each commit runs every flush
+  and compaction that is due before it returns, so the work never falls behind, and no other
+  thread would end a wait.
+- **Waking:** a stopped commit waits on the tree's `compacted` condition variable, which each
+  compaction's install and release signal, and a commit waiting for a flush on `flushed`. A halt
+  signals both, and a wait checks for a halt before it checks its condition, so no commit goes on
+  after a halt it could see. A commit waiting for a flush when the flush thread is gone halts
+  writes and returns `Halted`, because nothing will flush the memtables left.
+- **The timeout:** `stall_timeout` counts from the call to `append`, so time spent behind another
+  stalled commit counts too. A commit that runs out of time returns `Stalled`, writes nothing,
+  and leaves writes going on. The 1 ms slowdown always runs to its end.
+- **Log lines and counters:** a stall logs its cause, the count, and the threshold when it starts,
+  and how many milliseconds it lasted and how it ended when it ends. A slowdown logs once when
+  commits start to slow and once when a commit finds level 0 below `l0_slowdown` again.
+  `Storage::stats` counts each slowed commit, each stall by its cause when it starts, and the time
+  commits spent held back, summed over commits.
 
 ## Caches
 
@@ -894,7 +934,8 @@ M4.4 builds this.
 - `stats()` reports, per level, files, bytes, compactions, and bytes read and written; and in
   total, write and space amplification, stall count and time, block cache hits and misses, WAL
   syncs with a histogram of commits per sync, flush and compaction times, data blocks read from
-  disk, and bloom filter probes and false positives.
+  disk, and bloom filter probes and false positives. M4.2 built `stats()` with the stall counters
+  only: `slowed_commits`, `compaction_stalls`, `flush_stalls`, and `stall_time`.
 
 ## Options
 
@@ -960,6 +1001,7 @@ seeds from `fuzz/corpus/<target>/`.
 | 6, 7, 9 | `compaction_invariants`, in `src/compaction/tests.rs`: random writes, snapshots, flushes, and `compact_range` calls under small, random options, checking all three after each operation, and that the directory holds exactly the files of the current version once the snapshots are gone | M4.1 |
 | 6, 7, 9 | `check()` after every install under the `dev` feature | M4.4 |
 | 8 | `a_snapshot_reads_the_same_before_and_after_a_compaction`, in `crates/storage/tests/compaction.rs`, in both background modes; the rest of that file checks compaction filters and `compact_range` | M4.1 |
+| — | `crates/storage/tests/backpressure.rs`: with a compaction held, commits slow down at `l0_slowdown`, stop at `l0_stop` writing nothing, and resume once it installs; with a flush held, a switch waits once `max_immutable_memtables` wait; a stall past `stall_timeout` returns `Stalled`, and one during which writes halt returns `Halted`; thresholds below the trigger act as the trigger; and `Inline` commits are never held back. The `backpressure` module's unit tests check the thresholds and the log lines | M4.2 |
 | 8 | `model_random_ops`: random puts, deletes, snapshots, flushes, compactions, and reopens against a `BTreeMap` model | M3.7, extended in M4.1 |
 | 8 | `iter_model`: forward and reverse ranges and prefixes, and point reads, at random snapshots against the model, while commits switch memtables and flush them to SST files | M3.6 |
 | 3, 5, 8 | `crates/storage/tests/reads.rs`: each snapshot reads as it was, before and after a flush; the writer view sees a commit before it is visible; a memtable waiting for its flush is read; reads go on after writes halt; a damaged file is `Corruption`, and a read that fails mid-walk ends the iterator | M3.6 |

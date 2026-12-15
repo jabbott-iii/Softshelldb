@@ -40,6 +40,10 @@
 //! thread, which writes it to a level-0 SST file (the crate-private `tree`
 //! module).
 //!
+//! Backpressure: under [`BackgroundMode::Threads`], an append first waits,
+//! under the commit queue's lock, while compaction or the flush thread
+//! falls behind, as the crate-private `backpressure` module describes.
+//!
 //! Background work: under [`BackgroundMode::Threads`] the flush thread
 //! flushes each queued memtable, and compaction threads run each
 //! compaction that becomes due. Under [`BackgroundMode::Inline`] the thread
@@ -64,8 +68,10 @@ use softshell_core::limits::Limits;
 use softshell_core::log;
 use softshell_platform::vfs::WritableFile;
 
+use crate::backpressure::{self, Cause, Rules, SLOWDOWN, Stall};
 use crate::batch::WriteBatch;
 use crate::compaction::BackgroundMode;
+use crate::db::{StorageOptions, StorageStats};
 use crate::error::{InvalidInput, Measure, StorageError};
 use crate::iter::KeyRange;
 use crate::key::Sequence;
@@ -157,18 +163,19 @@ impl fmt::Debug for CommitTicket {
 /// Where flushes and compactions run, and how many compaction threads run
 /// them under [`BackgroundMode::Threads`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Background {
-    pub(crate) mode: BackgroundMode,
-    pub(crate) compaction_threads: NonZeroUsize,
+struct Background {
+    mode: BackgroundMode,
+    compaction_threads: NonZeroUsize,
 }
 
 /// The commit state that a storage engine, its tickets, its WAL syncer, and
 /// its flush and compaction threads share.
 ///
 /// Lock order: `queue`, then `progress` or the tree's locks; the tree's
-/// `state` lock comes before `progress`. No lock is held across a file
-/// operation except `queue`, across the WAL append and a switch, and the
-/// tree's install lock, across a flush and a compaction's edit.
+/// `state` lock comes before `progress`, and `stats` comes last. No lock is
+/// held across a file operation except `queue`, across the WAL append and a
+/// switch, and the tree's install lock, across a flush and a compaction's
+/// edit. `queue` is also held while backpressure holds a commit back.
 pub(crate) struct Shared {
     /// The limits every key and value must fit, so that replay reads back
     /// every batch the engine writes.
@@ -196,6 +203,11 @@ pub(crate) struct Shared {
     /// The compaction threads, from open until close. Taken by no other
     /// lock.
     compactors: Mutex<Vec<JoinHandle<()>>>,
+    /// When backpressure holds a commit back, under
+    /// [`BackgroundMode::Threads`].
+    rules: Rules,
+    /// How often and how long backpressure has held commits back.
+    stats: Mutex<StorageStats>,
 }
 
 /// What appending changes.
@@ -205,6 +217,8 @@ struct Queue {
     /// The last sequence number appended, or recovered at open: the next
     /// commit's first is one more.
     last: Sequence,
+    /// When commits started to wait [`SLOWDOWN`] each, while they still do.
+    slowed_since: Option<Instant>,
 }
 
 /// Where the appended commits stand.
@@ -245,24 +259,24 @@ struct Pending {
 impl Shared {
     /// The commit state for a new WAL segment `wal`, which `sync_file`, a
     /// second handle on the same file, syncs, and an empty memtable, after
-    /// recovery left every commit up to `last` durable and visible.
+    /// recovery left every commit up to `last` durable and visible, under
+    /// the limits, sizes, and background work that `options` set.
     pub(crate) fn new(
         tree: Tree,
         wal: SegmentWriter,
         sync_file: Box<dyn WritableFile>,
         last: Sequence,
-        limits: Limits,
-        memtable_bytes: usize,
-        background: Background,
+        options: &StorageOptions,
     ) -> Self {
         Self {
-            limits,
-            memtable_bytes,
+            limits: options.limits,
+            memtable_bytes: options.memtable_bytes,
             tree,
             queue: Mutex::new(Queue {
                 wal,
                 memtable: MemTable::new(),
                 last,
+                slowed_since: None,
             }),
             progress: Mutex::new(Progress {
                 sync_file: Some(sync_file),
@@ -279,8 +293,13 @@ impl Shared {
             syncer_wake: Condvar::new(),
             syncer: Mutex::new(None),
             flusher: Mutex::new(None),
-            background,
+            background: Background {
+                mode: options.background,
+                compaction_threads: options.compaction_threads,
+            },
             compactors: Mutex::new(Vec::new()),
+            rules: Rules::from_options(options),
+            stats: Mutex::new(StorageStats::default()),
         }
     }
 
@@ -291,6 +310,12 @@ impl Shared {
         batch: &WriteBatch,
         policy: SyncPolicy,
     ) -> Result<CommitTicket, StorageError> {
+        // Counted from the call, so time spent behind another stalled
+        // commit, waiting for the queue's lock, counts too.
+        let deadline = self
+            .rules
+            .timeout
+            .and_then(|timeout| Instant::now().checked_add(timeout));
         check(batch, policy, &self.limits)?;
         if let SyncPolicy::Interval(_) = policy {
             self.start_syncer()?;
@@ -299,7 +324,14 @@ impl Shared {
         if lock(&self.progress)?.halted {
             return Err(StorageError::Halted);
         }
+        let threads = self.background.mode == BackgroundMode::Threads;
+        if threads {
+            self.hold_back(&mut queue, deadline)?;
+        }
         if !queue.memtable.is_empty() && queue.memtable.data_bytes() >= self.memtable_bytes {
+            if threads {
+                self.make_room(deadline)?;
+            }
             self.switch(&mut queue)?;
         }
         let held = queue.last;
@@ -354,6 +386,123 @@ impl Shared {
     /// publish.
     pub(crate) const fn tree(&self) -> &Tree {
         &self.tree
+    }
+
+    /// How often and how long backpressure has held commits back.
+    pub(crate) fn stats(&self) -> StorageStats {
+        // Every field is a counter that is whole on its own.
+        lock_even_if_poisoned(&self.stats).clone()
+    }
+
+    /// Applies the level-0 rules of backpressure, under the queue's lock:
+    /// waits while level 0 holds `l0_stop` files or more, until compaction
+    /// brings it below, then waits [`SLOWDOWN`] while it holds
+    /// `l0_slowdown` or more. Logs where a slowdown starts and ends.
+    ///
+    /// # Errors
+    ///
+    /// [`StorageError::Stalled`] once `deadline` passes during the wait,
+    /// and [`StorageError::Halted`] when writes halt before the commit may
+    /// go on.
+    fn hold_back(&self, queue: &mut Queue, deadline: Option<Instant>) -> Result<(), StorageError> {
+        let Rules {
+            l0_slowdown,
+            l0_stop,
+            ..
+        } = self.rules;
+        let mut files = self.tree.level0_files()?;
+        if files >= l0_stop {
+            let stall = Stall {
+                cause: Cause::Compaction,
+                found: files,
+                limit: l0_stop,
+            };
+            files = self.stall(stall, || {
+                self.tree
+                    .wait_for_level0_below(l0_stop, deadline, &|| self.view())
+            })?;
+        }
+        if files < l0_slowdown {
+            if let Some(since) = queue.slowed_since.take() {
+                backpressure::log_slowdown_end(since.elapsed(), l0_slowdown);
+            }
+            return Ok(());
+        }
+        let started = Instant::now();
+        if queue.slowed_since.is_none() {
+            queue.slowed_since = Some(started);
+            backpressure::log_slowdown_start(files, l0_slowdown);
+        }
+        thread::sleep(SLOWDOWN);
+        self.count(|stats| {
+            stats.slowed_commits = stats.slowed_commits.saturating_add(1);
+            stats.stall_time = stats.stall_time.saturating_add(started.elapsed());
+        });
+        if self.halted() {
+            return Err(StorageError::Halted);
+        }
+        Ok(())
+    }
+
+    /// Applies the memtable rule of backpressure, before a switch, under
+    /// the queue's lock: waits while `max_immutable_memtables` memtables
+    /// wait for the flush thread, until it flushes one.
+    ///
+    /// # Errors
+    ///
+    /// [`StorageError::Stalled`] once `deadline` passes during the wait,
+    /// and [`StorageError::Halted`] when writes halt, or the flush thread
+    /// is gone, before a memtable is flushed.
+    fn make_room(&self, deadline: Option<Instant>) -> Result<(), StorageError> {
+        let max = self.rules.max_immutables;
+        let queued = self.tree.immutables()?;
+        if queued < max {
+            return Ok(());
+        }
+        let stall = Stall {
+            cause: Cause::Flush,
+            found: queued,
+            limit: max,
+        };
+        self.stall(stall, || {
+            self.tree
+                .wait_for_immutables_below(max, deadline, &|| self.view())
+        })
+        .inspect_err(|error| {
+            // Only a halt, or a flush thread gone with memtables left,
+            // ends the wait without a flush; nothing will flush them.
+            if !matches!(error, StorageError::Stalled) {
+                self.halt();
+            }
+        })
+        .map(|_| ())
+    }
+
+    /// Runs `wait` as `stall`: counts the stall, logs its start, then its
+    /// end with how long it lasted, and adds that to the stall time.
+    fn stall(
+        &self,
+        stall: Stall,
+        wait: impl FnOnce() -> Result<usize, StorageError>,
+    ) -> Result<usize, StorageError> {
+        let started = Instant::now();
+        self.count(|stats| match stall.cause {
+            Cause::Compaction => {
+                stats.compaction_stalls = stats.compaction_stalls.saturating_add(1);
+            }
+            Cause::Flush => stats.flush_stalls = stats.flush_stalls.saturating_add(1),
+        });
+        stall.log_start();
+        let outcome = wait();
+        let waited = started.elapsed();
+        self.count(|stats| stats.stall_time = stats.stall_time.saturating_add(waited));
+        stall.log_end(&outcome, waited);
+        outcome
+    }
+
+    /// Changes the backpressure counters.
+    fn count(&self, change: impl FnOnce(&mut StorageStats)) {
+        change(&mut lock_even_if_poisoned(&self.stats));
     }
 
     /// The visible sequence number.
@@ -808,8 +957,8 @@ impl Shared {
         outcome.map(|()| progress)
     }
 
-    /// Refuses every later write, and wakes the waiters, the syncer, and
-    /// the compaction threads to find out.
+    /// Refuses every later write, and wakes the waiters, the syncer, the
+    /// compaction threads, and stalled commits to find out.
     fn halt(&self) {
         lock_even_if_poisoned(&self.progress).halted = true;
         self.changed.notify_all();

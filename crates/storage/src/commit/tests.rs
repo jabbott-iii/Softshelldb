@@ -78,19 +78,13 @@ fn shared() -> Arc<Shared> {
         Settings::from_options(&StorageOptions::default()),
     );
     // No background thread starts, and nothing runs inline.
-    let background = Background {
-        mode: BackgroundMode::Threads,
+    let options = StorageOptions {
+        memtable_bytes: usize::MAX,
         compaction_threads: NonZeroUsize::MIN,
+        background: BackgroundMode::Threads,
+        ..StorageOptions::default()
     };
-    Arc::new(Shared::new(
-        tree,
-        wal,
-        sync_file,
-        Sequence::ZERO,
-        Limits::default(),
-        usize::MAX,
-        background,
-    ))
+    Arc::new(Shared::new(tree, wal, sync_file, Sequence::ZERO, &options))
 }
 
 fn put(key: &[u8], value: &[u8]) -> WriteBatch {

@@ -98,9 +98,9 @@
     {
       "name": "Compaction and caches",
       "area": "Storage",
-      "summary": "Leveled compaction merges sorted files level by level, in background threads or on the committing thread, and drops the versions no snapshot can see, including a dropped key prefix's, without changing what any snapshot reads. Backpressure will slow writers down before compaction falls behind, and a block cache of configured size will serve hot blocks.",
+      "summary": "Leveled compaction merges sorted files level by level, in background threads or on the committing thread, and drops the versions no snapshot can see, including a dropped key prefix's, without changing what any snapshot reads. Backpressure slows writers down, then stops them, while compaction or flushes fall behind, so level 0 and the memtables in memory stay bounded. A block cache of configured size will serve hot blocks.",
       "tasks": ["M4.1", "M4.2", "M4.3"],
-      "ticked": ["M4.1"]
+      "ticked": ["M4.1", "M4.2"]
     },
     {
       "name": "Checkpoints and integrity checks",

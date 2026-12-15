@@ -1348,7 +1348,32 @@ cache), and ADR-0016 (checksums and versioned formats).
     `SOFTSHELL_CRASH_POINTS=all cargo test -p softshell-storage --test crash_points --offline --locked`
     (expect every result `ok`)
 
-- [ ] **M4.2 — storage: write backpressure**
+- [x] **M4.2 — storage: write backpressure**
+  - Note: 2026-12-14: built in the crate-private `backpressure` module, `commit`, and the tree, as
+    "Backpressure" in [`subsystems/storage-engine.md`](subsystems/storage-engine.md) describes,
+    with what the code settled listed there. `append` applies the rules under the commit queue's
+    lock, before it writes anything, so one stalled commit holds back the commits behind it, and
+    slowed commits run at most about 1,000 a second, from every writer together. Only a commit
+    that must switch memtables waits for a flush. `l0_slowdown` and `l0_stop` below
+    `l0_compaction_trigger` act as the trigger, since no compaction runs below it to end a stop;
+    so the tests that hold compaction off with a trigger of `NonZeroUsize::MAX` are never held
+    back. Under `BackgroundMode::Inline` no rule applies. A halt now also wakes the `flushed`
+    `Condvar`, for commits waiting on it.
+  - Note: 2026-12-14: the stats counter is `Storage::stats`, built early with only the
+    backpressure counters of `StorageStats`: `slowed_commits`, `compaction_stalls`,
+    `flush_stalls`, and `stall_time`. `StorageOptions` gains `max_immutable_memtables`,
+    `l0_slowdown`, `l0_stop`, and `stall_timeout`, and `StorageError` gains `Stalled`.
+  - Note: 2026-12-14: `tests/backpressure.rs` commits under `SyncPolicy::Never`, so the only syncs
+    are switches', flushes', and compactions'. The flush that makes a compaction due syncs the WAL
+    segment it leaves, its SST file, and the manifest, so `FaultVfs::hold_sync(4)` holds the
+    compaction's first sync, its new SST file's, with its level-0 files busy. Each test joins
+    other threads within 10 s, so a hold on the wrong sync fails the test instead of hanging it.
+    Thirty runs in a row passed; with backpressure turned off, four of the six tests fail.
+  - Note: 2026-12-14: `cargo xtask crash --exhaustive` passed every crash point, and
+    `cargo xtask crash --minutes 5` (seed 1797315937023665392) made 352 kills and lost none of
+    23,590 acknowledged commits. `crash-workload` keeps the default thresholds, so the run shows
+    that the checks every commit now makes lose nothing; it doesn't show that a kill landed during
+    a stall.
   - Note (from M3.5): 2026-12-06: immutable memtables queue for the flush thread in the
     crate-private `tree::Tree` with no bound, and `Tree::wait_flushed` waits on the `flushed`
     `Condvar`. A switch holds the commit queue's lock while it syncs the old WAL segment, so
@@ -1414,6 +1439,10 @@ cache), and ADR-0016 (checksums and versioned formats).
     `check`, which doesn't exist yet. Add `Storage::check` to `verify` in
     `bench/src/bin/crash-workload/main.rs`, after the state comparison, and fail the round when it
     reports a problem.
+  - Note (from M4.2): 2026-12-14: `Storage::stats` and `StorageStats` exist, with the
+    backpressure counters only; they live in `commit::Shared`'s `stats` mutex, which no other lock
+    is taken under. Add the other counters "Checkpoints, checks, and stats" lists to
+    `StorageStats`, which is `#[non_exhaustive]`, and keep the four that exist.
   - Note (from M4.1): 2026-12-14: the spec's `check()` after every install under the `dev`
     feature isn't built. Versions are installed in `Tree::flush_front` and `Tree::install`. Until
     then `compaction_invariants`, in `src/compaction/tests.rs`, checks invariants 6, 7, and 9
@@ -1524,6 +1553,11 @@ ADR-0012 (one ordered key space and the catalog), and ADR-0019 (standard-library
     `cargo xtask bench --check durable_commits` on the reference machine (expect `pass`)
 
 - [ ] **M5.4 — softshelldb: `Database`, the catalog, and the key-value API**
+  - Note (from M4.2): 2026-12-14: `softshell_storage::error::StorageError::Stalled` is new: a
+    commit waited longer than `StorageOptions::stall_timeout` for compaction or a flush, wrote
+    nothing, and may be retried. None of the six `ErrorKind`s in "Errors" in
+    [`subsystems/facade.md`](subsystems/facade.md) fits it, so its kind and its CLI exit code are
+    the user's choice to make here; `Io`, whose caller retries later, is the nearest.
   - Depends: M5.2, M2.2, M2.5
   - Do:
     - Build `Database`, `Options`, `SyncPolicy`, the catalog in keyspace 0, `Error` and

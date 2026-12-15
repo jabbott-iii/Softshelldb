@@ -41,6 +41,11 @@
 //! the list and the visible sequence number, so no compaction drops a
 //! version a snapshot it missed can see.
 //!
+//! It also holds the waits of backpressure: a commit that the
+//! crate-private `backpressure` module holds back waits on `compacted` for
+//! level 0 to shrink, or on `flushed` for the flush queue to, under
+//! `state`'s lock.
+//!
 //! Lock order: `manifest`, then `state`, then `published`, the commit
 //! progress, or the snapshot list. The commit queue's lock comes before
 //! `state` too. `manifest` is the install lock: a flush holds it across
@@ -55,7 +60,8 @@ mod tests;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
+use std::time::Instant;
 
 use softshell_core::id::Id;
 use softshell_core::limits::Limits;
@@ -88,7 +94,8 @@ pub(crate) struct Tree {
     state: Mutex<State>,
     /// Signaled when a memtable is queued, or the flush thread must stop.
     wake: Condvar,
-    /// Signaled when a memtable is flushed, or the flush thread stops.
+    /// Signaled when a memtable is flushed, the flush thread stops, or
+    /// writes halt.
     flushed: Condvar,
     /// Signaled when a compaction may have become due, or the compaction
     /// threads must stop: after an install, a filter added, or a halt.
@@ -426,14 +433,95 @@ impl Tree {
         self.wake_compactions();
     }
 
-    /// Wakes the compaction threads, and callers waiting for busy files, to
-    /// look again: writes halted, or the threads must stop.
+    /// Wakes the compaction threads, callers waiting for busy files, and
+    /// commits that backpressure holds back, to look again: writes halted,
+    /// or the threads must stop.
     pub(crate) fn wake_compactions(&self) {
         // Taking the lock between the change and the signal means no
         // waiter that checked before the change misses the signal.
         drop(lock_even_if_poisoned(&self.state));
         self.work.notify_all();
         self.compacted.notify_all();
+        self.flushed.notify_all();
+    }
+
+    /// The number of files in level 0 of the current version.
+    pub(crate) fn level0_files(&self) -> Result<usize, StorageError> {
+        let state = lock(&self.state)?;
+        Ok(level0_files(&state))
+    }
+
+    /// The number of memtables waiting for the flush thread.
+    pub(crate) fn immutables(&self) -> Result<usize, StorageError> {
+        Ok(lock(&self.state)?.immutables.len())
+    }
+
+    /// Waits until level 0 holds fewer than `stop` files, and returns how
+    /// many it holds then. Compaction installs and halts wake it.
+    ///
+    /// # Errors
+    ///
+    /// [`StorageError::Halted`] when `view` says writes are halted, or a
+    /// panic poisoned a lock, and [`StorageError::Stalled`] once `deadline`
+    /// passes.
+    pub(crate) fn wait_for_level0_below(
+        &self,
+        stop: usize,
+        deadline: Option<Instant>,
+        view: &dyn Fn() -> View,
+    ) -> Result<usize, StorageError> {
+        self.wait_until(&self.compacted, deadline, view, |state| {
+            let files = level0_files(state);
+            Ok((files < stop).then_some(files))
+        })
+    }
+
+    /// Waits until fewer than `max` memtables wait for the flush thread,
+    /// and returns how many wait then. Flushes and halts wake it.
+    ///
+    /// # Errors
+    ///
+    /// [`StorageError::Halted`] when `view` says writes are halted, the
+    /// flush thread is gone, or a panic poisoned a lock, and
+    /// [`StorageError::Stalled`] once `deadline` passes.
+    pub(crate) fn wait_for_immutables_below(
+        &self,
+        max: usize,
+        deadline: Option<Instant>,
+        view: &dyn Fn() -> View,
+    ) -> Result<usize, StorageError> {
+        self.wait_until(&self.flushed, deadline, view, |state| {
+            let queued = state.immutables.len();
+            if queued < max {
+                Ok(Some(queued))
+            } else if state.flusher_gone {
+                Err(StorageError::Halted)
+            } else {
+                Ok(None)
+            }
+        })
+    }
+
+    /// Waits on `signal`, under `state`'s lock, until `ready` returns a
+    /// value or an error. Halted writes come first, so a commit never goes
+    /// on after a halt it could see.
+    fn wait_until<T>(
+        &self,
+        signal: &Condvar,
+        deadline: Option<Instant>,
+        view: &dyn Fn() -> View,
+        mut ready: impl FnMut(&State) -> Result<Option<T>, StorageError>,
+    ) -> Result<T, StorageError> {
+        let mut state = lock(&self.state)?;
+        loop {
+            if view().halted {
+                return Err(StorageError::Halted);
+            }
+            if let Some(value) = ready(&state)? {
+                return Ok(value);
+            }
+            state = wait_before(signal, state, deadline)?;
+        }
     }
 
     /// Waits until every memtable queued so far is flushed.
@@ -864,6 +952,36 @@ impl Tree {
         let obsolete = state.obsolete.iter().map(|(number, _)| *number).collect();
         (state.busy.clone(), obsolete)
     }
+}
+
+/// The number of files in level 0 of `state`'s current version.
+fn level0_files(state: &State) -> usize {
+    state.versions.current().files(Level::ZERO).len()
+}
+
+/// Waits on `signal` with `guard`'s lock released, until it is signaled or
+/// `deadline` passes.
+///
+/// # Errors
+///
+/// [`StorageError::Stalled`] when `deadline` has passed, and
+/// [`StorageError::Halted`] when a panic poisoned the lock.
+fn wait_before<'a, T>(
+    signal: &Condvar,
+    guard: MutexGuard<'a, T>,
+    deadline: Option<Instant>,
+) -> Result<MutexGuard<'a, T>, StorageError> {
+    let Some(deadline) = deadline else {
+        return wait(signal, guard);
+    };
+    let left = deadline.saturating_duration_since(Instant::now());
+    if left.is_zero() {
+        return Err(StorageError::Stalled);
+    }
+    signal
+        .wait_timeout(guard, left)
+        .map(|(guard, _)| guard)
+        .map_err(|_| StorageError::Halted)
 }
 
 /// Checks `edit` against a copy of `versions`, so the manifest never holds

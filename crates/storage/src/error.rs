@@ -39,8 +39,8 @@ use crate::sst::SstError;
 /// Why a storage operation failed.
 ///
 /// The variants keep apart the kinds of error that a caller handles
-/// differently. Roadmap tasks M4.2 and later add `Stalled` and `Closed`,
-/// so new variants may come in any release.
+/// differently. A later roadmap task adds `Closed`, so new variants may
+/// come in any release.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum StorageError {
@@ -89,6 +89,13 @@ pub enum StorageError {
     /// policy starts. A caller handles it as an I/O error. Nothing was
     /// written.
     Thread(std::io::Error),
+    /// A commit waited longer than
+    /// [`StorageOptions::stall_timeout`](crate::db::StorageOptions::stall_timeout)
+    /// for background work to catch up: for compaction to bring level 0
+    /// below [`StorageOptions::l0_stop`](crate::db::StorageOptions::l0_stop)
+    /// files, or for the flush thread to flush a memtable. Nothing was
+    /// written, and writes go on: retry the commit later.
+    Stalled,
 }
 
 impl fmt::Display for StorageError {
@@ -129,6 +136,9 @@ impl fmt::Display for StorageError {
                 f.write_str("the database is open elsewhere: another handle holds its lock")
             }
             Self::Thread(_) => f.write_str("couldn't start a storage engine thread"),
+            Self::Stalled => f.write_str(
+                "a commit waited longer than stall_timeout for flushes or compactions to catch up",
+            ),
         }
     }
 }
@@ -139,7 +149,7 @@ impl Error for StorageError {
             Self::Corruption { detail, .. } => detail.cause(),
             Self::Io(error) | Self::Locked(error) => Some(error),
             Self::Thread(error) => Some(error),
-            Self::Limit { .. } | Self::InvalidInput(_) | Self::Halted => None,
+            Self::Limit { .. } | Self::InvalidInput(_) | Self::Halted | Self::Stalled => None,
         }
     }
 }
@@ -707,6 +717,16 @@ mod tests {
         assert_eq!(
             err.to_string(),
             "writes are halted after an earlier write or sync failed; reopen the database"
+        );
+        assert!(err.source().is_none());
+    }
+
+    #[test]
+    fn stalled_names_the_timeout() {
+        let err = StorageError::Stalled;
+        assert_eq!(
+            err.to_string(),
+            "a commit waited longer than stall_timeout for flushes or compactions to catch up"
         );
         assert!(err.source().is_none());
     }

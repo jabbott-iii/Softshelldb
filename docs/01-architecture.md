@@ -205,6 +205,10 @@ see until it is dropped, and compaction keeps them.
   is held across a flush's file writes, a compaction's manifest edit, and a manifest rotation's
   file writes; no commit and no reader takes it. A compaction writes its new SST files with no
   lock held.
+- A commit that backpressure holds back, under `BackgroundMode::Threads`, waits with the commit
+  queue held: 1 ms for a slowdown, or until compaction or the flush thread signals a `Condvar`
+  for a stall. So the commits behind it wait too, and readers never wait for it ("Backpressure"
+  in [`subsystems/storage-engine.md`](subsystems/storage-engine.md)).
 - Under `BackgroundMode::Inline` the storage engine starts no flush or compaction thread: the
   committing thread flushes and compacts right after its commit, with the commit queue released.
 - The engine never starts a thread per call, and never makes a reader wait for I/O done for
