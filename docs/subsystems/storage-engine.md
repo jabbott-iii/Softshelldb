@@ -128,7 +128,8 @@ The code settles what the sketch left open:
   database's ID takes its random bits from a `Pcg32` seeded by the standard library's
   `RandomState`, because `OsEntropy` is built on Linux only until M1.3 and M1.4. Open then starts
   the flush thread, `softshell-flush`, and, since M4.1, the compaction threads, unless
-  `background` is `BackgroundMode::Inline`, which starts neither.
+  `background` is `BackgroundMode::Inline`, which starts neither. Since December 15, 2026, it also
+  starts the WAL syncer under `BackgroundMode::Threads`, as "The syncer thread" describes.
 - **Options:** `StorageOptions` has `limits` and `memtable_bytes` from M3.3, `target_file_bytes`,
   `l1_target_bytes`, `l0_compaction_trigger`, `compaction_threads`, and `background` from M4.1,
   `max_immutable_memtables`, `l0_slowdown`, `l0_stop`, and `stall_timeout` from M4.2, and
@@ -232,7 +233,7 @@ every earlier commit have reached theirs, so visibility always advances in commi
 | :- | :- | :- | :- |
 | `Always` (the default) | A WAL sync that covers the commit's record returns success | Yes | Yes |
 | `Interval(d)` | The commit's record is written to the WAL file; a syncer thread syncs at least every `d` | Yes | Commits from the last `d` may be lost |
-| `Never` | The commit's record is written to the WAL file; syncs happen only at segment switches, flushes, and close | Yes | Any commit since the last sync may be lost |
+| `Never` | The commit's record is written to the WAL file; syncs happen at segment switches, flushes, and close, and under `BackgroundMode::Threads` once 1 MiB of commits is unsynced | Yes | Any commit since the last sync may be lost |
 
 - "Written to the WAL file" means the `write` call has returned, so the bytes are in the OS. The
   engine keeps no WAL bytes in its own buffers past a commit's append.
@@ -257,6 +258,16 @@ The code settles what the table left open:
   `Interval` commit clears the due time. An interval too long for `Instant::checked_add` sets no
   due time, so that commit is synced only by another commit's sync or by close. `close` stops
   the thread and joins it.
+- **Syncs by bytes:** since December 15, 2026, under `BackgroundMode::Threads`, `open` starts the
+  syncer thread too, and fails with `Thread` if it can't. The thread also syncs whenever the
+  commits appended since the last successful sync fill 1 MiB of the WAL (`BYTES_PER_SYNC` in
+  `commit.rs`), whatever their policies. The user chose this after M4.5's benchmarks showed
+  switches syncing about 64 MiB on the committing thread, which took seconds on the reference
+  machine. A switch still syncs the old segment before it creates the new one, because recovery
+  reads a torn tail only in the newest segment; the background syncs leave it only what was
+  appended since the syncer's last sync. That is about 1 MiB while the disk keeps up with the
+  WAL, and more when it doesn't. Under `BackgroundMode::Inline`, nothing syncs by bytes, so the
+  crash tests' sync points stay in a fixed order.
 
 ## Write batches and the WAL
 
@@ -504,6 +515,7 @@ The code settles what the steps above left open:
   sync, syncs the old segment, creates the next segment with the next file number, and only then
   puts in the new segment's sync handle, so a sync always covers every commit appended before it
   started. It queues the full memtable for the flush thread. Commits wait while the switch syncs;
+  since December 15, 2026, that sync covers only what the syncer's syncs by bytes haven't.
   `memtable_bytes` of 0 switches before every commit. A failed sync or create halts writes.
 - **Backpressure:** since M4.2, under `BackgroundMode::Threads`, `append` applies the rules of
   "Backpressure" under the commit queue's lock, before the switch and the WAL append, so at most
@@ -1109,6 +1121,7 @@ seeds from `fuzz/corpus/<target>/`.
 | 1, 2, 4, 5 | The rest of `crates/storage/tests/recovery.rs`: reopening with every commit after a clean close and, under both directory profiles, every synced commit after a crash; a torn tail dropped, logged, and never read again; memtable switches and a failed switch; the files open deletes and keeps; the database ID kept; foreign, missing, and damaged files, including a dropped flush edit whose WAL segment is gone and a segment recovery never created; and a first open and a reopen cut short at each write | M3.5 |
 | 4 | `a_second_open_fails_with_locked`, in `write_path.rs`: a second open fails with `Locked`, and an open after close succeeds | M3.5 |
 | 3, 4 | The rest of `crates/storage/tests/write_path.rs`: halting after a failed WAL write and a failed `Interval` sync, the syncer's timing, commit order across policies, dropped tickets, close, and a crash after a sync | M3.3 |
+| 3 | `the_syncer_syncs_the_wal_once_a_mib_is_unsynced` and `inline_background_work_leaves_never_commits_unsynced_until_close`, in `write_path.rs`: 17 `Never` commits under 1 MiB sync nothing, the 18th makes the syncer sync them all under `BackgroundMode::Threads`, and nothing syncs before close under `Inline`; the byte counts themselves in `commit`'s unit tests | December 15, 2026 (M4.5) |
 | 5 | `corruption`: flips each byte of each file type in turn, then opens, checks, and reads; since M4.4, each change the open lets through must be in the check's report, as corruption of the changed file at or before the changed byte | M3.7, extended in M4.4 |
 | 5 | `crates/storage/tests/sst.rs`: every one-byte change and every cut-off copy of a table is `Corruption`; a handle outside the file or over the limit is rejected before its block is read; each layout, checksum, metaindex, properties, and index check rejects a hand-built file; and `sst_model` reads random tables as a `BTreeMap` model does | M3.4 |
 | 5 | Fuzz targets `wal_segment`, `wal_batch`, `sst_block`, `sst_footer`, `sst_file`, `manifest`, `current_file`, and `identity_file` | M3.1, M3.4, M3.5 |

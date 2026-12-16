@@ -30,7 +30,8 @@ fn seq(n: u64) -> Sequence {
     Sequence::new(n).unwrap()
 }
 
-/// Commit state with nothing appended, and no WAL handle to sync.
+/// Commit state with nothing appended, no WAL handle to sync, and no syncs
+/// by bytes, as under `BackgroundMode::Inline`.
 fn progress() -> Progress {
     Progress {
         sync_file: None,
@@ -40,6 +41,9 @@ fn progress() -> Progress {
         pending: VecDeque::new(),
         interval_last: Sequence::ZERO,
         deadline: None,
+        bytes_per_sync: None,
+        appended_bytes: 0,
+        synced_bytes: 0,
         halted: false,
         stopping: false,
         counts: CommitCounts::default(),
@@ -53,6 +57,13 @@ fn later(now: Instant, by: Duration) -> Instant {
 /// Commit state over a new WAL segment, segment 1, in a `MemVfs`, with a
 /// memtable that never switches.
 fn shared() -> Arc<Shared> {
+    shared_with(BackgroundMode::Threads)
+}
+
+/// [`shared`] under `background`. No background thread starts; under
+/// `BackgroundMode::Inline`, an append would flush and compact on its own
+/// thread.
+fn shared_with(background: BackgroundMode) -> Arc<Shared> {
     let vfs: Arc<dyn Vfs> = Arc::new(MemVfs::new());
     let dir = Path::new("db");
     vfs.create_dir_all(dir).unwrap();
@@ -80,11 +91,10 @@ fn shared() -> Arc<Shared> {
         Settings::from_options(&StorageOptions::default()),
         Caches::from_options(&StorageOptions::default()),
     );
-    // No background thread starts, and nothing runs inline.
     let options = StorageOptions {
         memtable_bytes: usize::MAX,
         compaction_threads: NonZeroUsize::MIN,
-        background: BackgroundMode::Threads,
+        background,
         ..StorageOptions::default()
     };
     Arc::new(Shared::new(tree, wal, sync_file, Sequence::ZERO, &options))
@@ -163,6 +173,68 @@ fn the_syncer_deadline_is_the_soonest_interval_due() {
     assert_eq!(p.deadline, None);
     assert!(p.register(seq(8), interval(30), now));
     assert_eq!(p.deadline, Some(later(now, Duration::from_secs(30))));
+}
+
+#[test]
+fn the_syncer_wakes_once_bytes_per_sync_are_unsynced() {
+    let mut p = progress();
+    p.bytes_per_sync = Some(100);
+    assert!(!p.wrote(60));
+    assert!(!p.bytes_due());
+    // Reaching the threshold wakes the syncer once, and more bytes while
+    // the sync is due don't wake it again.
+    assert!(p.wrote(40));
+    assert!(p.bytes_due());
+    assert!(!p.wrote(60));
+    assert_eq!((p.appended_bytes, p.synced_bytes), (160, 0));
+
+    // A sync that started after the first 100 bytes leaves 60 unsynced,
+    // under the threshold, so the next 40 wake the syncer again.
+    p.bytes_synced(100);
+    assert!(!p.bytes_due());
+    assert!(p.wrote(40));
+    // A sync that ends after a later one never moves `synced_bytes` back.
+    p.bytes_synced(200);
+    p.bytes_synced(150);
+    assert_eq!(p.synced_bytes, 200);
+    assert!(!p.bytes_due());
+}
+
+#[test]
+fn without_bytes_per_sync_writes_never_wake_the_syncer() {
+    let mut p = progress();
+    assert!(!p.wrote(u64::MAX));
+    assert!(!p.bytes_due());
+    // The count saturates instead of wrapping.
+    assert!(!p.wrote(1));
+    assert_eq!(p.appended_bytes, u64::MAX);
+}
+
+#[test]
+fn threads_sync_by_bytes_and_inline_does_not() {
+    assert_eq!(
+        lock(&shared().progress).unwrap().bytes_per_sync,
+        Some(BYTES_PER_SYNC)
+    );
+    let inline = shared_with(BackgroundMode::Inline);
+    assert_eq!(lock(&inline.progress).unwrap().bytes_per_sync, None);
+}
+
+#[test]
+fn appends_count_the_wal_bytes_they_write() {
+    let shared = shared();
+    let before = lock(&shared.queue).unwrap().wal.offset();
+    shared
+        .append(&put(b"a", b"1"), SyncPolicy::Never)
+        .unwrap()
+        .wait()
+        .unwrap();
+    let after = lock(&shared.queue).unwrap().wal.offset();
+    assert!(after > before);
+    assert_eq!(
+        lock(&shared.progress).unwrap().appended_bytes,
+        after - before
+    );
 }
 
 #[test]

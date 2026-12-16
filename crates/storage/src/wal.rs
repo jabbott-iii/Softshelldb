@@ -283,6 +283,11 @@ impl SegmentWriter {
         &self.path
     }
 
+    /// The bytes written to the segment so far, its header included.
+    pub(crate) fn offset(&self) -> u64 {
+        self.framing.offset()
+    }
+
     /// Frames `record` and writes it, with any padding before it, in one
     /// call.
     fn write_record(&mut self, record: &[u8]) -> Result<(), StorageError> {

@@ -32,13 +32,19 @@
 //! waiters sleep until it is done. A failed write or sync is never retried:
 //! it halts writes until the database is reopened.
 //!
+//! Background syncs: under [`BackgroundMode::Threads`], the WAL syncer
+//! thread also syncs the WAL whenever 1 MiB of commits is appended and not
+//! yet synced, whatever their policies, so the sync at a switch has little
+//! left to write.
+//!
 //! Switching: once the active memtable's data reaches `memtable_bytes`, the
 //! next append first switches to a new memtable and a new WAL segment. It
 //! waits for any running sync, syncs the old segment, creates the new one,
 //! and only then puts in the new segment's sync handle, so every sync covers
-//! the commits appended before it. It queues the full memtable for the flush
-//! thread, which writes it to a level-0 SST file (the crate-private `tree`
-//! module).
+//! the commits appended before it. Recovery reads a torn tail only in the
+//! newest segment, so the old segment is synced before the new one exists.
+//! The switch queues the full memtable for the flush thread, which writes it
+//! to a level-0 SST file (the crate-private `tree` module).
 //!
 //! Backpressure: under [`BackgroundMode::Threads`], an append first waits,
 //! under the commit queue's lock, while compaction or the flush thread
@@ -81,6 +87,14 @@ use crate::tree::{Tree, View, Wait};
 use crate::version::Level;
 use crate::wal::{SegmentHeader, SegmentWriter};
 
+/// The WAL bytes appended and not yet synced at which the WAL syncer syncs,
+/// under [`BackgroundMode::Threads`]. The sync at a memtable switch runs on
+/// a committing thread, under the commit queue's lock, and covers whatever
+/// is still unsynced. Without these syncs, that can be a whole memtable's
+/// commits, 64 MiB by default, which takes seconds on a disk that syncs at
+/// 20 MB/s.
+const BYTES_PER_SYNC: u64 = 1 << 20;
+
 /// When a commit is durable: the point it must reach before it becomes
 /// visible and its [`CommitTicket::wait`] returns.
 ///
@@ -102,8 +116,10 @@ pub enum SyncPolicy {
     Interval(Duration),
     /// Durable once its batch is written to the WAL file, which survives a
     /// process crash. Nothing syncs it but a later sync that covers it,
-    /// such as the one at close, so a power loss can lose any commit since
-    /// the last sync.
+    /// such as the one at close or at a memtable switch, or, under
+    /// [`BackgroundMode::Threads`], the WAL syncer's once 1 MiB of commits
+    /// is unsynced. So a power loss can lose any commit since the last
+    /// sync.
     Never,
 }
 
@@ -194,8 +210,9 @@ pub(crate) struct Shared {
     changed: Condvar,
     /// Signaled when the syncer's deadline comes sooner, or it must stop.
     syncer_wake: Condvar,
-    /// The WAL syncer thread, once a [`SyncPolicy::Interval`] commit has
-    /// started it. Taken by no other lock.
+    /// The WAL syncer thread: from open under [`BackgroundMode::Threads`],
+    /// and under [`BackgroundMode::Inline`] once a [`SyncPolicy::Interval`]
+    /// commit has started it. Taken by no other lock.
     syncer: Mutex<Option<JoinHandle<()>>>,
     /// The flush thread, from open until close. Taken by no other lock.
     flusher: Mutex<Option<JoinHandle<()>>>,
@@ -241,6 +258,15 @@ struct Progress {
     interval_last: Sequence,
     /// When the syncer must sync, while an `Interval` commit isn't synced.
     deadline: Option<Instant>,
+    /// The bytes of `appended_bytes` not yet synced at which the syncer
+    /// syncs: [`BYTES_PER_SYNC`] under [`BackgroundMode::Threads`], and
+    /// `None` under [`BackgroundMode::Inline`], where no thread syncs for
+    /// them.
+    bytes_per_sync: Option<u64>,
+    /// The bytes of the batch records appended to the WAL since open.
+    appended_bytes: u64,
+    /// The bytes of `appended_bytes` that a successful sync covers.
+    synced_bytes: u64,
     /// A write or sync failed: refuse every write.
     halted: bool,
     /// The syncer thread must return.
@@ -347,6 +373,10 @@ impl Shared {
                 pending: VecDeque::new(),
                 interval_last: Sequence::ZERO,
                 deadline: None,
+                bytes_per_sync: (options.background == BackgroundMode::Threads)
+                    .then_some(BYTES_PER_SYNC),
+                appended_bytes: 0,
+                synced_bytes: 0,
                 halted: false,
                 stopping: false,
                 counts: CommitCounts::default(),
@@ -414,10 +444,12 @@ impl Shared {
         };
         // `check` and the numbers above leave only an I/O error, after
         // which how much of the record reached the file is unknown.
+        let before = queue.wal.offset();
         if let Err(error) = queue.wal.append(first, batch) {
             self.halt();
             return Err(error);
         }
+        let written = queue.wal.offset().saturating_sub(before);
         // `first` is after the memtable's last number, so this can't fail;
         // if it did, the WAL would hold a batch the memtable doesn't.
         if let Err(error) = queue.memtable.apply(first, batch) {
@@ -432,10 +464,11 @@ impl Shared {
         // commit order.
         let mut progress = lock(&self.progress)?;
         progress.counts.committed(batch);
-        let wake_syncer = progress.register(last, policy, Instant::now());
+        let sooner = progress.register(last, policy, Instant::now());
+        let bytes_due = progress.wrote(written);
         drop(progress);
         drop(queue);
-        if wake_syncer {
+        if sooner || bytes_due {
             self.syncer_wake.notify_all();
         }
         if self.background.mode == BackgroundMode::Inline {
@@ -817,8 +850,8 @@ impl Shared {
         }
     }
 
-    /// Starts the flush thread and the compaction threads, under
-    /// [`BackgroundMode::Threads`]; under [`BackgroundMode::Inline`],
+    /// Starts the flush thread, the compaction threads, and the WAL syncer,
+    /// under [`BackgroundMode::Threads`]; under [`BackgroundMode::Inline`],
     /// none.
     ///
     /// # Errors
@@ -843,7 +876,8 @@ impl Shared {
                 }
             }
         }
-        Ok(())
+        // It syncs after every `BYTES_PER_SYNC` bytes appended.
+        self.start_syncer().inspect_err(|_| self.stop_background())
     }
 
     /// Stops the flush thread and the compaction threads once each
@@ -964,7 +998,8 @@ impl Shared {
     }
 
     /// The WAL syncer thread's body: it syncs the WAL when an
-    /// [`SyncPolicy::Interval`] commit's interval runs out, until writes
+    /// [`SyncPolicy::Interval`] commit's interval runs out, or once
+    /// `bytes_per_sync` bytes are appended and not synced, until writes
     /// halt or [`stop_syncer`](Self::stop_syncer) is called.
     fn run_syncer(&self) {
         match self.syncer_loop() {
@@ -983,24 +1018,22 @@ impl Shared {
             if progress.stopping || progress.halted {
                 return Ok(());
             }
-            progress = match progress.deadline {
-                None => wait(&self.syncer_wake, progress)?,
-                Some(due) => {
-                    let now = Instant::now();
-                    if now < due {
-                        let timeout = due.saturating_duration_since(now);
-                        self.syncer_wake
-                            .wait_timeout(progress, timeout)
-                            .map_err(|_| StorageError::Halted)?
-                            .0
-                    } else {
-                        match progress.sync_file.take() {
-                            Some(file) => self.lead_sync(progress, file)?,
-                            // Another leader is syncing; it may cover the
-                            // `Interval` commits, which clears the deadline.
-                            None => wait(&self.changed, progress)?,
-                        }
-                    }
+            let now = Instant::now();
+            let due = progress.bytes_due() || progress.deadline.is_some_and(|due| due <= now);
+            progress = match (due, progress.deadline) {
+                (true, _) => match progress.sync_file.take() {
+                    Some(file) => self.lead_sync(progress, file)?,
+                    // Another leader is syncing; it may cover what is due,
+                    // which clears it.
+                    None => wait(&self.changed, progress)?,
+                },
+                (false, None) => wait(&self.syncer_wake, progress)?,
+                (false, Some(due)) => {
+                    let timeout = due.saturating_duration_since(now);
+                    self.syncer_wake
+                        .wait_timeout(progress, timeout)
+                        .map_err(|_| StorageError::Halted)?
+                        .0
                 }
             };
         }
@@ -1020,6 +1053,7 @@ impl Shared {
         mut file: Box<dyn WritableFile>,
     ) -> Result<MutexGuard<'a, Progress>, StorageError> {
         let target = progress.appended;
+        let target_bytes = progress.appended_bytes;
         let commits = progress.counts.commits;
         drop(progress);
         let result = file.sync_data();
@@ -1036,6 +1070,7 @@ impl Shared {
         let outcome = match result {
             Ok(()) => {
                 progress.synced(target);
+                progress.bytes_synced(target_bytes);
                 progress.counts.synced(commits);
                 Ok(())
             }
@@ -1090,6 +1125,26 @@ impl Progress {
             self.deadline = None;
         }
         self.advance();
+    }
+
+    /// Records `bytes` more appended to the WAL. Returns whether that
+    /// made a sync due by bytes, so the syncer must wake; while one stays
+    /// due, the syncer finds it after the sync it waits on.
+    fn wrote(&mut self, bytes: u64) -> bool {
+        let due_before = self.bytes_due();
+        self.appended_bytes = self.appended_bytes.saturating_add(bytes);
+        !due_before && self.bytes_due()
+    }
+
+    /// Records a successful sync that covers the first `bytes` appended.
+    fn bytes_synced(&mut self, bytes: u64) {
+        self.synced_bytes = self.synced_bytes.max(bytes);
+    }
+
+    /// Whether `bytes_per_sync` bytes or more are appended and not synced.
+    fn bytes_due(&self) -> bool {
+        self.bytes_per_sync
+            .is_some_and(|every| self.appended_bytes.saturating_sub(self.synced_bytes) >= every)
     }
 
     /// Moves the visible sequence number past each pending commit, in

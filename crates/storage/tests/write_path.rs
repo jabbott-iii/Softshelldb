@@ -32,6 +32,7 @@ use softshell_platform::mem::MemVfs;
 use softshell_platform::vfs::{OpKind, Vfs};
 use softshell_storage::batch::WriteBatch;
 use softshell_storage::commit::SyncPolicy;
+use softshell_storage::compaction::BackgroundMode;
 use softshell_storage::db::{Storage, StorageOptions};
 use softshell_storage::error::{InvalidInput, Measure, StorageError};
 use softshell_storage::key::Sequence;
@@ -45,9 +46,15 @@ const DIR: &str = "db";
 
 /// A `Storage` over a `FaultVfs` over a `MemVfs`, and the `FaultVfs`.
 fn open() -> (Arc<FaultVfs>, Arc<Storage>) {
+    open_with(StorageOptions::default())
+}
+
+/// A `Storage` under `options` over a `FaultVfs` over a `MemVfs`, and the
+/// `FaultVfs`.
+fn open_with(options: StorageOptions) -> (Arc<FaultVfs>, Arc<Storage>) {
     let vfs = Arc::new(FaultVfs::new(MemVfs::new(), DirProfile::Unix));
-    let storage = Storage::open(vfs.clone(), Path::new(DIR), StorageOptions::default())
-        .expect("a new database opens");
+    let storage =
+        Storage::open(vfs.clone(), Path::new(DIR), options).expect("a new database opens");
     (vfs, Arc::new(storage))
 }
 
@@ -58,6 +65,25 @@ fn put(key: &str) -> WriteBatch {
         .put(key.as_bytes(), b"value")
         .expect("a short key and value fit the default limits");
     batch
+}
+
+/// The bytes of the value in each [`large_put`]. Seventeen such commits
+/// write about 1,020,000 bytes to the WAL, under the 1 MiB after which the
+/// WAL syncer syncs, and the 18th takes it past.
+const LARGE_VALUE_BYTES: usize = 60_000;
+
+/// A batch of one put of `key` with a value of [`LARGE_VALUE_BYTES`].
+fn large_put(key: &str) -> WriteBatch {
+    let mut batch = WriteBatch::new(1 << 20, &Limits::default());
+    batch
+        .put(key.as_bytes(), &[7; LARGE_VALUE_BYTES])
+        .expect("a 60,000-byte value fits the default limits");
+    batch
+}
+
+/// The keys of 18 [`large_put`] commits: `k00` to `k17`.
+fn large_keys() -> Vec<String> {
+    (0..18).map(|n| format!("k{n:02}")).collect()
 }
 
 /// Writes `batch` under `sync` on a new thread.
@@ -319,6 +345,68 @@ fn an_interval_too_long_for_the_clock_never_fires() {
     assert!(!hold.wait_reached(Duration::from_millis(100)));
     hold.release();
     // Close syncs it.
+    let before = vfs.op_count();
+    close(storage).unwrap();
+    assert_eq!(vfs.op_count() - before, 1);
+}
+
+#[test]
+fn the_syncer_syncs_the_wal_once_a_mib_is_unsynced() {
+    let (vfs, storage) = open();
+    let hold = vfs.hold_sync(1);
+    let names = large_keys();
+    let (under, past) = names.split_at(17);
+    for (n, key) in (1..).zip(under) {
+        assert_eq!(
+            storage
+                .write(large_put(key), SyncPolicy::Never)
+                .unwrap()
+                .get(),
+            n
+        );
+    }
+    // Under 1 MiB unsynced, nothing syncs.
+    assert!(!hold.wait_reached(Duration::from_millis(100)));
+    let before = vfs.op_count();
+    let last = storage.write(large_put(&past[0]), SyncPolicy::Never);
+    assert_eq!(last.unwrap().get(), 18);
+    // Past it, the syncer syncs, though no commit waits for a sync.
+    assert!(hold.wait_reached(WAIT));
+    hold.release();
+
+    // The last write's append and the syncer's sync. Closing waits for
+    // that sync, which covered every commit, so close has nothing left to
+    // sync.
+    close(storage).unwrap();
+    assert_eq!(vfs.op_count() - before, 2);
+    vfs.crash(Tear::DropAll).unwrap();
+    let expected: Vec<_> = (1..)
+        .zip(&names)
+        .map(|(n, key)| (n, keys(&[key.as_str()])))
+        .collect();
+    assert_eq!(replayed(&*vfs), expected);
+}
+
+#[test]
+fn inline_background_work_leaves_never_commits_unsynced_until_close() {
+    let mut options = StorageOptions::default();
+    options.background = BackgroundMode::Inline;
+    let (vfs, storage) = open_with(options);
+    let hold = vfs.hold_sync(1);
+    for (n, key) in (1..).zip(large_keys()) {
+        assert_eq!(
+            storage
+                .write(large_put(&key), SyncPolicy::Never)
+                .unwrap()
+                .get(),
+            n
+        );
+    }
+    // Past 1 MiB unsynced, nothing syncs: no thread syncs in the
+    // background under `BackgroundMode::Inline`.
+    assert!(!hold.wait_reached(Duration::from_millis(100)));
+    hold.release();
+    // Close syncs every commit.
     let before = vfs.op_count();
     close(storage).unwrap();
     assert_eq!(vfs.op_count() - before, 1);

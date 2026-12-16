@@ -193,7 +193,7 @@ see until it is dropped, and compaction keeps them.
 | :- | :- | :- |
 | Caller threads | Any number of read transactions, and at most one write transaction at a time | The writer lock and the commit queue |
 | Group-commit leader (a waiting caller thread, not a thread of its own) | The WAL sync for every waiting commit | `Mutex` and `Condvar` |
-| WAL syncer, only with the `Interval` sync policy | Periodic WAL syncs | `Condvar` with a timeout |
+| WAL syncer (`softshell-wal-syncer`): from open under `BackgroundMode::Threads`, and from the first `Interval` commit under `Inline` | Periodic WAL syncs for `Interval` commits, and, under `Threads`, a sync whenever 1 MiB of commits is unsynced | `Condvar` with a timeout |
 | Flush (one, `softshell-flush`) | Writing immutable memtables to level-0 files | The flush lock, the version-set mutex, and a `Condvar` |
 | Compaction (`softshell-compact-<n>`, `clamp(cores / 2, 1, 4)` by default) | Merging files between levels, and deleting the files no version lists | The flush lock while it installs an edit, the version-set mutex, and two `Condvar`s: one that wakes them when a compaction may be due, and one that wakes a `compact_range` caller when files it waits for are released |
 | Maintenance (one, in the facade) | Removing dropped keyspaces and collecting stats | Short write transactions, like any caller |
