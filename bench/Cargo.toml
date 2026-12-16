@@ -11,6 +11,7 @@ publish = false
 workspace = true
 
 [dependencies]
+softshell-codec.workspace = true
 softshell-core.workspace = true
 softshell-platform.workspace = true
 softshell-storage.workspace = true

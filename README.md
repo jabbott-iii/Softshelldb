@@ -16,7 +16,7 @@ Rust's standard library.
 **Milestone M0, foundation and guardrails.** The design and the plan
 were written again on December 2, 2026, after the earlier code was
 removed. Roadmap tasks M0.1 through M0.7, M0.9, M1.1, M1.2, M1.5, M2.1
-through M2.5, M3.1 through M3.8, and M4.1 are ticked: the workspace's 13 crates build, pinned to Rust
+through M2.5, M3.1 through M3.8, and M4.1 through M4.4 are ticked: the workspace's 13 crates build, pinned to Rust
 1.100.1, with no third-party crates and no `unsafe` code. The foundation
 crate, `softshell-core`, has every module its spec plans: checked byte
 readers, varints, errors, limits, CRC-32C checksums, hashes, a seeded
@@ -92,9 +92,14 @@ crates are still stubs. The 10 published crates hold their names on
 crates.io as empty 0.1.0 crates, released from a version tag by the
 release workflow. M0.8, the CI workflow on four runners, waits on its
 first run from a pull request. M1.3
-and M1.4, the real filesystem on macOS and Windows, wait on M0.8. The
-next task is M4.5: the benchmark harness, which will measure the
-storage engine against its performance budgets on the reference machine.
+and M1.4, the real filesystem on macOS and Windows, wait on M0.8.
+M4.5, the benchmark harness, waits on the user's decision about the
+budgets for random writes and bulk loads, which the storage engine
+misses on the reference machine; it meets the other six budget limits.
+Its measurements also reach the trigger for revisiting ADR-0009, the
+copy-on-write memtable, which takes most of each commit's time.
+The next task is M4.6: the `softshell check`,
+`dump`, and `stats` commands.
 The design, the decisions behind it, and the task-by-task plan are in
 [`docs/`](docs):
 

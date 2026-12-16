@@ -50,7 +50,7 @@ print_stderr = "deny"
 dbg_macro = "deny"
 todo = "deny"
 
-# docs/05-release.md: M4.5 measures these two settings before keeping them.
+# docs/05-release.md: kept after M4.5's benchmarks measured these two settings.
 [profile.release]
 lto = "thin"
 codegen-units = 1

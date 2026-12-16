@@ -332,26 +332,101 @@ workload's live keys, compacts into level 2. After each commit returns, it print
 
 ## Benchmarks
 
-M4.5 builds the harness and the storage workloads; M5.3, M6.5, and M7.2 add theirs. The
-`softshell-bench` crate in `bench/` runs workloads in release mode:
+Built in M4.5 as this section describes: the harness and the storage workloads. M5.3, M6.5, and
+M7.2 add theirs. The `softshell-bench` crate in `bench/` runs workloads in release mode:
 `cargo xtask bench [<filter>] [--check]` runs
-`cargo run --release --offline --locked -p softshell-bench -- <filter>`.
+`cargo run --release --offline --locked -p softshell-bench --bin softshell-bench -- [--check] [-- <filter>]`.
+`--bin` picks the benchmark program over `crash-workload`, and the `--` before the filter keeps a
+filter that starts with `-` a filter.
 
-- Each workload warms up, then runs 10 times, and reports the median of the runs' medians, p95,
-  p99, throughput, and for storage workloads write and space amplification. Results print as a
-  table and go to `target/bench/<workload>.json` with the machine's description.
-- Data comes from seeded generators, never from a download: uniform and Zipfian keys (a few keys
-  get most of the traffic), documents with skewed tags, and graphs whose node degrees follow a
-  power law.
+- A filter selects every workload whose name contains it. A filter that matches none is a command
+  line not understood: the program lists the workloads and exits with code 2, which `xtask` passes
+  on.
+- Each workload warms up with one run whose results are dropped, then runs 10 times, and reports
+  the median of the runs' medians, p95s, and p99s, the median throughput, and for storage
+  workloads the median write and space amplification. Results print as a table and go to
+  `<target>/bench/<workload>.json` with each run's numbers and the machine's description: the CPU
+  model, threads, memory, OS, kernel, CPU frequency governor, and load average. A run also prints
+  that description first, because a high load average means other work shared the machine and
+  the timings are noisy. `<target>` is cargo's target directory, `target/` unless
+  `CARGO_TARGET_DIR` names another.
+- Every run works on the real file system, through `OsVfs`, in `<target>/bench/work/<workload>/`,
+  which the harness removes when the workload ends, even after an error.
+- Data comes from seeded generators, never from a download. Keys are 16 hexadecimal digits, in
+  sorted order or scattered (an index times an odd constant, so neighboring indexes land far
+  apart). Values are 100 bytes: 50 random bytes and a copy of them, so block compression stores
+  them in about half their size. Each run seeds its generators with its number, so the runs see
+  different data, and every invocation of `cargo xtask bench` sees the same data. YCSB-style
+  workloads pick keys with a Zipfian distribution (a few keys get most of the traffic) of skew
+  0.99, as YCSB does. Documents with skewed tags come with M6.5, and graphs whose node degrees
+  follow a power law with M7.2.
 - Each budget in `docs/00-overview.md` has one workload: `point_read_cached`, `random_write`,
   `bulk_load_sorted`, `recovery_64mib_wal`, `amplification`, and `crc32c` (M4.5);
   `durable_commits` (M5.3); `indexed_find_1m` (M6.5); and `graph_two_hop` (M7.2).
   YCSB-style workloads A, B, C, E, and F (from the Yahoo! Cloud Serving Benchmark) report numbers
   without a budget.
-- `bench/src/budgets.rs` declares each budget's limit once, naming its row in the overview.
-  `--check` fails when a result misses its limit. It runs only on the reference machine, which it
-  recognizes by the CPU model in `/proc/cpuinfo`; elsewhere it prints `bench: not the reference
-  machine; budgets not checked` and exits with code 1.
+
+Each run of the M4.5 workloads does this, on one thread, under the default `StorageOptions`
+unless the row says otherwise:
+
+| Workload | Each run |
+| :- | :- |
+| `crc32c` | CRC-32C over a 64 KiB buffer 4,096 times, 256 MiB in all. The buffer stays in the CPU's level-2 cache, so the rate measures the checksum, not memory |
+| `point_read_cached` | 1,000,000 reads of keys drawn uniformly from 250,000 (about 29 MB of keys and values), which preparation loaded, compacted into one level, and read once, so their blocks are in the 64 MiB block cache. It reports the block cache's hit ratio |
+| `random_write` | 1,000,000 commits of one put each, a key drawn from 2^64 and a 100-byte value, under `SyncPolicy::Never`, into a new database, then a flush, which isn't timed. About 116 MB, so the 64 MiB memtable fills once |
+| `bulk_load_sorted` | 2,000 commits of 1,000 puts each, keys in ascending order, under `SyncPolicy::Never`, into a new database, then a flush. Its rate is the 232 MB of keys and values over the time until the flush returns, when every byte is in an SST file |
+| `recovery_64mib_wal` | Commits of 100 puts, with a 256 MiB memtable so none is flushed, until the WAL holds 64 MiB; then a close, and the next open, which alone is timed |
+| `amplification` | 1,000,000 overwrites of keys drawn uniformly from the 1,000,000 that preparation loaded and compacted into the deepest level, under `BackgroundMode::Inline` and the default sizes scaled down 16 times: 4 MiB memtables and files, and a 16 MiB level 1 |
+
+- `recovery_64mib_wal` closes the database instead of killing it, because a close syncs the WAL and
+  flushes nothing, so the open does what it does after a crash: replays every segment into a
+  memtable, flushes it to a level-0 SST file, writes a new manifest, and deletes the old segments.
+  A crash could also leave a torn tail, which costs one partial record.
+- `amplification`'s database holds about 116 MB of keys and values, which fills levels 1 and 2 as
+  about 1.9 GB would under the default sizes; running at full size would take minutes a run.
+  `BackgroundMode::Inline` makes every run do the same work for the same seed. Each run measures
+  only its second half, once level 1 has filled. Write amplification is the bytes flushes and
+  compactions wrote to SST files in that half over the bytes of keys and values its commits wrote;
+  the WAL isn't counted. Space amplification is sampled every 20,000 commits of that half as
+  `StorageStats::space_amplification`, the bytes of every level over the bytes of the deepest. The
+  overwrites add no key, so the deepest level holds every key once, and the ratio is the
+  database's size over its live data's. A run reports the median sample, and the largest.
+- `random_write` and `bulk_load_sorted` also report, from each run's stats, the seconds commits
+  spent slowed down or stalled by backpressure and the seconds flushes and compactions took, which
+  show where the time of a missed write budget went.
+- The YCSB-style workloads each load the same 250,000 keys as `point_read_cached` and run 200,000
+  operations on keys the Zipfian generator picks: `ycsb_a` 50% reads and 50% updates, `ycsb_b` 95%
+  reads and 5% updates, `ycsb_c` reads only, `ycsb_e` 95% scans of 1 to 100 keys and 5% inserts of
+  new keys, and `ycsb_f` 50% reads and 50% reads that write the key back changed. Each read takes
+  a new snapshot, so it sees the writes before it, and each write is one commit under
+  `SyncPolicy::Never`.
+- `random_write` also reports the share of the write path's CPU time spent on checksums and on
+  memtable inserts, the measures whose thresholds reopen ADR-0003 (no `unsafe` code) and ADR-0016
+  (checksums on every record and block), at 10% on checksums, and ADR-0009 (the memtable is a
+  copy-on-write B-tree), at 30% on memtable inserts. After each run it repeats the run's commits
+  without the engine: it times CRC-32C over each commit's WAL record, and inserts each commit into
+  a memtable that starts over at 64 MiB as the engine's does, timing 10,000 at a time so the
+  timer's own cost doesn't count. After each insert it replaces a published copy of the memtable,
+  as the engine publishes one to readers after each commit. The copy shares the memtable's nodes,
+  so each insert copies the nodes on its path and the replaced copy's old nodes are freed; an
+  insert into a memtable that nothing else holds changes its nodes in place, and costs about a
+  third as much. The checksums of the SST blocks that flushes and compactions
+  wrote and read are estimated from their bytes, in the run's stats, at the rate CRC-32C runs over
+  4 KiB blocks. Each share is reported over two wholes. The committing thread's time, the run's
+  timed part, bounds throughput; its checksum share counts only WAL records, because the flush
+  thread checksums SST blocks. The process's CPU time, on every thread, from the first commit until
+  the flush returns, is read from `/proc/self/stat`, so that share is reported on Linux only.
+- `bench/src/budgets.rs` declares each budget's limits once, with the row's "Budget" and "Target"
+  cells. `budgets_match_overview` compares both cells and the task with the overview's Budgets
+  table, and checks that every row measured in a task that the file covers has exactly one budget.
+  `each_target_states_exactly_its_limits` checks that each limit, written as the overview writes
+  it, such as `p50 ≤ 5 µs`, appears in its target, which states no other bound.
+- `--check` checks the limits of every budget whose workload ran. It prints `pass` or `FAIL` with
+  the measured value for each, ends with `== bench: budget limits passed: <n> of <n>` or
+  `== bench: budget limits failed: <k> of <n>`, and exits with code 1 when any failed. It runs only
+  on the reference machine, which it recognizes by `i7-11800H` in the first `model name` of
+  `/proc/cpuinfo`; elsewhere it prints `bench: not the reference machine; budgets not checked` and
+  exits with code 1 before running anything.
 - CI runs no timed benchmark. The operation-count tests in each crate's `tests/op_counts.rs`, such as
   blocks read per point lookup, catch a slower algorithm on any machine (`docs/04-quality.md`).
 
@@ -427,7 +502,7 @@ maintainer pushes a tag; `xtask` itself never publishes.
 | 5 | `export_then_import_round_trips` | M6.7 |
 | 6 | `saved_finding_replays` in `fuzz/src/driver.rs`, with a target that panics on one known input, the empty one: the input the fuzzer saves, kept as a seed, fails the same way with no mutations. `fuzz/tests/cli.rs` runs the built binary on copies of the real seeds | M0.7 |
 | 7 | `crash_runner_catches_lost_ack` in `xtask/tests/crash.rs`: runs `cargo xtask crash --ack-early`, whose workload prints each `ack` before its commit runs, and requires a finding and the directory it saves. The unit tests beside `crash-workload` check each verdict of `--verify` on databases built over `MemVfs`: lost commits, part of a commit, a state past the commit after the last `ack`, a wrong value, and a database that doesn't open. `bench/tests/crash_workload.rs` kills the built binary and verifies what it left | M3.8 |
-| 8 | `budgets_match_overview`: compares `bench/src/budgets.rs` with the overview's Budgets table | M4.5 |
+| 8 | `budgets_match_overview` in `bench/src/budgets.rs`: compares each budget's row, target, and task with the overview's Budgets table, and requires exactly one budget for each row of a task the file covers. `each_target_states_exactly_its_limits` checks the limits against the target's text, and `every_budget_has_a_workload` that each names one workload | M4.5 |
 
 The graph commands get end-to-end tests in `crates/cli/tests/graph.rs` (M7.5), and M8.1 records
 each fuzz target's run time and findings in its task note.

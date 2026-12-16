@@ -17,11 +17,12 @@
 //! `cargo xtask`, the workspace's build automation: the nine guardrail
 //! checks of `cargo xtask ci`, each one alone, `fuzz-smoke`, which runs
 //! the fuzzer in `fuzz/`, and `crash`, which kills the crash workload in
-//! `bench/` at random moments and checks what each kill left.
+//! `bench/` at random moments and checks what each kill left, and `bench`,
+//! which runs the benchmark workloads in `bench/` and checks the budgets.
 //!
 //! Its design is in "`xtask`" in `docs/subsystems/cli-and-tools.md`, and
 //! the checks are listed in "Guardrail checks" in `docs/04-quality.md`.
-//! Roadmap tasks M4.5 and M8.2 will add the benchmark and soak commands.
+//! Roadmap task M8.2 will add the soak command.
 //! It never uploads, publishes, reads a secret, or reaches the network:
 //! every cargo command it runs is offline.
 //!
@@ -89,6 +90,11 @@ commands:
             must fail: the workload acknowledges commits too early
   crash --exhaustive [--seed <s>]
             the storage engine's crash-point tests at every sync point
+  bench [<filter>] [--check]
+            each benchmark workload, or those whose names contain
+            <filter>, built in release mode; results go to
+            target/bench/. --check also fails on a missed budget, and
+            runs only on the reference machine in docs/00-overview.md
   help      this text
 
 Exit status: 0 when every check passed, 1 when one found a problem or
@@ -355,6 +361,7 @@ enum Request {
     One(Step),
     FuzzSmoke(FuzzOptions),
     Crash(Crash),
+    Bench(BenchOptions),
 }
 
 /// The options `fuzz-smoke` passes on to the fuzzer, which checks them.
@@ -363,6 +370,62 @@ struct FuzzOptions {
     target: Option<String>,
     secs: Option<u64>,
     seed: Option<u64>,
+}
+
+/// The options `bench` passes on to `softshell-bench`, which checks them.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct BenchOptions {
+    /// Only the workloads whose names contain it.
+    filter: Option<String>,
+    /// Whether to check the budgets too.
+    check: bool,
+}
+
+/// `bench`: the benchmark workloads, built in release mode and run with
+/// `options`. The filter comes after a `--`, so one that starts with `-`
+/// stays a filter.
+fn bench_command(workspace: &Workspace, options: &BenchOptions) -> Command {
+    let mut command = workspace.cargo();
+    command.args([
+        "run",
+        "--release",
+        "--offline",
+        "--locked",
+        "-p",
+        "softshell-bench",
+        "--bin",
+        "softshell-bench",
+        "--",
+    ]);
+    if options.check {
+        command.arg("--check");
+    }
+    if let Some(filter) = &options.filter {
+        command.args(["--", filter]);
+    }
+    command
+}
+
+/// Runs the benchmarks with their output shown. When `softshell-bench`
+/// doesn't understand its command line, such as a filter that matches no
+/// workload, it says why and exits with status 2, which this passes on.
+fn bench(workspace: &Workspace, options: &BenchOptions) -> ExitCode {
+    say!("== bench");
+    match bench_command(workspace, options).status() {
+        Ok(status) if status.success() => {
+            say!("== bench: passed");
+            ExitCode::SUCCESS
+        }
+        Ok(status) if status.code() == Some(2) => ExitCode::from(2),
+        Ok(status) => {
+            say!("== bench: failed ({status})");
+            ExitCode::FAILURE
+        }
+        Err(err) => {
+            say!("error: running cargo: {err}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 /// `fuzz-smoke`: the fuzzer, built in release mode and run with `options`.
@@ -464,6 +527,13 @@ fn parse(mut args: Args) -> Result<Request, CliError> {
         }),
         // Only the options of the kind of run asked for are read, so
         // `--minutes` with `--exhaustive` is an unknown option.
+        "bench" => {
+            let check = args.flag("--check")?;
+            let mut positionals = args.positionals()?;
+            let filter = positionals.optional("filter")?;
+            positionals.finish()?;
+            return Ok(Request::Bench(BenchOptions { filter, check }));
+        }
         "crash" => Request::Crash(if args.flag("--exhaustive")? {
             Crash::Exhaustive {
                 seed: args.value("--seed")?,
@@ -510,6 +580,7 @@ fn main() -> ExitCode {
         Request::One(step) => step.run(&workspace),
         Request::FuzzSmoke(options) => return fuzz_smoke(&workspace, &options),
         Request::Crash(request) => return crash(&workspace, &request),
+        Request::Bench(options) => return bench(&workspace, &options),
         Request::Ci => {
             say!("== ci: checking {}", workspace.root().display());
             let failed = failed_steps(&Step::ALL, |step| step.run(&workspace));
@@ -652,6 +723,67 @@ mod tests {
             parsed(&["crash", "5"]),
             Err(CliError::UnexpectedArgument("5".to_owned()))
         );
+    }
+
+    #[test]
+    fn bench_command_lines() {
+        assert_eq!(
+            parsed(&["bench"]),
+            Ok(Request::Bench(BenchOptions::default()))
+        );
+        assert_eq!(
+            parsed(&["bench", "point_read", "--check"]),
+            Ok(Request::Bench(BenchOptions {
+                filter: Some("point_read".to_owned()),
+                check: true,
+            }))
+        );
+        assert_eq!(
+            parsed(&["bench", "--check", "--", "-odd"]),
+            Ok(Request::Bench(BenchOptions {
+                filter: Some("-odd".to_owned()),
+                check: true,
+            }))
+        );
+        assert_eq!(parsed(&["bench", "--help"]), Ok(Request::Help));
+        assert_eq!(
+            parsed(&["bench", "a", "b"]),
+            Err(CliError::UnexpectedArgument("b".to_owned()))
+        );
+        assert_eq!(
+            parsed(&["bench", "--secs", "5"]),
+            Err(CliError::UnknownOption("--secs".to_owned()))
+        );
+    }
+
+    #[test]
+    fn bench_runs_the_workloads_in_release_mode_with_the_options_given() {
+        let workspace = Workspace::new();
+        let args = |options: &BenchOptions| -> Vec<String> {
+            bench_command(&workspace, options)
+                .get_args()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect()
+        };
+        let base = [
+            "run",
+            "--release",
+            "--offline",
+            "--locked",
+            "-p",
+            "softshell-bench",
+            "--bin",
+            "softshell-bench",
+            "--",
+        ];
+        assert_eq!(args(&BenchOptions::default()), base);
+        let options = BenchOptions {
+            filter: Some("-odd".to_owned()),
+            check: true,
+        };
+        let mut expected: Vec<String> = base.iter().map(|&arg| arg.to_owned()).collect();
+        expected.extend(["--check".to_owned(), "--".to_owned(), "-odd".to_owned()]);
+        assert_eq!(args(&options), expected);
     }
 
     #[test]
@@ -894,7 +1026,14 @@ mod tests {
         commands.push(fuzz_command(&workspace, &FuzzOptions::default()));
         commands.push(crash::build_command(&workspace));
         commands.push(crash::exhaustive_command(&workspace, Some(1)));
-        assert_eq!(commands.len(), 11);
+        commands.push(bench_command(
+            &workspace,
+            &BenchOptions {
+                filter: Some("x".to_owned()),
+                check: true,
+            },
+        ));
+        assert_eq!(commands.len(), 12);
         for command in &commands {
             let args: Vec<_> = command.get_args().collect();
             assert_eq!(
@@ -927,6 +1066,7 @@ mod tests {
         assert!(USAGE.contains("\n  fuzz-smoke "));
         assert!(USAGE.contains("\n  crash [--minutes <n>] [--seed <s>] [--ack-early]\n"));
         assert!(USAGE.contains("\n  crash --exhaustive [--seed <s>]\n"));
+        assert!(USAGE.contains("\n  bench [<filter>] [--check]\n"));
         assert!(USAGE.contains("\n  help "));
     }
 }

@@ -19,7 +19,7 @@ is published.
 | Profile | Used for | Settings |
 | :- | :- | :- |
 | `dev` | Everyday builds and tests | Cargo's defaults |
-| `release` | Published crates and the `softshell` binary | Cargo's defaults plus `lto = "thin"` and `codegen-units = 1`, which M4.5 measures before keeping |
+| `release` | Published crates and the `softshell` binary | Cargo's defaults plus `lto = "thin"` and `codegen-units = 1`, kept because they made CRC-32C and cached point reads faster in M4.5's benchmarks on the reference machine |
 | `xtask` | The `xtask` binary | Inherits `dev` with `opt-level = 3`, so checks over the whole workspace run fast |
 
 No profile turns on the `dev` or `fault-injection` features, and overflow checks stay on in `dev`.

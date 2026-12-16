@@ -114,15 +114,15 @@ says how strict each one must be.
 
 ## Checks
 
-Run these before every pull request. `bench` comes with roadmap task
-M4.5; `cargo xtask help` lists the commands that exist.
+Run these before every pull request. `cargo xtask help` lists every
+command.
 
 | Command | When |
 | :- | :- |
 | `cargo xtask ci` | Always |
 | `cargo xtask fuzz-smoke --target <t> --secs 60` | A change to a decoder |
 | `cargo xtask crash --exhaustive` | A change to `storage`, `txn` or `platform` |
-| `cargo xtask bench <filter>` | Performance work (paste before and after) |
+| `cargo xtask bench <filter>` | Performance work (paste before and after); add `--check` on the reference machine |
 
 `cargo xtask ci` prints each check's result, and a passing run ends with
 this line:

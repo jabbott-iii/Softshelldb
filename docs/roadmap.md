@@ -1538,6 +1538,178 @@ cache), and ADR-0016 (checksums and versioned formats).
     hold data at a larger size, so the full-size benchmark may measure more. The point-read budget
     for a key in the block cache needs `StorageOptions::block_cache_bytes` (64 MiB by default) to
     hold the workload's blocks.
+  - Note: 2026-12-15: built the harness in `bench/src/` (`harness`, `budgets`, `machine`, `data`,
+    and `workloads`), the six M4.5 workloads, the YCSB-style workloads A, B, C, E, and F, and
+    `cargo xtask bench [<filter>] [--check]`. "Benchmarks" in
+    [`subsystems/cli-and-tools.md`](subsystems/cli-and-tools.md) records what the code settled:
+    each workload's sizes; `--bin softshell-bench`, because the package has two binaries;
+    `amplification` at the default sizes scaled down 16 times, under `BackgroundMode::Inline`; and
+    how `random_write` measures the checksum and memtable shares of CPU time. `softshell-bench`
+    now also depends on `softshell-codec`, a workspace crate, for the JSON of its results files.
+  - Note: 2026-12-15: the first `cargo xtask bench --check` ran on the reference machine while
+    another project's `cargo-mutants` run shared it: load average 7–20, I/O pressure
+    (`/proc/pressure/io`, the share of time tasks waited on I/O) 45–85%, and `dd` with
+    `conv=fdatasync` wrote 256 MiB at 11.4 MB/s. The governor was `performance`, on AC power with
+    turbo on, and the ext4 file system was 98% full (11 GB free). So these timings can't settle
+    the budgets. The CPU-bound workloads pass with a wide margin, and the amplification numbers,
+    which don't depend on timing, stand. Medians of 10 runs:
+
+    | Workload | Result | Budget |
+    | :- | :- | :- |
+    | `crc32c` | 2.00 GB/s | pass |
+    | `point_read_cached` | p50 1.49 µs, 601,521 reads/s, every block from the cache | pass |
+    | `random_write` | 175,866 writes/s, p50 4.72 µs | fail |
+    | `bulk_load_sorted` | 8.24 MB/s | fail |
+    | `recovery_64mib_wal` | 1.66 s (runs from 1.35 s to 17.3 s) | pass |
+    | `amplification` | write 4.26×, space 1.21× (largest sample 1.28×) | pass |
+    | `ycsb_a`, `_b`, `_c`, `_e`, `_f` | 296,297, 499,669, 486,957, 91,999, and 137,694 ops/s | none |
+
+  - Note: 2026-12-15: ADR-0009's revisit trigger is reached; the checksum triggers aren't.
+    Checksums took 1.2% of the committing thread's time and 1.8% of the process's CPU time in
+    `random_write` (ADR-0003 and ADR-0016 are reopened above 10%). Memtable inserts took 69.4% and
+    62.2% (ADR-0009, the copy-on-write memtable, is reopened above 30%). The first measurement,
+    21.7% and 20.6%, inserted into a memtable that nothing else held, so each insert changed its
+    nodes in place; the engine publishes a copy after each commit, so each insert copies its path.
+    Write amplification is within its budget (ADR-0007), and point reads meet theirs from the block
+    cache (ADR-0008). ADR-0012's key prefix isn't measured: no workload's keys have one yet.
+  - Note: 2026-12-15: where the two misses' time went. `random_write` is bound by the committing
+    thread, 4.72 µs a commit at the median, which writes the WAL with one write call per commit;
+    under this run's I/O pressure the kernel may also have throttled those writes. In
+    `bulk_load_sorted` no commit stalled and no compaction ran: the commits took about 1 s, and the
+    run waited in the final flush. A second run, at 3.82 MB/s, reported a median of 47.3 s of
+    flush time for each run's four memtables. SLZ compresses these blocks at 434 MB/s on this
+    machine, so the flush thread was waiting on the disk.
+  - Note: 2026-12-15: the second `Accept` criterion holds. A 4 µs busy-wait planted at the start of
+    `Storage::get` made `cargo xtask bench point_read_cached --check` fail both limits (p50
+    5.97 µs, 158,386 reads/s) and exit with 1; the wait was then removed. A busy-wait keeps the
+    run short where a sleep, much longer than 4 µs, would not.
+  - Note: 2026-12-15: a second `cargo xtask bench --check` ran on the reference machine from 13:10
+    to 13:26 with no other program running, and the same two budgets missed. CPU pressure
+    (`/proc/pressure/cpu`) stayed under 1%. The load average (3.4–3.8) and the I/O pressure (up to
+    37%) came from the run's own writes, because Linux counts tasks waiting on the disk in the load
+    average. The governor was `performance`, on AC power with turbo on, and the file system was
+    85% full (68 GB free). The disk is slow even when idle: `dd` with `conv=fdatasync` copied
+    256 MiB from a file at 19.9 MB/s. Two settings help explain why. The LUKS volume passes no TRIM
+    (discard) commands to the drive (`lsblk` shows a discard granularity of 0B for `cryptdata`),
+    so the drive never learns which blocks are free. The kernel caps dirty page cache at 256 MiB
+    (`vm.dirty_bytes`) and starts writing it back at 128 MiB. Medians of 10 runs:
+
+    | Workload | Result | Budget |
+    | :- | :- | :- |
+    | `crc32c` | 2.04 GB/s | pass |
+    | `point_read_cached` | p50 1.41 µs, 629,276 reads/s, every block from the cache | pass |
+    | `random_write` | 183,951 writes/s, p50 4.44 µs, no stalls | fail |
+    | `bulk_load_sorted` | 12 MB/s | fail |
+    | `recovery_64mib_wal` | 1.44 s (runs from 1.32 s to 7.22 s) | pass |
+    | `amplification` | write 4.26×, space 1.21× (largest sample 1.28×) | pass |
+    | `ycsb_a`, `_b`, `_c`, `_e`, `_f` | 294,977, 672,987, 553,763, 75,827, and 247,873 ops/s | none |
+
+  - Note: 2026-12-15: why the two still miss. `bulk_load_sorted` is bound by the disk. Each run
+    writes its 232 MB of entries to the WAL and then to compressed tables, and once 128–256 MiB of
+    dirty pages build up, writes go at the disk's speed. Its runs took from 2.69 s (86 MB/s, with
+    most writes still in the page cache) to 25.5 s, and the median run spent 16 s in its flush.
+    `random_write` misses for two reasons, which the next note measures: the memtable's
+    copy-on-write inserts, and the WAL sync at each memtable switch. Two of its runs took 10.7 s
+    and 11.5 s, against 5.1–6.2 s for the other eight, and even the fastest, at 197,135 writes/s,
+    misses. Its timed loop also builds each batch, as a caller would. The choices left are the
+    user's: change the two budgets, speed up the write path (which may mean revisiting ADR-0009),
+    or let TRIM reach the reference machine's drive. LUKS leaves TRIM off by default because it
+    shows anyone who reads the raw disk which blocks are unused.
+  - Note: 2026-12-15: where a `random_write` commit's time goes. For one run of 11, timers around
+    each stage of `Shared::append` and `CommitTicket::wait` summed each stage's time; they were
+    then removed, and each adds about 15 ns. Means over the six timed runs without a long switch,
+    of 6.70 µs a commit with the timers:
+
+    | Stage | Time | Share |
+    | :- | -: | -: |
+    | `MemTable::apply`, which copies each node on the key's path | 3.64 µs | 54% |
+    | Publishing the memtable to readers, which frees the previous copy's path | 1.26 µs | 19% |
+    | The WAL append: the `write` call 0.66 µs, framing and CRC-32C 0.33 µs | 1.16 µs | 17% |
+    | The memtable switch check | 0.24 µs | 4% |
+    | Checks, locks, backpressure, registering the commit, and waiting | 0.29 µs | 4% |
+    | Not covered by a timer, such as dropping the batch | 0.10 µs | 2% |
+
+    In the other four runs, the switch took 7.4–18.1 s in all, and those runs took 13.2–24.4 s
+    instead of 6.2–7.5 s. A switch syncs the old WAL segment, about 64 MiB of commits that were
+    never synced, on the committing thread while it holds the commit queue's lock, as "Switching"
+    in `commit.rs` describes; on this disk that takes seconds, and `stalled_seconds` doesn't count
+    it. Memtable nodes hold up to 32 entries, so the five or so nodes on a path hold up to about 160
+    entries, each an `Arc` whose count a copy raises and a free lowers. ADR-0009 expected three or
+    four nodes copied per write.
+  - Note: 2026-12-15: smaller memtable nodes, measured at the user's request before the decision on
+    ADR-0009. `MAX_ENTRIES` in `memtable.rs`, the most entries a node holds, was set to 32 (the
+    value the storage-engine spec gives), 16, and 8 in turn, then restored; nothing else changed.
+    First, a temporary program on one thread, pinned to one CPU, filled a memtable to 64 MiB
+    (541,201 keys and values of `random_write`'s sizes), then looked up 1,000,000 keys it held and
+    1,000,000 it didn't. Medians of 15 repetitions, with the three sizes run in rotation:
+
+    | Entries per node | Insert, then publish a copy | Insert, nothing else holding it | Lookup, key held | Lookup, key absent |
+    | -: | -: | -: | -: | -: |
+    | 32 | 3.76 µs | 1.10 µs | 1.25 µs | 1.28 µs |
+    | 16 | 3.23 µs | 1.17 µs | 1.37 µs | 1.38 µs |
+    | 8 | 2.94 µs | 1.28 µs | 1.53 µs | 1.59 µs |
+
+    Then `cargo xtask bench random_write` ran in two rotations, 32, 16, 8, 32 and then 16, 8, 32,
+    each invocation starting once I/O pressure was below 2%:
+
+    | Entries per node | Writes/s | p50 | Memtable share of CPU |
+    | -: | :- | :- | :- |
+    | 32 | 154,341, 139,288, and 161,837 | 5.23, 5.72, and 5.05 µs | 0.63, 0.62, and 0.63 |
+    | 16 | 185,678 and 190,015 | 4.23 and 4.32 µs | 0.60 and 0.61 |
+    | 8 | 199,302 and 200,837 | 4.10 and 4.08 µs | 0.56 and 0.58 |
+
+    In the first rotation, `ycsb_a`, half reads and half updates, ran at 216,423 and 225,949 ops/s
+    with 32 entries, 304,362 with 16, and 337,871 with 8. `ycsb_c` only reads, so its memtable
+    stays empty, and it ran between 526,106 and 640,171 ops/s, in no order by size. So smaller nodes
+    trade memtable lookups for writes: 8 entries make an insert 22% cheaper and a lookup 22–24%
+    slower. They don't bring the memtable under ADR-0009's 30% trigger: it still takes 56–58% of CPU
+    time with 8 entries, and an insert still costs 2.3 times as much as one into a memtable nothing
+    else holds. With 8 entries, `random_write` sits at its 200,000 writes/s limit rather than clear
+    of it. Compare the sizes with each other rather than with the quiet-machine run above: 32
+    entries ran slower this afternoon (p50 5.05–5.72 µs) than in that run (4.44 µs).
+  - Note: 2026-12-15: after the node measurements, the user chose to speed up the switch with
+    background syncs, and left the node size at 32. Taking the old segment's sync off the commit
+    path altogether would let a power loss leave a torn tail in a segment that isn't the newest,
+    which recovery reports as corruption, so it would need a version 2 WAL format; the user chose
+    against that. Instead, under `BackgroundMode::Threads`, open now starts the WAL syncer, which
+    also syncs whenever 1 MiB of commits is unsynced ("Syncs by bytes" in the
+    [storage-engine spec](subsystems/storage-engine.md)). A switch still syncs the old segment on
+    the committing thread, but only what was appended since the syncer's last sync.
+  - Note: 2026-12-15: `random_write` with those background syncs, once another project's mutation
+    run on the reference machine had ended. The first invocation started right after
+    `cargo xtask ci`, with a load average of 15.5: 114,627 writes/s, with runs of up to 29.1 s. The
+    next two made 175,484 and 161,978 writes/s (p50 4.82 and 4.79 µs), and their slowest timed run
+    took 11.2 s, against up to 32.1 s the same afternoon without the change. The third ran with
+    temporary timers, since removed. In seven of its 11 runs, the syncer made about 130 syncs,
+    1.0–1.7 s of syncing off the commit path, and the switch took 6–27 ms instead of seconds. In the
+    other four, its syncs averaged 0.08–0.75 s each; the switch took 1.5–2.9 s in three of them,
+    and single WAL `write` calls waited up to 6.0 s, for a reason not found (the encrypted volume
+    doesn't require stable pages). So the background syncs shorten the switch and the worst runs,
+    but the medians stay where they were: at 175,000 writes/s the WAL alone takes about 20 MB/s,
+    as much as this disk syncs.
+  - Note: 2026-12-15: the release profile comparison that [`05-release.md`](05-release.md) asks
+    for. Two passes compared Cargo's defaults (`CARGO_PROFILE_RELEASE_LTO=false` and
+    `CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16`) with the configured `lto = "thin"` and
+    `codegen-units = 1`. The first pass ran the defaults first, and the second ran them second.
+    Each cell gives the first pass, then the second:
+
+    | Measure | Cargo's defaults | Configured |
+    | :- | :- | :- |
+    | `crc32c` | 1.76 and 1.72 GB/s | 1.84 and 2.02 GB/s |
+    | `point_read_cached` | 464,639 and 518,602 reads/s | 703,653 and 556,226 reads/s |
+    | `ycsb_c` | 409,962 and 666,730 ops/s | 505,646 and 612,287 ops/s |
+    | Size of the `softshell-bench` binary | 1,631,248 bytes | 1,406,248 bytes |
+    | Clean build of `softshell-bench` | 4.5 s | 10.7 s |
+
+    The configured settings stay. CRC-32C and cached point reads were faster with them in both
+    passes, and the binary is 14% smaller, for a clean build about 2.4 times as long. `ycsb_c` went
+    each way. The comparison also showed that one invocation's median can differ from the next by as
+    much as 63% (`ycsb_c` under the defaults), much more than the 10 runs within an invocation
+    differ, so a gap that small needs several invocations to show.
+  - ⏳ needs the user's decision on `random_write` and `bulk_load_sorted`, which miss on the
+    reference machine with nothing else running: change their budgets, speed up the write path, or
+    restore the drive's write speed. Revisiting ADR-0009, whose trigger M4.5 reached, is part of
+    that decision. Then `cargo xtask bench --check` there (expect every budget `pass`).
   - Depends: M4.2, M4.3
   - Do:
     - Build `softshell-bench` and `cargo xtask bench <filter>` with `--check`, as
@@ -1619,6 +1791,11 @@ ADR-0012 (one ordered key space and the catalog), and ADR-0019 (standard-library
   - Verify: `cargo test -p softshell-txn --offline --locked` (expect every result `ok`)
 
 - [ ] **M5.3 — txn + bench: commit pipelining and the durable-commit budget**
+  - Note (from M4.5): 2026-12-15: add `durable_commits` as a `Workload` in `bench/src/workloads/`,
+    listed in `workloads::all()`, and its budget in `bench/src/budgets.rs` with task `"M5.3"`.
+    `budgets_match_overview` then requires the overview's M5.3 row to match it. The harness runs a
+    workload's runs on one thread, so the workload starts its 16 committing threads itself, with
+    `std::thread::scope`, and returns every commit's latency in one `Run`.
   - Note (from M3.3): 2026-12-05: `FaultVfs::hold_sync(nth)` holds the `nth` `sync_data` open
     until the test releases it, with `FaultVfs`'s lock released so other threads' operations go
     on, for `pipelining_order`. `SyncHold::wait_reached` tells the test when the held sync starts.
