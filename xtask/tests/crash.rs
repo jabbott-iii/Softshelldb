@@ -69,6 +69,181 @@ fn shown(target: &Path) -> String {
     parts.join("/")
 }
 
+/// `noun`, with an `s` unless `count` is 1, as the run prints counts.
+fn plural(count: u64, noun: &str) -> String {
+    format!("{count} {noun}{}", if count == 1 { "" } else { "s" })
+}
+
+/// The seconds, kills, and acknowledged commits of `line`, if it is exactly
+/// a progress line: `crash: <s> s, <k> kills, <a> acknowledged commits`.
+fn progress(line: &str) -> Option<(u64, u64, u64)> {
+    let words: Vec<&str> = line.split(' ').collect();
+    let number = |at: usize| words.get(at)?.parse::<u64>().ok();
+    let (secs, kills, acks) = (number(1)?, number(3)?, number(5)?);
+    let exact = format!(
+        "crash: {secs} s, {}, {}",
+        plural(kills, "kill"),
+        plural(acks, "acknowledged commit")
+    );
+    (exact == line).then_some((secs, kills, acks))
+}
+
+/// Checks what `crash --ack-early --minutes 1 --seed 1000` printed when it
+/// found a lost commit and saved the database under `findings`, as the run
+/// names that directory, and returns the seed of the round that found it.
+///
+/// Rounds slow down on a busy disk, so the finding can come after the run
+/// has printed a progress line, which it does every 30 s. Each one must be
+/// exact, come no sooner than its time, and count fewer kills than the
+/// next and no more than passed before the finding.
+fn check_lost_ack(stdout: &str, findings: &str) -> Result<u64, String> {
+    let lines: Vec<&str> = stdout.lines().collect();
+    let header = [
+        "== crash: 1 minute of kills from seed 1000 (`--seed 1000` replays them)",
+        "crash: building crash-workload in release mode",
+    ];
+    if lines.get(..2) != Some(&header[..]) {
+        return Err("the run doesn't start with its header and the build".to_owned());
+    }
+    let Some(found_at) = lines.len().checked_sub(3).filter(|&at| at >= 2) else {
+        return Err("the run printed no finding".to_owned());
+    };
+    let (between, finding) = lines.split_at(found_at);
+    // `crash: seed <s>: killed at <d> ms, having acknowledged through
+    // sequence <a>: lost acknowledged commits: …, but sequence <a> was
+    // acknowledged`
+    let (seed, why) = finding[0]
+        .strip_prefix("crash: seed ")
+        .and_then(|rest| rest.split_once(": killed at "))
+        .ok_or_else(|| format!("not a finding: {}", finding[0]))?;
+    let seed: u64 = seed.parse().map_err(|_| format!("not a seed: {seed}"))?;
+    let passed = seed
+        .checked_sub(1000)
+        .ok_or_else(|| format!("seed {seed} is before the first, 1000"))?;
+    let acked = why
+        .split_once(" ms, having acknowledged through sequence ")
+        .and_then(|(_, rest)| rest.split_once(": "))
+        .map(|(acked, _)| acked)
+        .ok_or_else(|| format!("no acknowledged sequence: {why}"))?;
+    if !(why.contains(": lost acknowledged commits: the database recovered through sequence ")
+        && why.ends_with(&format!(", but sequence {acked} was acknowledged")))
+    {
+        return Err(format!("not a lost acknowledged commit: {why}"));
+    }
+    let saved = format!(
+        "crash: the directory the kill left is in {findings}/{seed}/, and `cargo xtask crash \
+         --seed {seed}` replays its workload and kill delay"
+    );
+    if finding[1] != saved {
+        return Err(format!("expected `{saved}`, found `{}`", finding[1]));
+    }
+    let failed = format!(
+        "== crash: failed at seed {seed}, after {} that passed",
+        plural(passed, "kill")
+    );
+    if finding[2] != failed {
+        return Err(format!("expected `{failed}`, found `{}`", finding[2]));
+    }
+    let mut before = None;
+    for (n, line) in (1_u64..).zip(&between[2..]) {
+        let (secs, kills, acks) =
+            progress(line).ok_or_else(|| format!("not a progress line: {line}"))?;
+        let in_order = before.is_none_or(|(k, a)| k < kills && a <= acks);
+        if secs < 30 * n || kills > passed || !in_order {
+            return Err(format!("progress line {n} is out of place: {line}"));
+        }
+        before = Some((kills, acks));
+    }
+    Ok(seed)
+}
+
+/// Where [`check_lost_ack`]'s tests say findings went.
+const FINDINGS: &str = "target/tmp/xtask-crash/crash-findings";
+
+/// What `crash --ack-early --minutes 1 --seed 1000` printed on December 15,
+/// 2026, with the reference machine's disk under heavy load: a progress
+/// line, then a finding after five kills that passed.
+const SLOW_LOST_ACK: &str = "\
+== crash: 1 minute of kills from seed 1000 (`--seed 1000` replays them)
+crash: building crash-workload in release mode
+crash: 32 s, 5 kills, 63 acknowledged commits
+crash: seed 1005: killed at 636 ms, having acknowledged through sequence 78: lost acknowledged \
+commits: the database recovered through sequence 73, but sequence 78 was acknowledged
+crash: the directory the kill left is in target/tmp/xtask-crash/crash-findings/1005/, and \
+`cargo xtask crash --seed 1005` replays its workload and kill delay
+== crash: failed at seed 1005, after 5 kills that passed
+";
+
+/// What the same run prints when its first round finds the lost commit.
+const QUICK_LOST_ACK: &str = "\
+== crash: 1 minute of kills from seed 1000 (`--seed 1000` replays them)
+crash: building crash-workload in release mode
+crash: seed 1000: killed at 212 ms, having acknowledged through sequence 31: lost acknowledged \
+commits: the database recovered through sequence 30, but sequence 31 was acknowledged
+crash: the directory the kill left is in target/tmp/xtask-crash/crash-findings/1000/, and \
+`cargo xtask crash --seed 1000` replays its workload and kill delay
+== crash: failed at seed 1000, after 0 kills that passed
+";
+
+#[test]
+fn the_lost_ack_check_accepts_a_finding_after_progress_lines() {
+    assert_eq!(check_lost_ack(SLOW_LOST_ACK, FINDINGS), Ok(1005));
+}
+
+#[test]
+fn the_lost_ack_check_accepts_progress_lines_that_count_up() {
+    let two = SLOW_LOST_ACK.replacen(
+        "crash: 32 s, 5 kills, 63 acknowledged commits\n",
+        "crash: 32 s, 4 kills, 50 acknowledged commits\n\
+         crash: 61 s, 5 kills, 63 acknowledged commits\n",
+        1,
+    );
+    assert_eq!(check_lost_ack(&two, FINDINGS), Ok(1005));
+}
+
+#[test]
+fn the_lost_ack_check_accepts_a_finding_in_the_first_round() {
+    assert_eq!(check_lost_ack(QUICK_LOST_ACK, FINDINGS), Ok(1000));
+}
+
+#[test]
+fn the_lost_ack_check_rejects_output_that_is_off() {
+    let progress = "crash: 32 s, 5 kills, 63 acknowledged commits\n";
+    let changed = |to: &str| SLOW_LOST_ACK.replacen(progress, to, 1);
+    let cases = [
+        // Progress lines that aren't exact, too soon, or count too much.
+        changed("crash: 32 s, 5 kill, 63 acknowledged commits\n"),
+        changed("crash: 32 s, 5 kills, 63 acknowledged commits, none lost\n"),
+        changed("crash: 29 s, 5 kills, 63 acknowledged commits\n"),
+        changed("crash: 32 s, 6 kills, 63 acknowledged commits\n"),
+        changed(&format!(
+            "{progress}crash: 61 s, 5 kills, 70 acknowledged commits\n"
+        )),
+        changed(
+            "crash: 32 s, 4 kills, 63 acknowledged commits\n\
+             crash: 61 s, 5 kills, 60 acknowledged commits\n",
+        ),
+        changed(
+            "crash: 32 s, 4 kills, 50 acknowledged commits\n\
+             crash: 59 s, 5 kills, 63 acknowledged commits\n",
+        ),
+        changed("some other line\n"),
+        // A finding that is missing, or whose lines are off.
+        changed("").replace(
+            "== crash: failed at seed 1005, after 5 kills that passed\n",
+            "",
+        ),
+        SLOW_LOST_ACK.replace("after 5 kills", "after 4 kills"),
+        SLOW_LOST_ACK.replace("crash-findings/1005/", "crash-findings/1004/"),
+        SLOW_LOST_ACK.replace("but sequence 78", "but sequence 77"),
+        SLOW_LOST_ACK.replace("seed 1000 (", "seed 1001 ("),
+        QUICK_LOST_ACK.replace("seed 1000:", "seed 999:"),
+    ];
+    for stdout in cases {
+        assert!(check_lost_ack(&stdout, FINDINGS).is_err(), "{stdout}");
+    }
+}
+
 #[test]
 fn crash_runner_catches_lost_ack() {
     let findings = target().join("crash-findings");
@@ -79,55 +254,9 @@ fn crash_runner_catches_lost_ack() {
     // pause after each early acknowledgment gives, or a minute passes.
     let run = crash(&["--ack-early", "--minutes", "1", "--seed", "1000"]);
     assert_eq!(run.code, Some(1), "{}", run.stdout);
-    let lines: Vec<&str> = run.stdout.lines().collect();
-    assert_eq!(
-        lines[..2],
-        [
-            "== crash: 1 minute of kills from seed 1000 (`--seed 1000` replays them)",
-            "crash: building crash-workload in release mode",
-        ],
-        "{}",
-        run.stdout
-    );
-    assert_eq!(lines.len(), 5, "{}", run.stdout);
-    // `crash: seed <s>: killed at <d> ms, having acknowledged through
-    // sequence <a>: lost acknowledged commits: …, but sequence <a> was
-    // acknowledged`
-    let (seed, why) = lines[2]
-        .strip_prefix("crash: seed ")
-        .and_then(|rest| rest.split_once(": killed at "))
-        .unwrap_or_else(|| panic!("{}", lines[2]));
-    let seed: u64 = seed.parse().unwrap();
-    assert!(seed >= 1000, "{seed}");
-    let acked = why
-        .split_once(" ms, having acknowledged through sequence ")
-        .and_then(|(_, rest)| rest.split_once(": "))
-        .map(|(acked, _)| acked)
-        .unwrap_or_else(|| panic!("{why}"));
-    assert!(
-        why.contains(": lost acknowledged commits: the database recovered through sequence ")
-            && why.ends_with(&format!(", but sequence {acked} was acknowledged")),
-        "{why}"
-    );
+    let seed = check_lost_ack(&run.stdout, &shown(&findings))
+        .unwrap_or_else(|why| panic!("{why}\n{}", run.stdout));
     let saved = findings.join(seed.to_string());
-    assert_eq!(
-        lines[3],
-        format!(
-            "crash: the directory the kill left is in {}/{seed}/, and `cargo xtask crash \
-             --seed {seed}` replays its workload and kill delay",
-            shown(&findings)
-        )
-    );
-    assert_eq!(
-        lines[4],
-        format!(
-            "== crash: failed at seed {seed}, after {} that passed",
-            match seed - 1000 {
-                1 => "1 kill".to_owned(),
-                passed => format!("{passed} kills"),
-            }
-        )
-    );
     // The database the kill left, before any reopen: an acknowledged
     // commit means the workload created it.
     for file in ["CURRENT", "IDENTITY", "LOCK"] {
