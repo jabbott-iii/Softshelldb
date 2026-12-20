@@ -373,6 +373,13 @@ crates.io).
     `bench`'s two error types now box it. Clippy and `cargo doc` pass locally for
     `x86_64-pc-windows-msvc` and `aarch64-apple-darwin`; the tests on those targets wait on this
     task's CI run.
+  - Note: 2026-12-19: that run (50588143518) passed on macOS and failed on Windows in
+    `budgets_match_overview`, M4.5's test that the benchmark budgets match `docs/00-overview.md`.
+    It split the overview on `"\n## Budgets\n"`, which a `\r\n` checkout never holds, so line
+    endings can break a check after all. Its parser now reads both. `cargo test` stops at the
+    first failing test binary, and this was the second of 45, so the rest had not run on Windows
+    since M3.8. A Linux clone with `core.autocrlf=true` passes every test, with and without
+    `--features dev`.
   - ⏳ needs a pull request on GitHub: its CI run passes the four `cargo xtask ci` jobs and the
     fuzz job (`gh run list --workflow ci.yml --limit 1`, expect `completed` and `success`)
   - Depends: M0.7

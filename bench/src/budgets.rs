@@ -346,6 +346,8 @@ mod tests {
 
     /// The rows of the table under `## Budgets` in `overview`.
     fn overview_rows(overview: &str) -> Vec<Row> {
+        // A Windows checkout with `core.autocrlf` ends each line with `\r\n`.
+        let overview = overview.replace("\r\n", "\n");
         let section = overview
             .split("\n## Budgets\n")
             .nth(1)
@@ -371,6 +373,23 @@ mod tests {
                 }
             })
             .collect()
+    }
+
+    /// A Budgets section as the overview writes it.
+    const SECTION: &str = "# 00 — Overview\n\n## Budgets\n\nTargets.\n\n\
+                           | Budget | Target | Measured in |\n| :- | :- | :- |\n\
+                           | Point reads | ≥ 1 op/s | M4.5 |\n\n## Assumptions\n";
+
+    #[test]
+    fn overview_rows_reads_windows_line_endings() {
+        let rows = vec![Row {
+            budget: "Point reads".to_owned(),
+            target: "≥ 1 op/s".to_owned(),
+            measured_in: "M4.5".to_owned(),
+        }];
+        assert_eq!(overview_rows(SECTION), rows);
+        // A Windows checkout with `core.autocrlf` ends each line with `\r\n`.
+        assert_eq!(overview_rows(&SECTION.replace('\n', "\r\n")), rows);
     }
 
     #[test]
