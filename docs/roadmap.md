@@ -363,6 +363,16 @@ crates.io).
     real `crash-workload` processes over `OsVfs` and verify what each kill left. They have run only
     on Linux, so this task's run is their first on macOS and Windows, where `OsVfs` waits on M1.3
     and M1.4.
+  - Note: 2026-12-19: every CI run from 5c8142a (2026-12-15) through 46913ec failed `clippy`,
+    `doc`, and `test` on macOS and Windows, because `softshell-bench` imported
+    `softshell_platform::os::OsVfs`, which is compiled on Linux only. By the user's choice
+    (ADR-0022, Linux gates on `OsVfs` outside `softshell-platform` until M1.3 and M1.4), the two
+    `bench` programs refuse to run without `OsVfs`, and the tests that kill `crash-workload` or run
+    `cargo xtask crash` are compiled on Linux only. With the import fixed, Clippy's
+    `result_large_err` failed on Windows alone, where `StorageError` is larger than on Linux, so
+    `bench`'s two error types now box it. Clippy and `cargo doc` pass locally for
+    `x86_64-pc-windows-msvc` and `aarch64-apple-darwin`; the tests on those targets wait on this
+    task's CI run.
   - ⏳ needs a pull request on GitHub: its CI run passes the four `cargo xtask ci` jobs and the
     fuzz job (`gh run list --workflow ci.yml --limit 1`, expect `completed` and `success`)
   - Depends: M0.7
@@ -486,6 +496,10 @@ durable), and ADR-0018 (our own test tools).
     the segment while appends go on through the first, which the `Vfs` contract allows: a sync
     makes every byte appended to the file durable, through any handle (`WritableFile::sync_data`
     in `crates/platform/src/vfs.rs`). Check that this holds for `F_FULLFSYNC` on macOS.
+  - Note (from M0.8): 2026-12-19: ADR-0022 lets `softshell-bench` gate its use of `OsVfs` on
+    Linux: `os_vfs` in `bench/src/harness.rs` and in `bench/src/bin/crash-workload/main.rs`, and
+    the tests in `bench/tests/crash_workload.rs` and `xtask/tests/crash.rs`. Widen them with the
+    others; the tests that check the refusal then run on Windows only.
   - Depends: M1.2, M0.8
   - Decide first: if the pinned standard library doesn't issue `F_FULLFSYNC`, or `sync_all` on a
     directory fails on APFS, how does the engine reach durability on macOS without `unsafe`? Stop
@@ -515,6 +529,9 @@ durable), and ADR-0018 (our own test tools).
     the segment while appends go on through the first, which the `Vfs` contract allows: a sync
     makes every byte appended to the file durable, through any handle (`WritableFile::sync_data`
     in `crates/platform/src/vfs.rs`). Check that this holds for `FlushFileBuffers` on Windows.
+  - Note (from M0.8): 2026-12-19: once `OsVfs` is built on every target, remove ADR-0022's Linux
+    gates on it (M1.3's note lists them), with the refusal tests and the `NoOsVfs` errors in
+    `bench/`, and note on ADR-0022's status line that its exception has ended.
   - Depends: M1.2, M0.8
   - Decide first: if `FlushFileBuffers` on a directory opened with `FILE_FLAG_BACKUP_SEMANTICS`
     fails or doesn't make a rename durable, should `sync_dir` rely on NTFS's journal, or should

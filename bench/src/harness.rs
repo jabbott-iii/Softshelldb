@@ -20,7 +20,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use softshell_platform::os::OsVfs;
 use softshell_platform::vfs::Vfs;
 
 use crate::error::BenchError;
@@ -29,23 +28,45 @@ use crate::error::BenchError;
 /// `docs/subsystems/cli-and-tools.md`).
 pub(crate) const RUNS: u32 = 10;
 
+/// The file system every benchmark runs on: `OsVfs`, the real one.
+///
+/// # Errors
+///
+/// [`BenchError::NoOsVfs`] on a target where `softshell-platform` doesn't
+/// build `OsVfs` yet.
+pub(crate) fn real_fs() -> Result<Arc<dyn Vfs>, BenchError> {
+    os_vfs().ok_or(BenchError::NoOsVfs)
+}
+
+// `OsVfs` is built on Linux only until roadmap tasks M1.3 (macOS) and M1.4
+// (Windows), so `os_vfs` is gated on Linux (ADR-0022). It returns an
+// `Option` rather than the error, so `BenchError::NoOsVfs` is built on every
+// target and is never dead code.
+#[cfg(target_os = "linux")]
+fn os_vfs() -> Option<Arc<dyn Vfs>> {
+    Some(Arc::new(softshell_platform::os::OsVfs::new()))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn os_vfs() -> Option<Arc<dyn Vfs>> {
+    None
+}
+
 /// Where a workload runs: a scratch directory of its own on the real file
 /// system, which the harness empties before the workload starts and removes
 /// after it ends.
 pub(crate) struct Env {
     /// The scratch directory.
     pub(crate) dir: PathBuf,
-    /// The file system the databases use: always [`OsVfs`].
+    /// The file system the databases use: [`real_fs`] in the benchmarks.
     pub(crate) vfs: Arc<dyn Vfs>,
 }
 
 impl Env {
-    /// An environment whose scratch directory is `dir`.
-    pub(crate) fn new(dir: PathBuf) -> Self {
-        Self {
-            dir,
-            vfs: Arc::new(OsVfs::new()),
-        }
+    /// An environment whose scratch directory is `dir`, with databases on
+    /// `vfs`.
+    pub(crate) fn new(dir: PathBuf, vfs: Arc<dyn Vfs>) -> Self {
+        Self { dir, vfs }
     }
 
     /// A fresh, empty directory `name` inside the scratch directory, for
@@ -267,11 +288,11 @@ impl Summary {
     }
 }
 
-/// Runs `workload` in a fresh scratch directory `dir`: its preparation, a
-/// warm-up run whose results are dropped, then [`RUNS`] timed runs, then
-/// its [`finish`](Workload::finish). `progress` hears about each run as it
-/// ends. The workload finishes, and the scratch directory is removed,
-/// even after an error.
+/// Runs `workload` over `vfs` in a fresh scratch directory `dir`: its
+/// preparation, a warm-up run whose results are dropped, then [`RUNS`]
+/// timed runs, then its [`finish`](Workload::finish). `progress` hears
+/// about each run as it ends. The workload finishes, and the scratch
+/// directory is removed, even after an error.
 ///
 /// # Errors
 ///
@@ -279,12 +300,13 @@ impl Summary {
 /// removing `dir`.
 pub(crate) fn measure(
     workload: &mut dyn Workload,
+    vfs: &Arc<dyn Vfs>,
     dir: &Path,
     progress: &mut dyn FnMut(u32, &Run),
 ) -> Result<Summary, BenchError> {
     remove_dir(dir)?;
     std::fs::create_dir_all(dir).map_err(BenchError::io(format!("creating {}", dir.display())))?;
-    let env = Env::new(dir.to_path_buf());
+    let env = Env::new(dir.to_path_buf(), Arc::clone(vfs));
     let result = (|| {
         workload.prepare(&env)?;
         let mut runs = Vec::new();
@@ -435,6 +457,37 @@ mod tests {
         dir
     }
 
+    /// The harness's own file operations use the scratch directory on
+    /// disk; `Recorder` opens no database, so it needs no `OsVfs`.
+    fn mem() -> Arc<dyn Vfs> {
+        Arc::new(softshell_platform::mem::MemVfs::new())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_real_file_system_writes_to_the_disk() {
+        let dir = scratch("real-fs");
+        std::fs::create_dir_all(&dir).expect("created");
+        let vfs = real_fs().expect("OsVfs is built on Linux");
+        drop(vfs.create_new(&dir.join("file")).expect("created"));
+        assert!(dir.join("file").is_file());
+        remove_dir(&dir).expect("removed");
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn the_real_file_system_is_refused_where_os_vfs_is_not_built() {
+        let Err(err) = real_fs() else {
+            panic!("OsVfs is built on Linux only");
+        };
+        assert!(matches!(err, BenchError::NoOsVfs));
+        assert_eq!(
+            err.to_string(),
+            "the benchmarks need OsVfs, the real file system, which is built on Linux only \
+             until roadmap tasks M1.3 (macOS) and M1.4 (Windows)"
+        );
+    }
+
     #[test]
     fn measure_warms_up_then_times_ten_runs_and_removes_its_directory() {
         let dir = scratch("measure");
@@ -445,8 +498,8 @@ mod tests {
             finished: false,
         };
         let mut heard = Vec::new();
-        let summary =
-            measure(&mut workload, &dir, &mut |run, _| heard.push(run)).expect("the workload runs");
+        let summary = measure(&mut workload, &mem(), &dir, &mut |run, _| heard.push(run))
+            .expect("the workload runs");
         let all: Vec<u32> = (0..=RUNS).collect();
         assert_eq!(workload.runs, all);
         assert_eq!(heard, all);
@@ -467,7 +520,7 @@ mod tests {
             fail_at: Some(3),
             finished: false,
         };
-        let err = measure(&mut workload, &dir, &mut |_, _| {}).expect_err("run 3 fails");
+        let err = measure(&mut workload, &mem(), &dir, &mut |_, _| {}).expect_err("run 3 fails");
         assert!(matches!(err, BenchError::Io { ref doing, .. } if doing == "failing"));
         assert_eq!(workload.runs, [0, 1, 2, 3]);
         assert!(workload.finished);

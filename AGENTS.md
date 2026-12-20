@@ -42,7 +42,7 @@ run, and leave its `⏳ needs <OS>` line in place. `/next-task` does this for yo
 | Directory | Package | What goes there | Created in |
 | :- | :- | :- | :- |
 | `crates/core` | `softshell-core` | Byte readers, varints, errors, limits, checksums, hashes, IDs, clock, logging, metrics, CLI parser, test harness | M0.1, filled in M0.2–M0.4 |
-| `crates/platform` | `softshell-platform` | The `Vfs` trait and its OS, in-memory, and fault-injecting implementations; all platform `cfg` | M0.1, filled in M1.1–M1.5 |
+| `crates/platform` | `softshell-platform` | The `Vfs` trait and its OS, in-memory, and fault-injecting implementations; all platform `cfg`, except ADR-0022's Linux gates on `OsVfs` in `bench/` and `xtask/tests/crash.rs` | M0.1, filled in M1.1–M1.5 |
 | `crates/codec` | `softshell-codec` | `Value`, JSON, SDOC, keycode, SLZ, record framing, typed conversions | M0.1, filled in M0.5 and M2.1–M2.5 |
 | `crates/storage` | `softshell-storage` | The LSM storage engine | M0.1, filled in M3 and M4 |
 | `crates/expr` | `softshell-expr` | Query documents, the evaluator, update operators | M0.1, filled in M6.1 and M6.4 |

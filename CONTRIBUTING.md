@@ -70,6 +70,9 @@ up on:
   crates never depend on each other.
 - **No `unsafe` code anywhere.** Every crate forbids it (ADR-0003, no
   `unsafe` code), and platform `cfg` lives in `softshell-platform` only.
+  The one exception is temporary: `bench/` and `xtask/tests/crash.rs` gate
+  their use of `OsVfs` on Linux until it is built on macOS and Windows
+  (ADR-0022).
 - **Never lose an acknowledged commit.** Changes to `storage`, `txn` or
   `platform` keep the crash tests passing and answer the storage review
   checklist in [`docs/04-quality.md`](docs/04-quality.md).

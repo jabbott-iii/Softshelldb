@@ -21,22 +21,31 @@
 //! run there builds the workload and its dependencies in release mode;
 //! later runs reuse the build. The tests' seeds are far apart, so their
 //! rounds never share a directory while they run at the same time.
+//!
+//! The workload runs over `OsVfs`, which is built on Linux only until
+//! roadmap tasks M1.3 (macOS) and M1.4 (Windows), so the tests that run
+//! `cargo xtask crash` run on Linux only (ADR-0022). The tests of
+//! [`check_lost_ack`] run everywhere.
 
+#[cfg(target_os = "linux")]
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// The target directory of these tests.
+#[cfg(target_os = "linux")]
 fn target() -> PathBuf {
     Path::new(env!("CARGO_TARGET_TMPDIR")).join("xtask-crash")
 }
 
 /// What one run printed, and how it exited.
+#[cfg(target_os = "linux")]
 struct Run {
     code: Option<i32>,
     stdout: String,
 }
 
 /// Runs `xtask crash <args>` on this workspace, as `cargo xtask` would.
+#[cfg(target_os = "linux")]
 fn crash(args: &[&str]) -> Run {
     let output = Command::new(env!("CARGO_BIN_EXE_xtask"))
         .arg("crash")
@@ -55,6 +64,7 @@ fn crash(args: &[&str]) -> Run {
 }
 
 /// `target` as the run names it: relative to the workspace root.
+#[cfg(target_os = "linux")]
 fn shown(target: &Path) -> String {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -244,6 +254,7 @@ fn the_lost_ack_check_rejects_output_that_is_off() {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn crash_runner_catches_lost_ack() {
     let findings = target().join("crash-findings");
@@ -267,6 +278,7 @@ fn crash_runner_catches_lost_ack() {
     std::fs::remove_dir_all(&findings).unwrap();
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn a_run_reports_its_kills_and_acknowledged_commits() {
     let run = crash(&["--minutes", "0", "--seed", "1"]);

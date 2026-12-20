@@ -19,7 +19,13 @@
 //! The unit tests beside the binary check each verdict of `--verify` on
 //! databases built over `MemVfs`; these check the process: real kills, the
 //! acknowledgments read from a pipe, and the exit codes.
+//!
+//! `OsVfs` is built on Linux only until roadmap tasks M1.3 (macOS) and M1.4
+//! (Windows), so the tests that kill a workload run on Linux only, and on
+//! other targets these check that the workload says it needs `OsVfs`
+//! (ADR-0022).
 
+#[cfg(target_os = "linux")]
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
@@ -56,6 +62,7 @@ fn start(dir: &Path, seed: u64) -> Child {
 /// Runs the workload of `seed` in `dir` until it has acknowledged `count`
 /// commits, kills it, and returns every sequence number it acknowledged,
 /// including any printed between the last one read and the kill.
+#[cfg(target_os = "linux")]
 fn kill_after(dir: &Path, seed: u64, count: usize) -> Vec<u64> {
     let mut child = start(dir, seed);
     let mut lines = BufReader::new(child.stdout.take().expect("stdout is piped")).lines();
@@ -74,6 +81,7 @@ fn kill_after(dir: &Path, seed: u64, count: usize) -> Vec<u64> {
     acks
 }
 
+#[cfg(target_os = "linux")]
 fn parse_ack(line: &str) -> u64 {
     line.strip_prefix("ack ")
         .and_then(|n| n.parse().ok())
@@ -95,6 +103,7 @@ fn text(bytes: &[u8]) -> &str {
     std::str::from_utf8(bytes).expect("the workload prints UTF-8")
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn a_database_killed_mid_run_verifies() {
     let dir = scratch("killed");
@@ -112,6 +121,7 @@ fn a_database_killed_mid_run_verifies() {
     assert_eq!(text(&output.stderr), "");
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn verify_exits_with_1_when_acknowledged_commits_are_missing() {
     let dir = scratch("lost");
@@ -132,6 +142,7 @@ fn verify_exits_with_1_when_acknowledged_commits_are_missing() {
     assert_eq!(text(&output.stdout), "");
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn a_directory_that_holds_a_database_is_refused() {
     let dir = scratch("reused");
@@ -143,6 +154,31 @@ fn a_directory_that_holds_a_database_is_refused() {
         stderr.starts_with("error: ") && stderr.contains(" already holds a database, at sequence "),
         "{stderr}"
     );
+    assert_eq!(text(&output.stdout), "");
+}
+
+/// What the workload prints where `OsVfs` isn't built.
+#[cfg(not(target_os = "linux"))]
+const NO_OS_VFS: &str = "error: crash runs need OsVfs, the real filesystem, which is built on \
+                         Linux only until roadmap tasks M1.3 (macOS) and M1.4 (Windows)\n";
+
+#[cfg(not(target_os = "linux"))]
+#[test]
+fn a_run_exits_with_1_where_os_vfs_is_not_built() {
+    let dir = scratch("no-os-vfs-run");
+    let output = start(&dir, 1).wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(text(&output.stderr), NO_OS_VFS);
+    assert_eq!(text(&output.stdout), "");
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+}
+
+#[cfg(not(target_os = "linux"))]
+#[test]
+fn verify_exits_with_1_where_os_vfs_is_not_built() {
+    let output = verify(&scratch("no-os-vfs-verify"), 1, 0);
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(text(&output.stderr), NO_OS_VFS);
     assert_eq!(text(&output.stdout), "");
 }
 

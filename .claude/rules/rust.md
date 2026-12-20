@@ -44,7 +44,9 @@ so they can fill them in.
 - **Unsafe policy:** none. No crate contains `unsafe` code: `unsafe_code = "forbid"` in
   `[workspace.lints]` and `#![forbid(unsafe_code)]` in every crate root, which `cargo xtask unsafe`
   checks from roadmap task M0.6 (ADR-0003, no `unsafe` code). Platform `cfg` lives in
-  `softshell-platform` only. An exception needs a new ADR with benchmark evidence.
+  `softshell-platform` only. An exception needs a new ADR with benchmark evidence. Until `OsVfs`
+  is built on macOS and Windows, ADR-0022 also allows Linux gates on it in `bench/` and
+  `xtask/tests/crash.rs`.
 - **Untrusted input:** every decoder, for files on disk and for the documents, queries, and import
   files that callers pass in. Each one checks bounds and sizes and has a fuzz target ("Design
   principles" in `README.md`). `softshell_core::limits::Limits`, from roadmap task M0.2, holds the

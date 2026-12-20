@@ -32,6 +32,10 @@
 //! in its files. Then it checks that the database takes a new commit and
 //! keeps it across a reopen.
 //!
+//! Both modes need `OsVfs`, which is built on Linux only until roadmap tasks
+//! M1.3 (macOS) and M1.4 (Windows). On other targets, a run or a verification
+//! exits with code 1 and says so.
+//!
 //! Its design is in "Crash runs" in `docs/subsystems/cli-and-tools.md`.
 
 mod workload;
@@ -50,7 +54,6 @@ use std::time::Duration;
 use softshell_core::cli::{Args, CliError};
 use softshell_core::error::Chain;
 use softshell_core::limits::Limits;
-use softshell_platform::os::OsVfs;
 use softshell_platform::vfs::Vfs;
 use softshell_storage::batch::WriteBatch;
 use softshell_storage::check::CheckReport;
@@ -155,30 +158,63 @@ fn parse(mut args: Args) -> Result<Request, CliError> {
 /// Why a run stopped, or a database failed verification.
 #[derive(Debug)]
 enum Failure {
-    /// The storage engine returned an error while doing this.
+    /// The storage engine returned an error while doing this. The error is
+    /// boxed: on Windows a `StorageError` beside `doing` passes Clippy's
+    /// 128-byte limit for an error (`result_large_err`).
     Storage {
         doing: &'static str,
-        source: StorageError,
+        source: Box<StorageError>,
     },
     /// The database holds something other than the workload's state.
     Wrong(String),
     /// Standard output failed, as it does once the runner stops reading.
     Output(io::Error),
+    /// This target has no `OsVfs` to open the database on:
+    /// `softshell-platform` builds it on Linux only until roadmap tasks
+    /// M1.3 (macOS) and M1.4 (Windows).
+    NoOsVfs,
 }
 
 impl fmt::Display for Failure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Storage { doing, source } => write!(f, "{doing}: {}", Chain::new(source)),
+            Self::Storage { doing, source } => write!(f, "{doing}: {}", Chain::new(&**source)),
             Self::Wrong(message) => f.write_str(message),
             Self::Output(err) => write!(f, "writing to standard output: {err}"),
+            Self::NoOsVfs => f.write_str(
+                "crash runs need OsVfs, the real filesystem, which is built on Linux only \
+                 until roadmap tasks M1.3 (macOS) and M1.4 (Windows)",
+            ),
         }
     }
 }
 
 /// A [`Failure::Storage`] for an error that happened while doing `doing`.
 fn storage(doing: &'static str) -> impl FnOnce(StorageError) -> Failure {
-    move |source| Failure::Storage { doing, source }
+    move |source| Failure::Storage {
+        doing,
+        source: Box::new(source),
+    }
+}
+
+/// The filesystem every run and verification opens the database on:
+/// `OsVfs`, the real one.
+fn real_fs() -> Result<Arc<dyn Vfs>, Failure> {
+    os_vfs().ok_or(Failure::NoOsVfs)
+}
+
+// `OsVfs` is built on Linux only until roadmap tasks M1.3 (macOS) and M1.4
+// (Windows), so `os_vfs` is gated on Linux (ADR-0022). It returns an
+// `Option` rather than the error, so `Failure::NoOsVfs` is built on every
+// target and is never dead code.
+#[cfg(target_os = "linux")]
+fn os_vfs() -> Option<Arc<dyn Vfs>> {
+    Some(Arc::new(softshell_platform::os::OsVfs::new()))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn os_vfs() -> Option<Arc<dyn Vfs>> {
+    None
 }
 
 /// How every run and verification opens the database.
@@ -461,15 +497,14 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let vfs: Arc<dyn Vfs> = Arc::new(OsVfs::new());
     let result = match request {
         Request::Help => say(USAGE.trim_end()),
-        Request::Run { dir, seed, ack } => {
+        Request::Run { dir, seed, ack } => real_fs().and_then(|vfs| {
             run(&vfs, &dir, seed, ack, &mut io::stdout().lock()).map(|never| match never {})
-        }
-        Request::Verify { dir, seed, acked } => {
-            verify(&vfs, &dir, seed, acked).and_then(|line| say(&line))
-        }
+        }),
+        Request::Verify { dir, seed, acked } => real_fs()
+            .and_then(|vfs| verify(&vfs, &dir, seed, acked))
+            .and_then(|line| say(&line)),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -819,8 +854,8 @@ mod tests {
         match verify(&vfs, dir(), SEED, 0) {
             Err(Failure::Storage {
                 doing: "opening the database",
-                source: StorageError::Corruption { .. },
-            }) => {}
+                source,
+            }) if matches!(*source, StorageError::Corruption { .. }) => {}
             other => panic!("expected corruption at open, got {other:?}"),
         }
     }

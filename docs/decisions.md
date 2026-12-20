@@ -85,7 +85,8 @@ under the same numbers, and none of them applies unless a record here repeats it
 
 ## ADR-0003 — No `unsafe` code; OS access through the standard library only
 
-- **Status:** Accepted (the user's choice, 2026-12-02)
+- **Status:** Accepted (the user's choice, 2026-12-02). ADR-0022 adds a temporary exception to
+  its platform `cfg` rule, for the tools that need `OsVfs` before it is built on macOS and Windows.
 - **Date:** 2026-12-02
 - **Context:** The user asked to limit `unsafe` as much as possible. `unsafe` code is where Rust's
   memory-safety guarantees stop, and a bug there can corrupt memory instead of failing with an
@@ -552,3 +553,53 @@ under the same numbers, and none of them applies unless a record here repeats it
     installs.
 - **Revisit when:** crates.io flags or removes a placeholder, or M8.5 builds the rest of the
   release pipeline.
+
+## ADR-0022 — `softshell-bench` gates its use of `OsVfs` on Linux until macOS and Windows have it
+
+- **Status:** Accepted (the user's choice, 2026-12-19)
+- **Date:** 2026-12-19
+- **Context:**
+  - ADR-0003 puts all platform `cfg` in `softshell-platform`. That crate builds `os::OsVfs`, the
+    real filesystem, on Linux only, behind `#[cfg(target_os = "linux")]`, until roadmap tasks
+    M1.3 and M1.4 build and verify it on macOS and Windows.
+  - `softshell-bench` holds two programs that open databases over `OsVfs`: `crash-workload`, from
+    M3.8 (process-kill crash runs), and the benchmark harness, from M4.5. Both imported it with no
+    `cfg`. Every CI run from commit 5c8142a on 2026-12-15 through 46913ec on 2026-12-19 failed
+    `clippy`, `doc`, and `test` on macOS and Windows with `error[E0432]: unresolved import
+    softshell_platform::os`.
+  - Neither program can do its job over memory. A crash run kills a process, which loses
+    everything `MemVfs` holds, and the budgets in `docs/00-overview.md` are measured on a real
+    disk.
+  - ADR-0003 asks that an exception come with a benchmark on the reference machine that shows
+    its gain. This exception is about whether `bench` builds on two of CI's four targets, not
+    about speed, so it has no benchmark.
+- **Decision** (the user chose this on 2026-12-19 over a new public function in
+  `softshell-platform` that returns `OsVfs` where it is built, and over building M1.3 and M1.4
+  first):
+  - Until `OsVfs` is built on macOS and Windows, `softshell-bench` and `xtask/tests/crash.rs`
+    may use `#[cfg(target_os = "linux")]`, and its negation, around their use of `OsVfs` and
+    nothing else.
+  - Each of the two programs has one such pair: a function `os_vfs` that returns `OsVfs` on
+    Linux and `None` elsewhere. On macOS and Windows, a benchmark run, a crash run, and a
+    verification exit with code 1 and say they need `OsVfs`. `--help` and command-line errors
+    work as they do on Linux.
+  - Tests that kill `crash-workload` processes or run `cargo xtask crash` are compiled on Linux
+    only. On other targets, tests check the refusal instead.
+- **Consequences:**
+  - Good: CI's macOS and Windows jobs check, document, and test every crate, `bench` included,
+    so a break there shows up. The harness's own tests run on every target, over `MemVfs`.
+  - Bad: ADR-0003's rule has an exception, which principle 4 in `docs/01-architecture.md`
+    names. Crash runs and benchmarks don't run on macOS or Windows, so no test yet kills a real
+    process there, and `cargo xtask crash` on those systems reports its first round as a finding
+    whose reason is the refusal.
+  - Follow-up: M1.3 widens these `cfg` lines to macOS with the others it widens, and M1.4
+    removes them, the refusal tests, and the `NoOsVfs` errors, which ends this exception.
+- **Alternatives considered:**
+  - `softshell_platform::os_vfs()`, returning `None` where `OsVfs` isn't built: every `cfg` stays
+    in `softshell-platform`, but a published crate gains a public function that loses its purpose
+    once M1.4 is done, and `xtask`'s tests can't call it without a new edge in the dependency
+    matrix.
+  - Build `OsVfs` on macOS and Windows first: the real fix, but M1.3 and M1.4 each have open
+    "Decide first" questions, and only the CI runners and a virtual machine can check them.
+- **Revisit when:** M1.3 or M1.4 builds `OsVfs` on another OS, or a crate other than
+  `softshell-bench` needs `OsVfs` before it is built on every target.

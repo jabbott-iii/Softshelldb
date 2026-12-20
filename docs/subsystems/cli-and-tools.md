@@ -297,6 +297,12 @@ while commits do: level 0 compacts at every second flush, and level 1, smaller t
 workload's live keys, compacts into level 2. After each commit returns, it prints
 `ack <sequence>`, the commit's last sequence number, and flushes standard output.
 
+`OsVfs` is built on Linux only until M1.3 and M1.4 build it on macOS and Windows. Until then, on
+those systems, a run or a verification of `crash-workload` exits with code 1, creates nothing,
+and prints `error: crash runs need OsVfs, …`. So `cargo xtask crash` there reports its first round
+as a finding whose reason is that message (ADR-0022, Linux gates on `OsVfs` outside
+`softshell-platform`).
+
 - `cargo xtask crash [--minutes <n>] [--seed <s>]` builds `crash-workload` in release mode, then
   repeats rounds until `<n>` minutes are up (5 by default), and runs at least one, so
   `--minutes 0` runs exactly one. The first round's seed is `<s>`, from the clock when `--seed` is
@@ -351,7 +357,9 @@ filter that starts with `-` a filter.
   the timings are noisy. `<target>` is cargo's target directory, `target/` unless
   `CARGO_TARGET_DIR` names another.
 - Every run works on the real file system, through `OsVfs`, in `<target>/bench/work/<workload>/`,
-  which the harness removes when the workload ends, even after an error.
+  which the harness removes when the workload ends, even after an error. On macOS and Windows,
+  where `OsVfs` isn't built until M1.3 and M1.4, the program runs no workload: it prints
+  `error: the benchmarks need OsVfs, …` and exits with code 1 (ADR-0022).
 - Data comes from seeded generators, never from a download. Keys are 16 hexadecimal digits, in
   sorted order or scattered (an index times an odd constant, so neighboring indexes land far
   apart). Values are 100 bytes: 50 random bytes and a copy of them, so block compression stores
@@ -501,7 +509,7 @@ maintainer pushes a tag; `xtask` itself never publishes.
 | 4 | `crates/cli/tests/exit_codes.rs`: runs the built binary (`env!("CARGO_BIN_EXE_softshell")`) against a corrupted database, a locked one, a bad command line, and a bad import line | M4.6, extended by M6.7 |
 | 5 | `export_then_import_round_trips` | M6.7 |
 | 6 | `saved_finding_replays` in `fuzz/src/driver.rs`, with a target that panics on one known input, the empty one: the input the fuzzer saves, kept as a seed, fails the same way with no mutations. `fuzz/tests/cli.rs` runs the built binary on copies of the real seeds | M0.7 |
-| 7 | `crash_runner_catches_lost_ack` in `xtask/tests/crash.rs`: runs `cargo xtask crash --ack-early`, whose workload prints each `ack` before its commit runs, and requires a finding and the directory it saves. The unit tests beside `crash-workload` check each verdict of `--verify` on databases built over `MemVfs`: lost commits, part of a commit, a state past the commit after the last `ack`, a wrong value, and a database that doesn't open. `bench/tests/crash_workload.rs` kills the built binary and verifies what it left | M3.8 |
+| 7 | `crash_runner_catches_lost_ack` in `xtask/tests/crash.rs`: runs `cargo xtask crash --ack-early`, whose workload prints each `ack` before its commit runs, and requires a finding and the directory it saves. The unit tests beside `crash-workload` check each verdict of `--verify` on databases built over `MemVfs`: lost commits, part of a commit, a state past the commit after the last `ack`, a wrong value, and a database that doesn't open. `bench/tests/crash_workload.rs` kills the built binary and verifies what it left. The tests that kill a workload run on Linux only until `OsVfs` is built on macOS and Windows; there, `bench/tests/crash_workload.rs` checks that a run and a verification exit with code 1 and say they need `OsVfs` (ADR-0022) | M3.8 |
 | 8 | `budgets_match_overview` in `bench/src/budgets.rs`: compares each budget's row, target, and task with the overview's Budgets table, and requires exactly one budget for each row of a task the file covers. `each_target_states_exactly_its_limits` checks the limits against the target's text, and `every_budget_has_a_workload` that each names one workload | M4.5 |
 
 The graph commands get end-to-end tests in `crates/cli/tests/graph.rs` (M7.5), and M8.1 records

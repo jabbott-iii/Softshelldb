@@ -57,7 +57,7 @@ paste output here
 
 - [ ] No crate from outside the workspace is added, and `Cargo.lock` has no `source =` entries (`docs/02-dependency-policy.md`).
 - [ ] Each crate depends only on the crates its row of the dependency matrix in `docs/01-architecture.md` allows.
-- [ ] No `unsafe` code: every crate root keeps `#![forbid(unsafe_code)]` (ADR-0003), and platform `cfg`s are only in `softshell-platform`.
+- [ ] No `unsafe` code: every crate root keeps `#![forbid(unsafe_code)]` (ADR-0003), and platform `cfg`s are only in `softshell-platform`, apart from the Linux gates on `OsVfs` that ADR-0022 allows in `bench/` and `xtask/tests/crash.rs`.
 - [ ] No `unwrap()` in library code, every `pub` item is documented, and no lint is weakened.
 - [ ] Decoders never panic on input, check sizes against `Limits` before allocating, and have fuzz targets.
 - [ ] An on-disk format change bumps its version, reads or clearly rejects old data, and adds fixtures (ADR-0016, `docs/05-release.md`).

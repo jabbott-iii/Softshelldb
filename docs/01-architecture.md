@@ -16,7 +16,10 @@ describes, and the ticks in [`roadmap.md`](roadmap.md) say which of those tasks 
    and joins the models. Each model is tested alone against an in-memory engine.
 4. **No `unsafe`, and the OS behind one crate.** No crate contains `unsafe` code (ADR-0003). The
    engine reaches the OS only through the standard library, and only `softshell-platform` calls
-   OS-specific standard-library APIs or has a `target_os` `cfg`.
+   OS-specific standard-library APIs or has a `target_os` `cfg`. One exception is temporary:
+   until roadmap tasks M1.3 and M1.4 build `OsVfs` on macOS and Windows, `softshell-bench` and
+   `xtask/tests/crash.rs` gate their use of it on Linux (ADR-0022, Linux gates on `OsVfs` in
+   the tools that need the real filesystem).
 5. **Durability is a contract.** A commit is acknowledged, and becomes visible to readers, only
    after its WAL record is synced (ADR-0011, visible only when durable). Every file the engine
    writes is checksummed (ADR-0016), written once, synced, and then installed by a synced manifest

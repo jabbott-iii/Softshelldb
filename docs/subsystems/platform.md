@@ -19,7 +19,9 @@ operations: append, sync, positional read, durable rename, directory sync, and a
 Putting them behind one trait does three things:
 
 - All platform `cfg` and every OS-specific standard-library call live in one crate, so the
-  storage engine has one meaning per operation to reason about.
+  storage engine has one meaning per operation to reason about. Until M1.3 and M1.4 build
+  `OsVfs` on macOS and Windows, `softshell-bench` and `xtask/tests/crash.rs` also gate their use
+  of it on Linux (ADR-0022).
 - `FaultVfs` can stand in for the disk and simulate a crash at every sync point, which no test
   over a real disk can do.
 - `MemVfs` runs the engine and the model tests in memory, fast and without temporary files.

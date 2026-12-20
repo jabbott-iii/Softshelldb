@@ -30,8 +30,10 @@
 //! and the storage workloads; M5.3, M6.5, M7.2, and M8.2 will add theirs.
 //!
 //! Exit status: 0 when every workload ran and every budget checked passed,
-//! 1 when a workload failed, a budget was missed, or `--check` ran off the
-//! reference machine, and 2 for a command line it does not understand.
+//! 1 when a workload failed, a budget was missed, `--check` ran off the
+//! reference machine, or this target has no `OsVfs` (on macOS and Windows
+//! until roadmap tasks M1.3 and M1.4 build it there), and 2 for a command
+//! line it does not understand.
 
 // Printing is this binary's job ("Workspace layout" in `docs/01-architecture.md`).
 #![allow(clippy::print_stdout, clippy::print_stderr)]
@@ -45,11 +47,13 @@ mod workloads;
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
 
 use softshell_codec::json;
 use softshell_codec::value::{Object, Value};
 use softshell_core::cli::{Args, CliError};
 use softshell_core::error::Chain;
+use softshell_platform::vfs::Vfs;
 
 use crate::budgets::{BUDGETS, byte_rate, duration, number};
 use crate::error::BenchError;
@@ -236,9 +240,13 @@ fn table(summaries: &[Summary]) -> String {
     out
 }
 
-/// Runs `workloads`, printing each run as it ends and writing each
-/// workload's results file into `target/bench/`.
-fn run_all(workloads: &mut [Box<dyn Workload>], target: &Path) -> Result<Vec<Summary>, BenchError> {
+/// Runs `workloads` over `vfs`, printing each run as it ends and writing
+/// each workload's results file into `target/bench/`.
+fn run_all(
+    workloads: &mut [Box<dyn Workload>],
+    vfs: &Arc<dyn Vfs>,
+    target: &Path,
+) -> Result<Vec<Summary>, BenchError> {
     let out = target.join("bench");
     let machine = machine::describe();
     // The load average shows whether other work shared the machine, which
@@ -269,6 +277,7 @@ fn run_all(workloads: &mut [Box<dyn Workload>], target: &Path) -> Result<Vec<Sum
         };
         let summary = measure(
             workload.as_mut(),
+            vfs,
             &out.join("work").join(name),
             &mut progress,
         )?;
@@ -310,7 +319,9 @@ fn main() -> ExitCode {
         println!("bench: not the reference machine; budgets not checked");
         return ExitCode::FAILURE;
     }
-    let summaries = match target_dir().and_then(|target| run_all(&mut workloads, &target)) {
+    let run = harness::real_fs()
+        .and_then(|vfs| target_dir().and_then(|target| run_all(&mut workloads, &vfs, &target)));
+    let summaries = match run {
         Ok(summaries) => summaries,
         Err(err) => {
             println!("error: {}", Chain::new(&err));

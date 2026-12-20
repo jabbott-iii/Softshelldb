@@ -38,12 +38,17 @@ pub(crate) enum BenchError {
     Storage {
         /// What was being done, such as "opening the database".
         doing: String,
-        /// The cause.
-        source: StorageError,
+        /// The cause, boxed: on Windows a `StorageError` beside `doing`
+        /// passes Clippy's 128-byte limit for an error (`result_large_err`).
+        source: Box<StorageError>,
     },
     /// The workload saw what it never should, such as a key it wrote
     /// reading as missing: a bug in the engine or in the workload.
     Broken(&'static str),
+    /// This target has no `OsVfs` for the workloads to run on:
+    /// `softshell-platform` builds it on Linux only until roadmap tasks
+    /// M1.3 (macOS) and M1.4 (Windows).
+    NoOsVfs,
 }
 
 impl BenchError {
@@ -52,7 +57,7 @@ impl BenchError {
     pub(crate) fn storage(doing: &str) -> impl FnOnce(StorageError) -> Self + '_ {
         move |source| Self::Storage {
             doing: doing.to_owned(),
-            source,
+            source: Box::new(source),
         }
     }
 
@@ -69,6 +74,10 @@ impl fmt::Display for BenchError {
         match self {
             Self::Io { doing, .. } | Self::Storage { doing, .. } => f.write_str(doing),
             Self::Broken(what) => f.write_str(what),
+            Self::NoOsVfs => f.write_str(
+                "the benchmarks need OsVfs, the real file system, which is built on Linux \
+                 only until roadmap tasks M1.3 (macOS) and M1.4 (Windows)",
+            ),
         }
     }
 }
@@ -77,8 +86,8 @@ impl Error for BenchError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::Io { source, .. } => Some(source),
-            Self::Storage { source, .. } => Some(source),
-            Self::Broken(_) => None,
+            Self::Storage { source, .. } => Some(&**source),
+            Self::Broken(_) | Self::NoOsVfs => None,
         }
     }
 }
